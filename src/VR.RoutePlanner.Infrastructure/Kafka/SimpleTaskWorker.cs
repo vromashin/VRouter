@@ -908,6 +908,19 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
         catch (Exception exception)
         {
+            if (ct.IsCancellationRequested)
+            {
+                // Остановка сервиса может прийти в виде обёрнутого исключения из репозитория
+                // или заказа. Для WMS это не провал задачи: заказ робота не отменяется,
+                // статус Failed не публикуется (иначе WMS считает задачу потерянной).
+                logger.LogInformation(
+                    exception,
+                    "Задача {TaskId}: исполнение прервано остановкой сервиса, робот {Serial}",
+                    task.TaskId,
+                    serialNumber);
+                return;
+            }
+
             if (_registry.IsCancelRequested(task.TaskId))
             {
                 logger.LogInformation(
