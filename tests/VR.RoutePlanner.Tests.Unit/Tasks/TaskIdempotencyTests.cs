@@ -181,6 +181,60 @@ public sealed class TaskIdempotencyTests
             entry => entry.Message.Contains("не принял заказ", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Execute_RepeatedDispatch_PublishesRunningOnce()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Первая выдача: заказ не сохранился, задача вернулась в очередь (О-15).
+        stand.Orders.SaveError = new InvalidOperationException("сохранение заказа не удалось");
+        await stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+
+        // Вторая выдача того же TaskId после возврата в очередь: Running второй раз не шлется.
+        stand.Orders.SaveError = null;
+        var running = stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+
+        var order = await WaitOrderAsync(stand);
+        stand.Orders.Orders[order.OrderId] = order with
+        {
+            Status = RobotOrderStatuses.Completed,
+            CompletedAt = stand.Time.Now,
+        };
+        await running;
+
+        Assert.Single(stand.Events.Payloads, payload => payload.Contains("\"Running\"", StringComparison.Ordinal));
+        Assert.Single(stand.Events.Payloads, payload => payload.Contains("\"Finished\"", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SkipDuplicate_ForeignSerial_DoesNotBlockTask()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Строка того же TSK:-идентификатора выдана другому роботу: это не наш заказ.
+        stand.Orders.Orders[TaskOrderId] = OrderTestData.Order(
+            orderId: TaskOrderId,
+            status: RobotOrderStatuses.Executing) with
+        {
+            AgvSerialNumber = "98002",
+            CreatedAt = stand.Time.Now,
+        };
+
+        Assert.False(await stand.Worker.SkipDuplicateAsync(TaskMessage(), OrderTestData.Serial, cts.Token));
+    }
+
+    [Fact]
+    public async Task SkipDuplicate_OwnSerial_StillBlocks()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        SeedOrder(stand, RobotOrderStatuses.Executing);
+
+        Assert.True(await stand.Worker.SkipDuplicateAsync(TaskMessage(), OrderTestData.Serial, cts.Token));
+    }
+
     private static void SeedOrder(WorkerStand stand, string status) =>
         stand.Orders.Orders[TaskOrderId] = OrderTestData.Order(orderId: TaskOrderId, status: status) with
         {

@@ -96,6 +96,9 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<RobotTaskQueue>();
         services.TryAddSingleton<RobotTaskRegistry>();
 
+        // Эксклюзивная работа с роботом: блокировка общая для диспетчера задач и автопереездов.
+        services.TryAddSingleton<IRobotOperationLock, RobotOperationLock>();
+
         services.AddDbContextFactory<RoutePlannerDbContext>((_, options) => options
             .UseNpgsql(connectionString, npgsql => npgsql
                 .MigrationsHistoryTable(MigrationRunner.HistoryTable)));

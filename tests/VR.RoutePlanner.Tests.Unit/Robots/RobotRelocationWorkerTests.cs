@@ -402,6 +402,7 @@ public sealed class RobotRelocationWorkerTests
             harness.Service,
             harness.Queue,
             harness.Registry,
+            harness.RobotLock,
             new FixedOptions<ChargingOptions>(options ?? harness.Charging),
             harness.Time,
             NullLogger<RobotRelocationWorker>.Instance);

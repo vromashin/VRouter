@@ -54,6 +54,7 @@ public sealed class SimpleTaskWorker : BackgroundService
     private readonly IWarehouseGraphRepository _graphs;
     private readonly RobotTaskQueue _queue;
     private readonly RobotTaskRegistry _registry;
+    private readonly IRobotOperationLock _robotLock;
     private readonly OperatorTaskService _operatorTasks;
     private readonly ITaskEventPublisher _events;
     private readonly IOptions<Application.Configuration.RoutePlannerOptions> _orderOptions;
@@ -113,6 +114,7 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="graphs">Графы карт: координаты узла первого действия для выбора робота.</param>
     /// <param name="queue">Очередь задач робота: одна на все источники (О-1).</param>
     /// <param name="registry">Реестр исполняемых и завершенных задач: дедупликация по TaskId (О-3).</param>
+    /// <param name="robotLock">Эксклюзивная работа с роботом: блокировка общая с автопереездами.</param>
     /// <param name="operatorTasks">Операторские запросы из очереди (О-1).</param>
     /// <param name="events">Публикация событий задач в <c>tasks-events</c>.</param>
     /// <param name="orderOptions">Параметры <c>Routing</c>.</param>
@@ -127,6 +129,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         IWarehouseGraphRepository graphs,
         RobotTaskQueue queue,
         RobotTaskRegistry registry,
+        IRobotOperationLock robotLock,
         OperatorTaskService operatorTasks,
         ITaskEventPublisher events,
         IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
@@ -141,6 +144,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(graphs);
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(robotLock);
         ArgumentNullException.ThrowIfNull(operatorTasks);
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(orderOptions);
@@ -155,6 +159,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         _graphs = graphs;
         _queue = queue;
         _registry = registry;
+        _robotLock = robotLock;
         _operatorTasks = operatorTasks;
         _events = events;
         _orderOptions = orderOptions;
@@ -253,6 +258,12 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>Пауза диспетчера, когда очередь пуста.</summary>
     internal TimeSpan IdleDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Сколько диспетчер ждет освобождения робота, занятого другим компонентом (автопереездом).
+    /// Не дождался — задача остается в очереди до следующего прохода.
+    /// </summary>
+    internal TimeSpan RobotLockWait { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Сколько диспетчер ждет запущенные задачи при остановке хоста.</summary>
     internal TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(10);
@@ -500,10 +511,27 @@ public sealed class SimpleTaskWorker : BackgroundService
                 continue;
             }
 
+            // Эксклюзивная работа с роботом: ту же блокировку берет планировщик автопереездов
+            // («проверка занятости + создание заказа»). Без нее диспетчер и переезд создавали
+            // роботу два заказа сразу: переезд получал NO_ACCEPT (проверено на стенде).
+            // Держится до публикации заказа задачи, дальше робот виден по активному заказу.
+            var robotLock = await _robotLock
+                .TryEnterAsync(robot.SerialNumber, RobotLockWait, ct)
+                .ConfigureAwait(false);
+            if (robotLock is null)
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: робот {Serial} занят другим компонентом, задача остается в очереди",
+                    task.TaskId,
+                    robot.SerialNumber);
+                continue;
+            }
+
             var taken = _queue.Remove(item.Key);
             if (taken is null)
             {
                 // Задачу забрал другой обработчик: берем следующую.
+                await robotLock.DisposeAsync().ConfigureAwait(false);
                 continue;
             }
 
@@ -518,7 +546,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             // и его заказ даже в те первые мгновения, когда заказ еще не создан.
             _registry.TryStart(task.TaskId, robot.SerialNumber);
 
-            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt), ct);
+            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt, robotLock), ct);
             return true;
         }
 
@@ -937,9 +965,10 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// рестарта процесса находит прежний заказ в <c>vrt_RobotOrder</c> и второго не создает.
     /// </summary>
     /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, которому выдана задача: чужая строка заказа заказом задачи не считается.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <returns><c>true</c>, если повтор пропущен и создавать заказ не нужно.</returns>
-    internal async Task<bool> SkipDuplicateAsync(WmsTask task, CancellationToken ct)
+    internal async Task<bool> SkipDuplicateAsync(WmsTask task, string serialNumber, CancellationToken ct)
     {
         var orderId = TaskOrderId(task.TaskId);
         var existing = await _orderRepository.GetAsync(orderId, ct).ConfigureAwait(false);
@@ -957,6 +986,20 @@ public sealed class SimpleTaskWorker : BackgroundService
 
         if (existing is null)
         {
+            return false;
+        }
+
+        // Строка того же TSK:-идентификатора могла достаться другому роботу: это не наш заказ.
+        // Такую строку не трогаем и выполнение не блокируем, иначе задача закрывается как
+        // «уже исполняется», хотя ее исполняет чужой робот.
+        if (!string.Equals(existing.AgvSerialNumber, serialNumber, StringComparison.Ordinal))
+        {
+            logger.LogWarning(
+                "Задача {TaskId}: строка заказа {OrderId} выдана роботу {Other}, а не {Serial}: чужой заказ, повтор не пропускается",
+                task.TaskId,
+                orderId,
+                existing.AgvSerialNumber,
+                serialNumber);
             return false;
         }
 
@@ -1252,18 +1295,20 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="serialNumber">Робот, выбранный диспетчером.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <param name="enqueuedAt">Момент постановки задачи в очередь: возврат в очередь его сохраняет (О-15).</param>
+    /// <param name="robotLock">Блокировка робота, взятая диспетчером: освобождается после публикации заказа.</param>
     internal async Task ExecuteAsync(
         WmsTask task,
         string serialNumber,
         CancellationToken ct,
-        DateTimeOffset? enqueuedAt = null)
+        DateTimeOffset? enqueuedAt = null,
+        IAsyncDisposable? robotLock = null)
     {
         RobotOrder? order = null;
         try
         {
             // О-7: заказ задачи WMS детерминирован, поэтому повтор по TaskId ловится по vrt_RobotOrder,
             // даже если реестр в памяти пуст после рестарта процесса.
-            if (await SkipDuplicateAsync(task, ct).ConfigureAwait(false))
+            if (await SkipDuplicateAsync(task, serialNumber, ct).ConfigureAwait(false))
             {
                 return;
             }
@@ -1282,8 +1327,20 @@ public sealed class SimpleTaskWorker : BackgroundService
                 task.Actions[0].Location,
                 serialNumber);
 
-            await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
-                .ConfigureAwait(false);
+            // Running публикуется один раз на задачу: при возврате в очередь и повторной выдаче
+            // повторный Running не шлется, иначе в tasks-events два начала подряд (стенд).
+            if (_registry.TryMarkRunningPublished(task.TaskId))
+            {
+                await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: повторная выдача роботу {Serial}, Running не публикуется",
+                    task.TaskId,
+                    serialNumber);
+            }
 
             // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
             // Диспетчер ставит запись в момент выдачи; повторный TryStart для той же задачи безвреден.
@@ -1376,6 +1433,15 @@ public sealed class SimpleTaskWorker : BackgroundService
                 .ConfigureAwait(false);
             _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
             CompleteTask(task.TaskId);
+        }
+        finally
+        {
+            // Блокировка робота снимается по завершении исполнения: заказ опубликован,
+            // и дальше робот виден по активному заказу в vrt_RobotOrder.
+            if (robotLock is not null)
+            {
+                await robotLock.DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 

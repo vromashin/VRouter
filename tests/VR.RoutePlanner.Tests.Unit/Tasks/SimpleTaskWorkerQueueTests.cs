@@ -228,6 +228,7 @@ internal sealed class WorkerStand
         Events = new FakeTaskEventPublisher();
         Queue = new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(queueOptions ?? new TaskQueueOptions()), Time);
         Registry = new RobotTaskRegistry(Time);
+        RobotLock = new RobotOperationLock();
         OperatorTasks = OperatorQueueFixtures.Service(
             OperatorQueueFixtures.Relocation(Graph, Orders, States, created.Service, Time),
             created.Service,
@@ -242,6 +243,7 @@ internal sealed class WorkerStand
             new FakeGraphRepository(Graph),
             Queue,
             Registry,
+            RobotLock,
             OperatorTasks,
             Events,
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
@@ -296,6 +298,8 @@ internal sealed class WorkerStand
 
     public RobotTaskRegistry Registry { get; }
 
+    /// <summary>Блокировка робота: общая для диспетчера задач и автопереездов.</summary>
+    public IRobotOperationLock RobotLock { get; }
     public RobotOrderService Service { get; }
 
     /// <summary>Журнал обработчика: по нему проверяются причины отказов.</summary>

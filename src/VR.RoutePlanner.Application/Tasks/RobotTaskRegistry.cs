@@ -54,6 +54,13 @@ public sealed class RobotTaskRegistry
 
     /// <summary>Порядок завершения: по нему вытесняются самые старые записи.</summary>
     private readonly Queue<string> _completed = new();
+
+    /// <summary>
+    /// Задачи, о начале исполнения которых уже объявлено в <c>tasks-events</c>. Признак
+    /// переживает возврат задачи в очередь (<see cref="Forget"/>): повторная выдача роботу
+    /// второй <c>Running</c> не публикует, иначе WMS видит два начала подряд.
+    /// </summary>
+    private readonly HashSet<string> _runningPublished = new(StringComparer.Ordinal);
     private readonly int _capacity;
     private readonly TimeProvider _time;
 
@@ -154,6 +161,21 @@ public sealed class RobotTaskRegistry
         }
     }
 
+    /// <summary>
+    /// Помечает, что о начале исполнения задачи уже объявлено в <c>tasks-events</c>.
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    /// <returns><c>true</c>, если <c>Running</c> по этой задаче еще не публиковался.</returns>
+    public bool TryMarkRunningPublished(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        lock (_gate)
+        {
+            return _runningPublished.Add(taskId);
+        }
+    }
+
     /// <summary>Помечает, что отмена задачи уже отправлена роботу.</summary>
     /// <param name="taskId">Идентификатор задачи WMS.</param>
     /// <returns><c>true</c>, если пометка поставлена впервые.</returns>
@@ -207,6 +229,7 @@ public sealed class RobotTaskRegistry
 
             _runs[taskId] = run with { State = state };
             _completed.Enqueue(taskId);
+            _runningPublished.Remove(taskId);
 
             while (_completed.Count > _capacity)
             {

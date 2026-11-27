@@ -148,7 +148,8 @@ internal static class RelocationFixtures
         TestTimeProvider Time,
         ChargingOptions Charging,
         RobotTaskQueue Queue,
-        RobotTaskRegistry Registry);
+        RobotTaskRegistry Registry,
+        IRobotOperationLock RobotLock);
 
     /// <summary>Создает сервис автопереезда на подстановках.</summary>
     public static Harness Create(
@@ -189,7 +190,8 @@ internal static class RelocationFixtures
             created.Time,
             chargingOptions,
             new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), created.Time),
-            new RobotTaskRegistry(created.Time));
+            new RobotTaskRegistry(created.Time),
+            new RobotOperationLock());
     }
 }
 

@@ -29,6 +29,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly RobotRelocationService _relocation;
     private readonly RobotTaskQueue _queue;
     private readonly RobotTaskRegistry _registry;
+    private readonly IRobotOperationLock _robotLock;
     private readonly IOptions<ChargingOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotRelocationWorker> _logger;
@@ -52,6 +53,12 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly HashSet<string> _completedSent = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Сколько планировщик ждет освобождения робота, занятого диспетчером задач.
+    /// Не дождался — переезд не создается, повтор на следующем тике.
+    /// </summary>
+    internal TimeSpan RobotLockWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// Создает сервис автопереездов.
     /// </summary>
     /// <param name="states">Последние состояния роботов.</param>
@@ -59,6 +66,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="relocation">Сервис автопереездов.</param>
     /// <param name="queue">Очередь задач робота: непустая очередь отменяет парковку по простою (О-14).</param>
     /// <param name="registry">Реестр задач: робот с исполняемой задачей не получает автопереезд.</param>
+    /// <param name="robotLock">Эксклюзивная работа с роботом: блокировка общая с диспетчером задач.</param>
     /// <param name="options">Параметры <c>Routing:Charging</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
@@ -68,6 +76,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         RobotRelocationService relocation,
         RobotTaskQueue queue,
         RobotTaskRegistry registry,
+        IRobotOperationLock robotLock,
         IOptions<ChargingOptions> options,
         TimeProvider time,
         ILogger<RobotRelocationWorker> logger)
@@ -77,6 +86,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(relocation);
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(robotLock);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
@@ -86,6 +96,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         _relocation = relocation;
         _queue = queue;
         _registry = registry;
+        _robotLock = robotLock;
         _options = options;
         _time = time;
         _logger = logger;
@@ -234,20 +245,14 @@ public sealed class RobotRelocationWorker : BackgroundService
 
         foreach (var snapshot in candidates)
         {
-            if (await SkipBusyAsync(snapshot.SerialNumber, RelocationNodeTypes.Charging, busy, ct)
-                .ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            var result = await TryRelocateAsync(
-                snapshot,
-                RelocationNodeTypes.Charging,
-                occupancy,
-                now,
-                options,
-                ct).ConfigureAwait(false);
-            if (result.Success)
+            if (await TryRelocateLockedAsync(
+                    snapshot,
+                    RelocationNodeTypes.Charging,
+                    occupancy,
+                    busy,
+                    now,
+                    options,
+                    ct).ConfigureAwait(false))
             {
                 charged.Add(snapshot.SerialNumber);
             }
@@ -297,19 +302,14 @@ public sealed class RobotRelocationWorker : BackgroundService
 
         foreach (var snapshot in candidates)
         {
-            if (await SkipBusyAsync(snapshot.SerialNumber, RelocationNodeTypes.Parking, busy, ct)
-                .ConfigureAwait(false))
-            {
-                continue;
-            }
-
-            await TryRelocateAsync(
-                snapshot,
-                RelocationNodeTypes.Parking,
-                occupancy,
-                now,
-                options,
-                ct).ConfigureAwait(false);
+            _ = await TryRelocateLockedAsync(
+                    snapshot,
+                    RelocationNodeTypes.Parking,
+                    occupancy,
+                    busy,
+                    now,
+                    options,
+                    ct).ConfigureAwait(false);
         }
     }
 
@@ -333,6 +333,53 @@ public sealed class RobotRelocationWorker : BackgroundService
         }
 
         return busy;
+    }
+
+    /// <summary>
+    /// Создает автопереезд под эксклюзивной блокировкой робота: внутри блокировки занятость
+    /// проверяется повторно и сразу создается заказ, поэтому диспетчер задач не может выдать
+    /// тому же роботу задачу в этот же момент. Без блокировки на стенде робот получал два
+    /// заказа сразу: переезд получал NO_ACCEPT.
+    /// </summary>
+    /// <param name="snapshot">Состояние робота.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="occupancy">Занятость узлов карты.</param>
+    /// <param name="busy">Занятость роботов на тик.</param>
+    /// <param name="now">Текущее время тика.</param>
+    /// <param name="options">Параметры автопереездов.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если заказ автопереезда создан.</returns>
+    private async Task<bool> TryRelocateLockedAsync(
+        RobotSnapshot snapshot,
+        string nodeType,
+        RelocationOccupancy occupancy,
+        IReadOnlyDictionary<string, string> busy,
+        DateTimeOffset now,
+        ChargingOptions options,
+        CancellationToken ct)
+    {
+        var serial = snapshot.SerialNumber;
+        var held = await _robotLock.TryEnterAsync(serial, RobotLockWait, ct).ConfigureAwait(false);
+        if (held is null)
+        {
+            _logger.LogDebug(
+                "Робот {Serial}: переезд на {Type} отложен, робот занят другим компонентом",
+                serial,
+                nodeType);
+            return false;
+        }
+
+        await using (held.ConfigureAwait(false))
+        {
+            if (await SkipBusyAsync(serial, nodeType, busy, ct).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            var result = await TryRelocateAsync(snapshot, nodeType, occupancy, now, options, ct)
+                .ConfigureAwait(false);
+            return result.Success;
+        }
     }
 
     /// <summary>
