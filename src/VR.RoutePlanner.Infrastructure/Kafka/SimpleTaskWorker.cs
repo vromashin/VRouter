@@ -153,12 +153,9 @@ public sealed class SimpleTaskWorker : BackgroundService
         consumer.Subscribe(settings.TasksTopic);
         logger.LogInformation("Чтение задач WMS включено: {Topic} через {Brokers}", settings.TasksTopic, settings.BootstrapServers);
 
-        // О-6: чтение и выдача работают одновременно, консьюмер не ждет исполнения задачи.
         try
         {
-            await Task.WhenAll(
-                ConsumeLoopAsync(consumer, stoppingToken),
-                DispatchLoopAsync(stoppingToken)).ConfigureAwait(false);
+            await RunLoopsAsync(consumer, stoppingToken).ConfigureAwait(false);
         }
         finally
         {
@@ -167,6 +164,26 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
 
         consumer.Close();
+    }
+
+    /// <summary>
+    /// Запускает цикл чтения и цикл диспетчера одновременно (О-6): консьюмер не ждет
+    /// исполнения задачи, а диспетчер не ждет следующего сообщения.
+    /// </summary>
+    /// <remarks>
+    /// Оба цикла уводятся в пул явно. Цикл чтения блокирует поток на <c>Consume</c>, поэтому
+    /// прямой вызов в <see cref="Task.WhenAll(Task[])"/> выполнился бы синхронно до первого
+    /// настоящего <c>await</c> и диспетчер не запустился бы вовсе. Отмена осталась прежней:
+    /// токен передается в оба цикла, а не в планировщик, поэтому <see cref="Task.Run(Func{Task})"/>
+    /// получает <see cref="CancellationToken.None"/> и задачи не пропускаются при остановке.
+    /// </remarks>
+    /// <param name="consumer">Консьюмер топика задач.</param>
+    /// <param name="ct">Токен остановки хоста.</param>
+    internal async Task RunLoopsAsync(IConsumer<string, string> consumer, CancellationToken ct)
+    {
+        await Task.WhenAll(
+            Task.Run(() => ConsumeLoopAsync(consumer, ct), CancellationToken.None),
+            Task.Run(() => DispatchLoopAsync(ct), CancellationToken.None)).ConfigureAwait(false);
     }
 
     /// <summary>Шаг опроса состояния заказа. В тестах уменьшается.</summary>
