@@ -83,10 +83,10 @@ public sealed class TaskNotAcceptedTests
     }
 
     [Theory]
-    [InlineData(RobotOrderStatuses.Failed, RobotOrderService.ReasonProgressTimeout, true)]
-    [InlineData(RobotOrderStatuses.Failed, RobotOrderService.ReasonStateSilence, true)]
-    [InlineData(RobotOrderStatuses.Rejected, RobotOrderService.ReasonRobotError, false)]
-    public async Task Execute_AcceptedThenFailed_KeepsFailedAndOrder(string status, string reason, bool accepted)
+    [InlineData(RobotOrderStatuses.Failed, RobotOrderService.ReasonProgressTimeout)]
+    [InlineData(RobotOrderStatuses.Failed, RobotOrderService.ReasonStateSilence)]
+    [InlineData(RobotOrderStatuses.Failed, RobotOrderService.ReasonUpdateNotAccepted)]
+    public async Task Execute_AcceptedThenFailed_KeepsFailedAndOrder(string status, string reason)
     {
         var stand = new WorkerStand();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -100,7 +100,7 @@ public sealed class TaskNotAcceptedTests
             {
                 Status = status,
                 FailureReason = reason,
-                AcceptedAt = accepted ? stand.Time.Now : null,
+                AcceptedAt = stand.Time.Now,
             },
             cts.Token);
 
@@ -117,6 +117,35 @@ public sealed class TaskNotAcceptedTests
         Assert.Single(stand.Orders.Snapshot());
         Assert.Empty(stand.Orders.Deleted);
         Assert.Empty(stand.Queue.Snapshot(stand.Time.Now));
+    }
+
+    [Fact]
+    public async Task Execute_Rejected_DeletesOrderAndRequeues()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+        var created = await WaitOrderAsync(stand);
+
+        // Робот отказался от заказа до первого сдвига: статус Rejected, приема не было.
+        await stand.Orders.SaveAsync(
+            created with
+            {
+                Status = RobotOrderStatuses.Rejected,
+                FailureReason = RobotOrderService.ReasonRobotError,
+            },
+            cts.Token);
+
+        await running;
+
+        Assert.DoesNotContain(
+            stand.Events.Payloads,
+            payload => payload.Contains("\"Failed\"", StringComparison.Ordinal));
+        Assert.Empty(stand.Orders.Snapshot());
+        Assert.Equal([TaskOrderId], stand.Orders.Deleted);
+        Assert.Single(stand.Queue.Snapshot(stand.Time.Now));
+        Assert.False(stand.Registry.Contains(TaskId));
     }
 
     [Fact]

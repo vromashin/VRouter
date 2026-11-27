@@ -1177,9 +1177,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Заказ не принят роботом (О-15): нет перехода в <c>Accepted</c> и нет подтверждения.
-    /// Принятый (<c>Accepted</c>/<c>Executing</c>), завершенный и <c>Rejected</c> заказ сюда
-    /// не относятся: строку такого заказа не удаляют, решение о повторе принимает WMS.
+    /// Заказ не принят роботом (О-15): нет перехода в <c>Accepted</c>, нет подтверждения либо
+    /// робот отказался от заказа (<c>Rejected</c>). Принятый (<c>Accepted</c>/<c>Executing</c>)
+    /// и завершенный заказ сюда не относятся: строку такого заказа не удаляют, решение за WMS.
     /// </summary>
     /// <param name="order">Заказ задачи.</param>
     /// <returns><c>true</c>, если заказ не был принят роботом.</returns>
@@ -1188,14 +1188,16 @@ public sealed class SimpleTaskWorker : BackgroundService
         if (order.AcceptedAt is not null
             || string.Equals(order.Status, RobotOrderStatuses.Accepted, StringComparison.Ordinal)
             || string.Equals(order.Status, RobotOrderStatuses.Executing, StringComparison.Ordinal)
-            || string.Equals(order.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal)
-            || string.Equals(order.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal))
+            || string.Equals(order.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
         {
             return false;
         }
 
+        // Draft/Sent — робот заказ не подтверждал; Rejected — отказался до первого сдвига;
+        // Failed с причиной NO_ACCEPT — приема не дождались.
         return string.Equals(order.Status, RobotOrderStatuses.Draft, StringComparison.Ordinal)
             || string.Equals(order.Status, RobotOrderStatuses.Sent, StringComparison.Ordinal)
+            || string.Equals(order.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal)
             || string.Equals(order.FailureReason, RobotOrderService.ReasonNoAccept, StringComparison.Ordinal);
     }
 

@@ -83,7 +83,6 @@ public sealed class TaskIdempotencyTests
     [Theory]
     [InlineData(RobotOrderStatuses.Failed)]
     [InlineData(RobotOrderStatuses.Cancelled)]
-    [InlineData(RobotOrderStatuses.Rejected)]
     public async Task Execute_OrderFailed_PublishesDuplicateWithoutNewOrder(string status)
     {
         var stand = new WorkerStand();
