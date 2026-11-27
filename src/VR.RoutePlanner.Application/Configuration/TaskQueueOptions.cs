@@ -27,6 +27,13 @@ public sealed class TaskQueueOptions
     public double MaxWaitMinutes { get; set; } = 30;
 
     /// <summary>
+    /// Порт HTTP-прослушивателя снимка очереди в процессе Workers на <c>127.0.0.1</c>.
+    /// Он же адрес, по которому Api забирает снимок для <c>GET /api/tasks/queue</c>. Ноль выключает
+    /// прослушиватель: тогда Api отвечает <c>503</c>.
+    /// </summary>
+    public int SnapshotPort { get; set; } = 5321;
+
+    /// <summary>
     /// Проверяет параметры на старте сервиса.
     /// </summary>
     /// <returns>Текст ошибки с полным именем ключа либо <c>null</c>, если параметры корректны.</returns>
@@ -56,6 +63,12 @@ public sealed class TaskQueueOptions
         if (MaxWaitMinutes <= 0)
         {
             return $"Routing:TaskQueue:MaxWaitMinutes должен быть больше нуля, получено {MaxWaitMinutes}.";
+        }
+
+        if (SnapshotPort is < 0 or > 65535)
+        {
+            return $"Routing:TaskQueue:SnapshotPort должен быть в диапазоне от 0 до 65535 (0 выключает "
+                + $"прослушиватель), получено {SnapshotPort}.";
         }
 
         return null;

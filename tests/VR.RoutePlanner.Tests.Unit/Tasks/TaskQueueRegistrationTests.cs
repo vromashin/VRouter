@@ -11,9 +11,10 @@ using Xunit;
 namespace VR.RoutePlanner.Tests.Unit.Tasks;
 
 /// <summary>
-/// Регистрация очереди задач: снимок <c>GET /api/tasks/queue</c> и операторские эндпоинты живут
-/// в процессе Api, поэтому очередь, реестр и сервис операторских запросов приходят из
-/// <see cref="ServiceCollectionExtensions.AddInfrastructure"/> (О-1, О-8).
+/// Регистрация очереди задач: очередь, реестр и сервис операторских запросов приходят из
+/// <see cref="ServiceCollectionExtensions.AddInfrastructure"/> (О-1, О-8). Сам снимок
+/// <c>GET /api/tasks/queue</c> Api больше не собирает: очередь и реестр живут в процессе Workers,
+/// а контроллер проксирует снимок оттуда по HTTP.
 /// </summary>
 public sealed class TaskQueueRegistrationTests
 {
@@ -28,7 +29,7 @@ public sealed class TaskQueueRegistrationTests
 
         Assert.Same(queue, provider.GetRequiredService<RobotTaskQueue>());
         Assert.Same(registry, provider.GetRequiredService<RobotTaskRegistry>());
-        Assert.NotNull(new TaskQueueController(queue, registry, time));
+        Assert.Same(time, provider.GetRequiredService<TimeProvider>());
 
         // Операторские эндпоинты идут через очередь: сервис собирается целиком, включая
         // заказы и автопереезды.
@@ -63,8 +64,9 @@ public sealed class TaskQueueRegistrationTests
         services.AddLogging();
         services.AddInfrastructure(configuration);
 
-        // Провайдер без проверки областей видимости: локальный запуск Api спотыкается о нее
-        // еще до правок очереди (LegacyAgvRepository — синглтон со scoped-контекстом).
-        return services.BuildServiceProvider();
+        // Провайдер с проверкой областей видимости, как в рабочем запуске Api: captive dependency
+        // LegacyAgvRepository (синглтон со scoped-контекстом) устранена, репозиторий берет контекст
+        // из IDbContextFactory (см. LegacyAgvRepositoryRegistrationTests).
+        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
     }
 }

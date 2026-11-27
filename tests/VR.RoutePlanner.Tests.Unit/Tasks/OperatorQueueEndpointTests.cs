@@ -6,6 +6,7 @@ using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Kafka;
+using VR.RoutePlanner.Infrastructure.Tasks;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
 using Xunit;
@@ -118,11 +119,11 @@ public sealed class OperatorQueueEndpointTests
             payload: Task("T-TOP")));
         stand.Registry.TryStart("T-RUN", OrderTestData.Serial);
         stand.Registry.SetOrderId("T-RUN", "ORD_00042");
-        var controller = new TaskQueueController(queue, stand.Registry, stand.Time);
 
-        var result = controller.GetQueue();
+        // Снимок собирается один раз: его отдает и Api (прокси снимка из воркеров),
+        // и прослушиватель в процессе Workers.
+        var view = TaskQueueSnapshot.Build(queue, stand.Registry, stand.Time.Now);
 
-        var view = Assert.IsType<TaskQueueSnapshotView>(Assert.IsType<OkObjectResult>(result.Result).Value);
         Assert.Equal(2, view.Count);
         Assert.Equal(["wms:T-TOP", "wms:T-PLAIN"], view.Queue.Select(item => item.Key));
         Assert.Equal([1, 2], view.Queue.Select(item => item.Position));
@@ -142,9 +143,7 @@ public sealed class OperatorQueueEndpointTests
     public void GetQueue_EmptyQueueAndNoRunningTasks_ReturnsEmptySnapshot()
     {
         var time = new TestTimeProvider(new DateTimeOffset(2026, 11, 27, 12, 0, 0, TimeSpan.Zero));
-        var controller = new TaskQueueController(CreateQueue(time), new RobotTaskRegistry(time), time);
-
-        var view = Assert.IsType<TaskQueueSnapshotView>(Assert.IsType<OkObjectResult>(controller.GetQueue().Result).Value);
+        var view = TaskQueueSnapshot.Build(CreateQueue(time), new RobotTaskRegistry(time), time.Now);
 
         Assert.Equal(0, view.Count);
         Assert.Empty(view.Queue);

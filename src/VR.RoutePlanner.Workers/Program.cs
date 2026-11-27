@@ -19,6 +19,10 @@ builder.Services.AddHostedService<Worker>();
 builder.Services.AddHostedService<GraphWarmupWorker>();
 builder.Services.AddHostedService<TrafficReservationCleanupWorker>();
 
+// Снимок очереди задач отдается наружу по HTTP на 127.0.0.1: очередь и реестр диспетчера
+// живут в этом процессе, а Api только проксирует GET /api/tasks/queue (О-8).
+builder.Services.AddHostedService<TaskQueueSnapshotListener>();
+
 var mqttOptions = builder.Configuration
     .GetSection(RoutePlannerOptions.SectionName)
     .GetSection(MqttOptions.SectionName)
