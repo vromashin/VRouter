@@ -18,10 +18,17 @@ namespace VR.RoutePlanner.Workers;
 /// </summary>
 public sealed class RobotRelocationWorker : BackgroundService
 {
+    /// <summary>Причина занятости: у робота есть активный заказ в <c>vrt_RobotOrder</c>.</summary>
+    private const string BusyActiveOrder = "активный заказ";
+
+    /// <summary>Причина занятости: робот исполняет задачу очереди по реестру диспетчера.</summary>
+    private const string BusyQueueTask = "исполняемая задача очереди";
+
     private readonly IRobotStateReader _states;
     private readonly IRobotOrderRepository _orders;
     private readonly RobotRelocationService _relocation;
     private readonly RobotTaskQueue _queue;
+    private readonly RobotTaskRegistry _registry;
     private readonly IOptions<ChargingOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotRelocationWorker> _logger;
@@ -51,6 +58,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="orders">Хранилище заказов: авторитетная занятость узлов.</param>
     /// <param name="relocation">Сервис автопереездов.</param>
     /// <param name="queue">Очередь задач робота: непустая очередь отменяет парковку по простою (О-14).</param>
+    /// <param name="registry">Реестр задач: робот с исполняемой задачей не получает автопереезд.</param>
     /// <param name="options">Параметры <c>Routing:Charging</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
@@ -59,6 +67,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         IRobotOrderRepository orders,
         RobotRelocationService relocation,
         RobotTaskQueue queue,
+        RobotTaskRegistry registry,
         IOptions<ChargingOptions> options,
         TimeProvider time,
         ILogger<RobotRelocationWorker> logger)
@@ -67,6 +76,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(orders);
         ArgumentNullException.ThrowIfNull(relocation);
         ArgumentNullException.ThrowIfNull(queue);
+        ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
@@ -75,6 +85,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         _orders = orders;
         _relocation = relocation;
         _queue = queue;
+        _registry = registry;
         _options = options;
         _time = time;
         _logger = logger;
@@ -140,6 +151,10 @@ public sealed class RobotRelocationWorker : BackgroundService
             .GroupBy(order => order.AgvSerialNumber, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
 
+        // Занятость роботов на тик: активный заказ в базе либо исполняемая задача диспетчера.
+        // Робот, занятый заказом WMS, не принимает VDA-заказ переезда (стенд: NO_ACCEPT).
+        var busy = BusyRobots(activeBySerial);
+
         // Карты тика: один запрос на карту, дальше кэш репозитория графов.
         var graphs = await LoadGraphsAsync(states, ct).ConfigureAwait(false);
 
@@ -178,11 +193,13 @@ public sealed class RobotRelocationWorker : BackgroundService
         var occupancy = _relocation.BuildOccupancy(states, activeOrders);
 
         // 3. Пакет зарядки: заявки → сортировка по заряду и серийнику → выдача по одной.
-        var charged = await ChargeBatchAsync(states, machines, occupancy, now, options, ct).ConfigureAwait(false);
+        var charged = await ChargeBatchAsync(states, machines, busy, occupancy, now, options, ct)
+            .ConfigureAwait(false);
 
         // 4. Пакет парковки: роботы в Idle, у кого истекло WaitingMinutes и кто не получил
         //    заказ на зарядку в этом тике.
-        await ParkingBatchAsync(states, machines, occupancy, charged, now, options, ct).ConfigureAwait(false);
+        await ParkingBatchAsync(states, machines, busy, occupancy, charged, now, options, ct)
+            .ConfigureAwait(false);
 
         // 5. Резервы терминальных заказов и ушедших роботов.
         var released = _relocation.ReleaseReservations(activeOrders, states, now);
@@ -195,6 +212,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     private async Task<HashSet<string>> ChargeBatchAsync(
         IReadOnlyCollection<RobotSnapshot> states,
         Dictionary<string, RobotRelocationState> machines,
+        IReadOnlyDictionary<string, string> busy,
         RelocationOccupancy occupancy,
         DateTimeOffset now,
         ChargingOptions options,
@@ -208,6 +226,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         var candidates = states
             .Where(snapshot => IsFreeForCharge(machines, snapshot.SerialNumber))
             .Where(snapshot => snapshot.BatteryCharge < options.LowerLimit)
+            .Where(snapshot => !busy.ContainsKey(snapshot.SerialNumber))
             .Where(snapshot => RetryAllowed(snapshot.SerialNumber, RelocationNodeTypes.Charging, now, options))
             .OrderBy(snapshot => snapshot.BatteryCharge)
             .ThenBy(snapshot => snapshot.SerialNumber, StringComparer.Ordinal)
@@ -215,6 +234,12 @@ public sealed class RobotRelocationWorker : BackgroundService
 
         foreach (var snapshot in candidates)
         {
+            if (await SkipBusyAsync(snapshot.SerialNumber, RelocationNodeTypes.Charging, busy, ct)
+                .ConfigureAwait(false))
+            {
+                continue;
+            }
+
             var result = await TryRelocateAsync(
                 snapshot,
                 RelocationNodeTypes.Charging,
@@ -234,6 +259,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     private async Task ParkingBatchAsync(
         IReadOnlyCollection<RobotSnapshot> states,
         Dictionary<string, RobotRelocationState> machines,
+        IReadOnlyDictionary<string, string> busy,
         RelocationOccupancy occupancy,
         HashSet<string> charged,
         DateTimeOffset now,
@@ -261,6 +287,7 @@ public sealed class RobotRelocationWorker : BackgroundService
             .Where(snapshot => IsParkingCandidate(machines, snapshot, options))
             .Where(snapshot => snapshot.BatteryCharge >= options.LowerLimit)
             .Where(snapshot => !charged.Contains(snapshot.SerialNumber))
+            .Where(snapshot => !busy.ContainsKey(snapshot.SerialNumber))
             .Where(snapshot => _idleSince.TryGetValue(snapshot.SerialNumber, out var idleSince)
                 && now - idleSince >= waiting)
             .Where(snapshot => RetryAllowed(snapshot.SerialNumber, RelocationNodeTypes.Parking, now, options))
@@ -270,6 +297,12 @@ public sealed class RobotRelocationWorker : BackgroundService
 
         foreach (var snapshot in candidates)
         {
+            if (await SkipBusyAsync(snapshot.SerialNumber, RelocationNodeTypes.Parking, busy, ct)
+                .ConfigureAwait(false))
+            {
+                continue;
+            }
+
             await TryRelocateAsync(
                 snapshot,
                 RelocationNodeTypes.Parking,
@@ -278,6 +311,64 @@ public sealed class RobotRelocationWorker : BackgroundService
                 options,
                 ct).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Карта занятости роботов на тик: серийный номер → причина, по которой автопереезд запрещен.
+    /// Активный заказ берется из тика, исполняемая задача — из реестра диспетчера.
+    /// </summary>
+    /// <param name="activeBySerial">Активные заказы тика по роботам.</param>
+    /// <returns>Занятые роботы и причина.</returns>
+    private Dictionary<string, string> BusyRobots(IReadOnlyDictionary<string, RobotOrder> activeBySerial)
+    {
+        var busy = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var serial in activeBySerial.Keys)
+        {
+            busy[serial] = BusyActiveOrder;
+        }
+
+        foreach (var run in _registry.Running())
+        {
+            busy.TryAdd(run.SerialNumber, BusyQueueTask);
+        }
+
+        return busy;
+    }
+
+    /// <summary>
+    /// Проверяет занятость робота прямо перед созданием автопереезда и пишет одну строку
+    /// уровня Debug: ошибкой это не является, повтор будет на следующем тике обычным порядком.
+    /// </summary>
+    /// <param name="serial">Серийный номер робота.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="busy">Занятость роботов на тик.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если робот занят и переезд создавать нельзя.</returns>
+    private async Task<bool> SkipBusyAsync(
+        string serial,
+        string nodeType,
+        IReadOnlyDictionary<string, string> busy,
+        CancellationToken ct)
+    {
+        if (!busy.TryGetValue(serial, out var reason))
+        {
+            // Перепроверка перед заказом: между началом тика и выдачей переезда диспетчер
+            // мог выдать роботу задачу WMS, и его заказ уже в базе.
+            var active = await _orders.GetActiveForRobotAsync(serial, ct).ConfigureAwait(false);
+            if (active is null)
+            {
+                return false;
+            }
+
+            reason = BusyActiveOrder;
+        }
+
+        _logger.LogDebug(
+            "Робот {Serial}: переезд на {Type} не создается, робот занят ({Reason})",
+            serial,
+            nodeType,
+            reason);
+        return true;
     }
 
     private async Task<RobotRelocationResult> TryRelocateAsync(

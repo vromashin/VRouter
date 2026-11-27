@@ -320,6 +320,79 @@ public sealed class RobotRelocationWorkerTests
         Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
     }
 
+    [Fact]
+    public async Task TickAsync_QueueTaskRunning_DoesNotParkIdleRobot()
+    {
+        // Робот исполняет задачу очереди: переезд в парковку не создается, иначе VDA-заказ
+        // переезда получит отказ (стенд: NO_ACCEPT на ORD_00223..ORD_00225).
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 90);
+        harness.Registry.TryStart("T-1", RelocationFixtures.Serial);
+        var worker = CreateWorker(harness);
+
+        await worker.TickAsync(Ct);
+        harness.Time.Now = harness.Time.Now.AddMinutes(6);
+        await worker.TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+    }
+
+    [Fact]
+    public async Task TickAsync_QueueTaskRunning_DoesNotSendRobotToCharge()
+    {
+        // Занятому задачей роботу не создается и переезд на зарядку.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        harness.Registry.TryStart("T-1", RelocationFixtures.Serial);
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+    }
+
+    [Fact]
+    public async Task TickAsync_OrderAppearedAfterTickSnapshot_DoesNotPark()
+    {
+        // Заказ появился между снимком активных заказов и выдачей переезда: перед созданием
+        // заказа занятость перепроверяется точечным запросом.
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 90);
+        harness.Repository.Orders["ORD_00223"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00223",
+            RobotOrderStatuses.Executing,
+            "wa101");
+        harness.Repository.InvisibleToActiveList.Add("ORD_00223");
+        var worker = CreateWorker(harness);
+
+        await worker.TickAsync(Ct);
+        harness.Time.Now = harness.Time.Now.AddMinutes(6);
+        await worker.TickAsync(Ct);
+
+        Assert.Equal("ORD_00223", Assert.Single(harness.Repository.Orders).Key);
+    }
+
+    [Fact]
+    public async Task TickAsync_OrderAppearedAfterTickSnapshot_DoesNotCharge()
+    {
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        harness.Repository.Orders["ORD_00224"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00224",
+            RobotOrderStatuses.Executing,
+            "wa101");
+        harness.Repository.InvisibleToActiveList.Add("ORD_00224");
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Equal("ORD_00224", Assert.Single(harness.Repository.Orders).Key);
+    }
+
     private static RobotRelocationWorker CreateWorker(
         RelocationFixtures.Harness harness,
         ChargingOptions? options = null) =>
@@ -328,6 +401,7 @@ public sealed class RobotRelocationWorkerTests
             harness.Repository,
             harness.Service,
             harness.Queue,
+            harness.Registry,
             new FixedOptions<ChargingOptions>(options ?? harness.Charging),
             harness.Time,
             NullLogger<RobotRelocationWorker>.Instance);

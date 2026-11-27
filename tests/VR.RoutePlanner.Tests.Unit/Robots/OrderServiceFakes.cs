@@ -45,6 +45,13 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
 
     private List<string> DeletedOrders { get; } = new();
 
+    /// <summary>
+    /// Заказы, которые еще не видны снимку <see cref="GetActiveAsync"/>, но видны точечному
+    /// <see cref="GetActiveForRobotAsync"/>: так воспроизводится гонка между началом тика
+    /// автопереездов и выдачей задачи WMS.
+    /// </summary>
+    public HashSet<string> InvisibleToActiveList { get; } = new(StringComparer.Ordinal);
+
     public Task SaveAsync(RobotOrder order, CancellationToken ct)
     {
         if (SaveError is not null)
@@ -101,7 +108,10 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
         lock (_gate)
         {
             return Task.FromResult<IReadOnlyList<RobotOrder>>(
-                Orders.Values.Where(order => active.Contains(order.Status)).ToList());
+                Orders.Values
+                    .Where(order => active.Contains(order.Status)
+                        && !InvisibleToActiveList.Contains(order.OrderId))
+                    .ToList());
         }
     }
 
