@@ -532,14 +532,14 @@ public sealed class SimpleTaskWorkerLegTests
         var stand = new TaskOrderStand(new OrderOptions { ReleasedNodes = 0 });
 
         // Первое чтение state - робот в старте без заказа; дальше он уже в узле подбора
-        // (номер заказа известен: FakeNumberSource начинает с 4331).
+        // под детерминированным заказом задачи TSK:<taskId> (О-7).
         stand.States.Sequence.Enqueue(OrderTestData.Snapshot(
             null,
             receivedAt: stand.Time.Now,
             lastNodeId: stand.Start.NodeId,
             positionX: stand.Start.X,
             positionY: stand.Start.Y));
-        stand.AtPick($"ORD_{stand.Numbers.Next:D5}");
+        stand.AtPick("TSK:T-1");
 
         var worker = new SimpleTaskWorker(
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
@@ -569,7 +569,9 @@ public sealed class SimpleTaskWorkerLegTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var order = await worker.PublishLegsAsync(task, OrderTestData.Serial, timeout.Token);
 
-        Assert.Equal(1, stand.Numbers.Calls);
+        // Заказ задачи детерминирован (О-7): номер счётчика не занимается.
+        Assert.Equal("TSK:T-1", order.OrderId);
+        Assert.Equal(0, stand.Numbers.Calls);
         Assert.Equal(2, stand.Publisher.Orders.Count);
         Assert.All(
             [stand.Message(0), stand.Message(1)],

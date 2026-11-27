@@ -203,6 +203,11 @@ public sealed class RobotOrderService
     /// </param>
     /// <param name="targetNodeActionBlockingType">Блокирующий тип этого действия; <c>null</c> — <c>SOFT</c>.</param>
     /// <param name="targetNodeActionParameters">Параметры действия целевого узла.</param>
+    /// <param name="orderIdOverride">
+    /// Явный идентификатор заказа вместо номера из <see cref="IRobotOrderNumberSource"/>: нужен
+    /// задачам WMS, где <c>orderId</c> детерминирован (<c>TSK:&lt;taskId&gt;</c>, О-7). Счётчик
+    /// номеров при этом не занимается.
+    /// </param>
     /// <returns>Созданный заказ.</returns>
     /// <exception cref="OrderInProgressException">У робота уже есть незавершенный заказ.</exception>
     /// <exception cref="OrderRejectedException">Заказ не создан: карта, узел или маршрут недоступны.</exception>
@@ -216,7 +221,8 @@ public sealed class RobotOrderService
         CancellationToken ct,
         string? targetNodeActionType = null,
         string? targetNodeActionBlockingType = null,
-        IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null)
+        IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
+        string? orderIdOverride = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mapId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
@@ -266,8 +272,9 @@ public sealed class RobotOrderService
         if (from.Id == to.Id && !stationary)
         {
             // Робот уже стоит на узле подъезда: движение не нужно, сразу фиксируем выполнение.
-            var immediateNumber = await _numbers.NextAsync(ct).ConfigureAwait(false);
-            var immediateId = $"ORD_{immediateNumber:D5}";
+            var immediateId = string.IsNullOrWhiteSpace(orderIdOverride)
+                ? $"ORD_{await _numbers.NextAsync(ct).ConfigureAwait(false):D5}"
+                : orderIdOverride;
             var immediateNow = _time.GetUtcNow();
             var immediate = new RobotOrder(
                 immediateId,
@@ -315,8 +322,9 @@ public sealed class RobotOrderService
             snapshot?.PositionX,
             snapshot?.PositionY);
 
-        var number = await _numbers.NextAsync(ct).ConfigureAwait(false);
-        var orderId = $"ORD_{number:D5}";
+        var orderId = string.IsNullOrWhiteSpace(orderIdOverride)
+            ? $"ORD_{await _numbers.NextAsync(ct).ConfigureAwait(false):D5}"
+            : orderIdOverride;
         var now = _time.GetUtcNow();
         var headerId = _headers.Next();
 

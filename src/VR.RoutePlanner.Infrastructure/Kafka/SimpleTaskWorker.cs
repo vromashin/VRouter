@@ -25,6 +25,18 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Состояние связи робота, при котором он годится в кандидаты (О-12).</summary>
     private const string OnlineState = "ONLINE";
 
+    /// <summary>Префикс идентификатора заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7).</summary>
+    private const string TaskOrderIdPrefix = "TSK:";
+
+    /// <summary>Статусы заказа, в которых задача считается исполняемой (О-7).</summary>
+    private static readonly string[] ActiveOrderStatuses =
+    [
+        RobotOrderStatuses.Draft,
+        RobotOrderStatuses.Sent,
+        RobotOrderStatuses.Accepted,
+        RobotOrderStatuses.Executing,
+    ];
+
     private readonly IOptions<KafkaOptions> _kafka;
     private readonly RobotOrderService orders;
     private readonly ILegacyAgvRepository agvs;
@@ -487,6 +499,60 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
+    /// Проверяет, не создан ли уже заказ задачи WMS (О-7). Идентификатор заказа задачи
+    /// детерминирован — <c>TSK:&lt;taskId&gt;</c>, — поэтому повторная доставка из Kafka после
+    /// рестарта процесса находит прежний заказ в <c>vrt_RobotOrder</c> и второго не создает.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если повтор пропущен и создавать заказ не нужно.</returns>
+    internal async Task<bool> SkipDuplicateAsync(WmsTask task, CancellationToken ct)
+    {
+        var orderId = TaskOrderId(task.TaskId);
+        var existing = await _orderRepository.GetAsync(orderId, ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(existing.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+        {
+            // Finished второй раз не публикуется: WMS уже получила результат задачи.
+            logger.LogInformation(
+                "Задача {TaskId}: задача уже выполнена, повтор пропущен (заказ {OrderId})",
+                task.TaskId,
+                orderId);
+            _registry.Finish(task.TaskId, RobotTaskRunState.Finished);
+            return true;
+        }
+
+        if (ActiveOrderStatuses.Contains(existing.Status))
+        {
+            logger.LogInformation(
+                "Задача {TaskId}: задача уже исполняется, повтор пропущен (заказ {OrderId}, статус {Status})",
+                task.TaskId,
+                orderId,
+                existing.Status);
+            return true;
+        }
+
+        // Failed, Cancelled (и прочие терминальные): задача не выполнена, но новый заказ
+        // не создается — WMS узнает об отказе по причине DUPLICATE (О-8).
+        logger.LogWarning(
+            "Задача {TaskId}: повтор пропущен, заказ {OrderId} в статусе {Status}, причина {Reason}",
+            task.TaskId,
+            orderId,
+            existing.Status,
+            RobotTaskQueue.CodeDuplicate);
+        await PublishFailedAsync(task.TaskId, RobotTaskQueue.CodeDuplicate, ct).ConfigureAwait(false);
+        _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
+        return true;
+    }
+
+    /// <summary>Идентификатор заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7).</summary>
+    private static string TaskOrderId(string taskId) => TaskOrderIdPrefix + taskId;
+
+    /// <summary>
     /// Исполняет задачу выбранным роботом: публикует <c>Running</c>, ведет заказ и публикует
     /// <c>Finished</c> либо <c>Failed</c>.
     /// </summary>
@@ -495,6 +561,13 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="ct">Токен отмены.</param>
     internal async Task ExecuteAsync(WmsTask task, string serialNumber, CancellationToken ct)
     {
+        // О-7: заказ задачи WMS детерминирован, поэтому повтор по TaskId ловится по vrt_RobotOrder,
+        // даже если реестр в памяти пуст после рестарта процесса.
+        if (await SkipDuplicateAsync(task, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
         logger.LogInformation(
             "Задача {TaskId}: действий {Count}, первое {First}, робот {Serial}",
             task.TaskId,
@@ -594,8 +667,22 @@ public sealed class SimpleTaskWorker : BackgroundService
                 // Completed здесь только у заказа, закрытого сразу (робот уже в нерабочем узле):
                 // следующему действию нужен новый заказ.
                 await WaitFreeAsync(serialNumber, ct).ConfigureAwait(false);
+
+                // О-7: первый заказ задачи получает детерминированный идентификатор TSK:<taskId>,
+                // повторное исполнение задачи второй заказ не создаст. Дальнейшие заказы задачи
+                // (робот уже стоял в узле и заказ закрылся сразу) остаются на номерах счётчика:
+                // на задачу приходится один orderId, а повтор ловится по первому.
+                var overrideOrderId = order is null ? TaskOrderId(task.TaskId) : null;
                 order = await orders
-                    .CreateTaskOrderAsync(task.AreaWmsId, serialNumber, action.Location, hasLoad, finalTarget, targetAction, ct)
+                    .CreateTaskOrderAsync(
+                        task.AreaWmsId,
+                        serialNumber,
+                        action.Location,
+                        hasLoad,
+                        finalTarget,
+                        targetAction,
+                        ct,
+                        orderIdOverride: overrideOrderId)
                     .ConfigureAwait(false);
             }
             else
