@@ -55,6 +55,12 @@ public sealed class ChargingOptions
     public bool AutoStopCharging { get; set; }
 
     /// <summary>
+    /// Ожидание снятия признака зарядки после <c>stopCharging</c> перед выдачей задачи WMS
+    /// роботу на станции (О-14), секунды.
+    /// </summary>
+    public double StopChargingTimeoutSeconds { get; set; } = 30;
+
+    /// <summary>
     /// Проверяет параметры на старте сервиса.
     /// </summary>
     /// <returns>Текст ошибки с полным именем ключа либо <c>null</c>, если параметры корректны.</returns>
@@ -109,6 +115,12 @@ public sealed class ChargingOptions
         if (OccupiedRadiusMeters <= 0)
         {
             return $"Routing:Charging:OccupiedRadiusMeters должен быть больше нуля, получено {OccupiedRadiusMeters}.";
+        }
+
+        if (StopChargingTimeoutSeconds <= 0)
+        {
+            return "Routing:Charging:StopChargingTimeoutSeconds должен быть больше нуля, "
+                + $"получено {StopChargingTimeoutSeconds}.";
         }
 
         if (PublishChargingCompleted && string.IsNullOrWhiteSpace(ChargingCompletedTopic))

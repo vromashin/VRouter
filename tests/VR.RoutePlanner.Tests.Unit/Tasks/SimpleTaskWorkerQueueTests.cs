@@ -188,14 +188,23 @@ internal sealed class WorkerStand
     public const string PickNodeId = "wa501";
     public const string DropNodeId = "wa502";
 
-    public WorkerStand(TaskQueueOptions? queueOptions = null)
+    /// <summary>Узел <c>CHARGING</c> стенда: робот на нем считается заряжающимся (О-14).</summary>
+    public const string ChargingNodeId = "ch1";
+
+    /// <summary>Узел <c>PARKING</c> стенда (О-14).</summary>
+    public const string ParkingNodeId = "pk1";
+
+    public WorkerStand(TaskQueueOptions? queueOptions = null, ChargingOptions? chargingOptions = null)
     {
+        Charging = chargingOptions ?? new ChargingOptions();
         Start = OrderFixtures.Node("wa500", 0, 0);
         Pick = OrderFixtures.Node(PickNodeId, 4, 0, "WORKING");
         Drop = OrderFixtures.Node(DropNodeId, 8, 0, "WORKING");
+        ChargingNode = OrderFixtures.Node(ChargingNodeId, 12, 0, RelocationNodeTypes.Charging);
+        ParkingNode = OrderFixtures.Node(ParkingNodeId, 14, 0, RelocationNodeTypes.Parking);
         var toPick = OrderFixtures.Edge(Start, Pick, "801-wa500-wa501");
         var toDrop = OrderFixtures.Edge(Pick, Drop, "801-wa501-wa502");
-        Graph = OrderFixtures.Graph([Start, Pick, Drop], [toPick, toDrop]);
+        Graph = OrderFixtures.Graph([Start, Pick, Drop, ChargingNode, ParkingNode], [toPick, toDrop]);
 
         Planner.Routes[(Start.Id, Pick.Id)] = OrderFixtures.Route([(toPick.EdgeId, RouteEdgeDirection.Forward)]);
         Planner.Routes[(Pick.Id, Drop.Id)] = OrderFixtures.Route([(toDrop.EdgeId, RouteEdgeDirection.Forward)]);
@@ -236,6 +245,7 @@ internal sealed class WorkerStand
             OperatorTasks,
             Events,
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+            new FixedOptions<ChargingOptions>(Charging),
             Time,
             Log)
         {
@@ -250,6 +260,15 @@ internal sealed class WorkerStand
     public WarehouseNode Pick { get; }
 
     public WarehouseNode Drop { get; }
+
+    /// <summary>Узел <c>CHARGING</c> стенда (О-14).</summary>
+    public WarehouseNode ChargingNode { get; }
+
+    /// <summary>Узел <c>PARKING</c> стенда (О-14).</summary>
+    public WarehouseNode ParkingNode { get; }
+
+    /// <summary>Параметры <c>Routing:Charging</c> стенда.</summary>
+    public ChargingOptions Charging { get; }
 
     public WarehouseGraph Graph { get; }
 

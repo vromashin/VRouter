@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Workers;
@@ -281,6 +282,44 @@ public sealed class RobotRelocationWorkerTests
         Assert.Empty(harness.Repository.Orders);
     }
 
+    [Fact]
+    public async Task TickAsync_QueueNotEmpty_DoesNotParkOnIdle()
+    {
+        // О-14: пока в очереди есть задачи WMS, парковка по простою не создается.
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 90);
+        harness.Queue.Enqueue(RobotTaskQueueItem.Wms("T-1", harness.Time.Now));
+        var worker = CreateWorker(harness);
+
+        await worker.TickAsync(Ct);
+        harness.Time.Now = harness.Time.Now.AddMinutes(6);
+        await worker.TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+
+        // Очередь опустела: парковка по простою снова создается.
+        harness.Queue.Remove(RobotTaskQueueItem.WmsKey("T-1"));
+        harness.Time.Now = harness.Time.Now.AddMinutes(1);
+        await worker.TickAsync(Ct);
+
+        Assert.Equal("pk1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task TickAsync_QueueNotEmpty_LowBatteryStillGoesToCharge()
+    {
+        // Автозарядка по низкому заряду не ограничена непустой очередью (О-14).
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        harness.Queue.Enqueue(RobotTaskQueueItem.Wms("T-1", harness.Time.Now));
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
     private static RobotRelocationWorker CreateWorker(
         RelocationFixtures.Harness harness,
         ChargingOptions? options = null) =>
@@ -288,6 +327,7 @@ public sealed class RobotRelocationWorkerTests
             harness.States,
             harness.Repository,
             harness.Service,
+            harness.Queue,
             new FixedOptions<ChargingOptions>(options ?? harness.Charging),
             harness.Time,
             NullLogger<RobotRelocationWorker>.Instance);

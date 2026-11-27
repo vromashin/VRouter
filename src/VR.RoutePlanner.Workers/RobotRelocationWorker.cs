@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Robots;
 
@@ -20,6 +21,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly IRobotStateReader _states;
     private readonly IRobotOrderRepository _orders;
     private readonly RobotRelocationService _relocation;
+    private readonly RobotTaskQueue _queue;
     private readonly IOptions<ChargingOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotRelocationWorker> _logger;
@@ -48,6 +50,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="states">Последние состояния роботов.</param>
     /// <param name="orders">Хранилище заказов: авторитетная занятость узлов.</param>
     /// <param name="relocation">Сервис автопереездов.</param>
+    /// <param name="queue">Очередь задач робота: непустая очередь отменяет парковку по простою (О-14).</param>
     /// <param name="options">Параметры <c>Routing:Charging</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
@@ -55,6 +58,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         IRobotStateReader states,
         IRobotOrderRepository orders,
         RobotRelocationService relocation,
+        RobotTaskQueue queue,
         IOptions<ChargingOptions> options,
         TimeProvider time,
         ILogger<RobotRelocationWorker> logger)
@@ -62,6 +66,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(states);
         ArgumentNullException.ThrowIfNull(orders);
         ArgumentNullException.ThrowIfNull(relocation);
+        ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
@@ -69,6 +74,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         _states = states;
         _orders = orders;
         _relocation = relocation;
+        _queue = queue;
         _options = options;
         _time = time;
         _logger = logger;
@@ -235,6 +241,16 @@ public sealed class RobotRelocationWorker : BackgroundService
         CancellationToken ct)
     {
         var waiting = TimeSpan.FromMinutes(options.WaitingMinutes);
+
+        // О-14: пока в очереди есть задачи WMS, переезд в парковку по простою не создается:
+        // иначе робот уезжает парковаться вместо того, чтобы взять задачу. Автозарядка
+        // по низкому заряду этим не ограничена, она идет в ChargeBatchAsync.
+        var queued = _queue.Count;
+        if (queued > 0)
+        {
+            _logger.LogDebug("Парковка по простою не создается: в очереди {Count} задач", queued);
+            return;
+        }
 
         // Д-3.5: первым паркуется тот, кто дольше простаивает, тай-брейк по серийному номеру.
         // Робот с зарядом ниже LowerLimit в парковку не попадает: зарядка приоритетнее, иначе

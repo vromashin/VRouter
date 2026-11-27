@@ -1,0 +1,24 @@
+О-14: пороги заряда, stopCharging перед заказом, парковка при непустой очереди.
+Ветка ai/task-queue, база bea39f1.
+
+1) dotnet build VR.RoutePlanner.sln -c Release
+   VR.RoutePlanner.Workers -> src\VR.RoutePlanner.Workers\bin\Release\net9.0\VR.RoutePlanner.Workers.dll
+   VR.RoutePlanner.Tests.Unit -> tests\VR.RoutePlanner.Tests.Unit\bin\Release\net9.0\VR.RoutePlanner.Tests.Unit.dll
+   Сборка успешно завершена.
+       Предупреждений: 0
+       Ошибок: 0
+
+2) powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+   Пройден! : не пройдено 0, пройдено   1, пропущено 0, всего   1 - VR.RoutePlanner.Tests.Simulation.dll (net9.0)
+   Пройден! : не пройдено 0, пройдено   1, пропущено 0, всего   1 - VR.RoutePlanner.Tests.Load.dll (net9.0)
+   Пройден! : не пройдено 0, пройдено  13, пропущено 0, всего  13 - VR.RoutePlanner.Tests.Contracts.dll (net9.0)
+   Пройден! : не пройдено 0, пройдено 497, пропущено 0, всего 497 - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+   Пройден! : не пройдено 0, пройдено  44, пропущено 0, всего  44 - VR.RoutePlanner.Tests.Integration.dll (net9.0)
+
+Новые тесты О-14:
+- tests/VR.RoutePlanner.Tests.Unit/Tasks/SimpleTaskWorkerChargingTests.cs
+  парковка выше/ниже LowerLimit, станция ниже TargetLimit, обычный узел с низким зарядом,
+  stopCharging до заказа и заказ после снятия признака, CHARGING_NOT_STOPPED с возвратом задачи
+  в очередь и паузой повторной выдачи тому же роботу.
+- tests/VR.RoutePlanner.Tests.Unit/Robots/RobotRelocationWorkerTests.cs
+  TickAsync_QueueNotEmpty_DoesNotParkOnIdle, TickAsync_QueueNotEmpty_LowBatteryStillGoesToCharge.

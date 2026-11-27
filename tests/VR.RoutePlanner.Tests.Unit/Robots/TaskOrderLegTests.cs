@@ -552,6 +552,7 @@ public sealed class SimpleTaskWorkerLegTests
             stand.OperatorTasks,
             new FakeTaskEventPublisher(),
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+            new FixedOptions<ChargingOptions>(new ChargingOptions()),
             stand.Time,
             NullLogger<SimpleTaskWorker>.Instance)
         {

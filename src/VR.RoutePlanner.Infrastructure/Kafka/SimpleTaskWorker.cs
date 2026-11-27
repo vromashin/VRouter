@@ -48,10 +48,18 @@ public sealed class SimpleTaskWorker : BackgroundService
     private readonly OperatorTaskService _operatorTasks;
     private readonly ITaskEventPublisher _events;
     private readonly IOptions<Application.Configuration.RoutePlannerOptions> _orderOptions;
+    private readonly IOptions<Application.Configuration.ChargingOptions> _chargingOptions;
     private readonly TimeProvider _time;
     private readonly ILogger<SimpleTaskWorker> logger;
 
     private readonly DateTimeOffset _startedAt;
+
+    /// <summary>
+    /// Роботы, которым задача не выдавалась из-за не снятого признака заряда: серийный номер →
+    /// момент, до которого робот пропускается. Иначе диспетчер забирал бы задачу у того же
+    /// робота каждый проход (О-14).
+    /// </summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _chargingBlocked = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Занятые роботы: серийный номер → задача, которую робот исполняет сейчас. Заказ задачи
@@ -82,6 +90,7 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="operatorTasks">Операторские запросы из очереди (О-1).</param>
     /// <param name="events">Публикация событий задач в <c>tasks-events</c>.</param>
     /// <param name="orderOptions">Параметры <c>Routing</c>.</param>
+    /// <param name="chargingOptions">Параметры <c>Routing:Charging</c>: пороги заряда и таймаут <c>stopCharging</c> (О-14).</param>
     /// <param name="time">Источник времени: ожидание в очереди и время постановки.</param>
     /// <param name="logger">Журнал.</param>
     public SimpleTaskWorker(
@@ -95,6 +104,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         OperatorTaskService operatorTasks,
         ITaskEventPublisher events,
         IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
+        IOptions<Application.Configuration.ChargingOptions> chargingOptions,
         TimeProvider time,
         ILogger<SimpleTaskWorker> logger)
     {
@@ -108,6 +118,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(operatorTasks);
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(orderOptions);
+        ArgumentNullException.ThrowIfNull(chargingOptions);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -121,6 +132,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         _operatorTasks = operatorTasks;
         _events = events;
         _orderOptions = orderOptions;
+        _chargingOptions = chargingOptions;
         _time = time;
         this.logger = logger;
         _startedAt = time.GetUtcNow();
@@ -660,6 +672,12 @@ public sealed class SimpleTaskWorker : BackgroundService
         var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
         var active = await _orderRepository.GetActiveAsync(ct).ConfigureAwait(false);
         var busy = active.Select(order => order.AgvSerialNumber).ToHashSet(StringComparer.Ordinal);
+        var graph = await ChargingGraphAsync(ct).ConfigureAwait(false);
+        var options = _chargingOptions.Value;
+
+        // Пауза после отказа stopCharging живет в реальном времени: она же отсчитывается
+        // в ReleaseChargingAsync.
+        var now = DateTimeOffset.UtcNow;
 
         var candidates = new List<RobotCandidate>(rows.Count);
         foreach (var row in rows)
@@ -672,12 +690,58 @@ public sealed class SimpleTaskWorker : BackgroundService
                 continue;
             }
 
+            // О-14: парковка с зарядом ниже LowerLimit ждет автозарядку, станция выдает задачу
+            // только с зарядом не ниже TargetLimit. Узел берется из LastNodeId по графу карты.
+            var nodeType = RobotChargePolicy.NodeTypeOf(graph, row.LastNodeId);
+            if (!RobotChargePolicy.CanReceiveTask(nodeType, row.BatteryCharge, options.LowerLimit, options.TargetLimit))
+            {
+                logger.LogDebug(
+                    "Робот {Serial}: узел {Node} ({Type}), заряд {Charge:F1}% — задача не выдается (О-14)",
+                    row.SerialNumber,
+                    row.LastNodeId,
+                    nodeType,
+                    row.BatteryCharge);
+                continue;
+            }
+
+            if (_chargingBlocked.TryGetValue(row.SerialNumber, out var blockedUntil))
+            {
+                if (now < blockedUntil)
+                {
+                    continue;
+                }
+
+                _chargingBlocked.TryRemove(row.SerialNumber, out _);
+            }
+
             candidates.Add(new RobotCandidate(row.SerialNumber, row.PositionX, row.PositionY, row.HasLoad));
         }
 
         // Порядок кандидатов не зависит от порядка строк таблицы: выбор воспроизводим.
         candidates.Sort((left, right) => string.CompareOrdinal(left.SerialNumber, right.SerialNumber));
         return candidates;
+    }
+
+    /// <summary>
+    /// Граф карты автопереездов (<c>Routing:Charging:MapId</c>): по нему определяется тип узла
+    /// под роботом (О-14). Недоступная карта не мешает выдаче задач.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Граф карты либо <c>null</c>, если карта недоступна.</returns>
+    private async Task<WarehouseGraph?> ChargingGraphAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _graphs.LoadAsync(_chargingOptions.Value.MapId, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Карта {Map} недоступна, узел робота не учитывается при выдаче задачи",
+                _chargingOptions.Value.MapId);
+            return null;
+        }
     }
 
     /// <summary>
@@ -787,6 +851,13 @@ public sealed class SimpleTaskWorker : BackgroundService
                 return;
             }
 
+            // О-14: роботу на зарядке сначала отправляется stopCharging, заказ уходит только
+            // после снятия признака заряда. Не снялся — задача возвращается в очередь без заказа.
+            if (!await ReleaseChargingAsync(task, serialNumber, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
             logger.LogInformation(
                 "Задача {TaskId}: действий {Count}, первое {First}, робот {Serial}",
                 task.TaskId,
@@ -852,6 +923,105 @@ public sealed class SimpleTaskWorker : BackgroundService
                 .ConfigureAwait(false);
             _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
         }
+    }
+
+    /// <summary>
+    /// Готовит робота на зарядке к задаче WMS (О-14): отправляет <c>stopCharging</c> и ждет,
+    /// пока у робота снимется признак заряда. Если признак не снялся за
+    /// <c>Routing:Charging:StopChargingTimeoutSeconds</c>, задача возвращается в очередь
+    /// с причиной <see cref="RobotTaskQueue.CodeChargingNotStopped"/>, заказ не создается.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, выбранный диспетчером.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если заказ можно создавать.</returns>
+    private async Task<bool> ReleaseChargingAsync(WmsTask task, string serialNumber, CancellationToken ct)
+    {
+        var options = _chargingOptions.Value;
+        var row = await FindAgvAsync(serialNumber, ct).ConfigureAwait(false);
+        var nodeType = RobotChargePolicy.NodeTypeOf(
+            await ChargingGraphAsync(ct).ConfigureAwait(false),
+            row?.LastNodeId);
+        if (!RobotChargePolicy.IsOnCharging(nodeType, row?.IsCharging == true))
+        {
+            return true;
+        }
+
+        try
+        {
+            var actionId = await orders
+                .SendInstantActionAsync(
+                    serialNumber,
+                    ChargingNodeAction.StopActionType,
+                    Guid.NewGuid().ToString("N"),
+                    ct)
+                .ConfigureAwait(false);
+            logger.LogInformation(
+                "Задача {TaskId}: робот {Serial} на зарядке, отправлен stopCharging {ActionId}",
+                task.TaskId,
+                serialNumber,
+                actionId);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger.LogWarning(
+                exception,
+                "Задача {TaskId}: робот {Serial}: stopCharging не отправлен",
+                task.TaskId,
+                serialNumber);
+        }
+
+        var timeout = TimeSpan.FromSeconds(Math.Max(options.StopChargingTimeoutSeconds, 0.1));
+        var interval = TimeSpan.FromSeconds(Math.Max(options.PollSeconds, 0.1));
+        var deadline = DateTimeOffset.UtcNow + timeout;
+        while (true)
+        {
+            var current = await FindAgvAsync(serialNumber, ct).ConfigureAwait(false);
+            if (current is null || !current.IsCharging)
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: робот {Serial} снял признак зарядки, заказ создается",
+                    task.TaskId,
+                    serialNumber);
+                return true;
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                break;
+            }
+
+            await Task.Delay(interval, ct).ConfigureAwait(false);
+        }
+
+        // Задача возвращается в очередь целиком: заказа у робота нет, выдать ее сможет другой робот.
+        var item = RobotTaskQueueItem.Wms(
+            task.TaskId,
+            task.CreatedAt == DateTimeOffset.MinValue ? _time.GetUtcNow() : task.CreatedAt,
+            task.Priority,
+            task.IsHighestPriority,
+            task);
+        var requeued = _queue.Enqueue(item);
+
+        // Робот не снимает зарядку: без паузы диспетчер забирал бы задачу у него каждый проход.
+        _chargingBlocked[serialNumber] = DateTimeOffset.UtcNow.AddSeconds(Math.Max(options.RetryDelaySeconds, 1));
+
+        logger.LogWarning(
+            "Задача {TaskId}: робот {Serial} не снял признак зарядки за {Timeout:F0} с, "
+            + "заказ не создан, задача возвращена в очередь ({Queued}), причина {Reason}",
+            task.TaskId,
+            serialNumber,
+            timeout.TotalSeconds,
+            requeued.Queued,
+            RobotTaskQueue.CodeChargingNotStopped);
+        return false;
+    }
+
+    /// <summary>Строка legacy-таблицы <c>Agvs</c> по серийному номеру; <c>null</c>, если робота нет.</summary>
+    private async Task<LegacyAgvRecord?> FindAgvAsync(string serialNumber, CancellationToken ct)
+    {
+        var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
+        return rows.FirstOrDefault(row => string.Equals(row.SerialNumber, serialNumber, StringComparison.Ordinal));
     }
 
     /// <summary>
@@ -994,8 +1164,7 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     private async Task<Guid> ResolveAgvIdAsync(string serialNumber, CancellationToken ct)
     {
-        var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
-        var robot = rows.FirstOrDefault(row => string.Equals(row.SerialNumber, serialNumber, StringComparison.Ordinal));
+        var robot = await FindAgvAsync(serialNumber, ct).ConfigureAwait(false);
         return robot?.Id ?? Guid.Empty;
     }
 

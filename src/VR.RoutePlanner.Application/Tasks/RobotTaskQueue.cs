@@ -42,6 +42,12 @@ public sealed class RobotTaskQueue
     /// <summary>Код отказа: такая задача уже стоит в очереди (О-3).</summary>
     public const string CodeDuplicate = "DUPLICATE";
 
+    /// <summary>
+    /// Код возврата задачи в очередь: робот на зарядке не снял признак заряда после
+    /// <c>stopCharging</c>, заказ не создан (О-14).
+    /// </summary>
+    public const string CodeChargingNotStopped = "CHARGING_NOT_STOPPED";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, RobotTaskQueueItem> _items = new(StringComparer.Ordinal);
     private readonly IOptions<TaskQueueOptions> _options;

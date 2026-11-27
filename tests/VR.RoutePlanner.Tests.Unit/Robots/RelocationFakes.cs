@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Tests.Unit.Planning;
 
@@ -145,7 +146,8 @@ internal static class RelocationFixtures
         FakeRobotEventPublisher Events,
         RecordingComposer Composer,
         TestTimeProvider Time,
-        ChargingOptions Charging);
+        ChargingOptions Charging,
+        RobotTaskQueue Queue);
 
     /// <summary>Создает сервис автопереезда на подстановках.</summary>
     public static Harness Create(
@@ -184,7 +186,8 @@ internal static class RelocationFixtures
             events,
             composer,
             created.Time,
-            chargingOptions);
+            chargingOptions,
+            new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), created.Time));
     }
 }
 
