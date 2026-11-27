@@ -301,7 +301,7 @@ lidar_raytrace.spv, assets/libVDAForkLiftPlugin.so}`.
 
 ## 9. Где что лежит
 
-Все документы в `C:\Projects\VRouter\doc\agents\2026-11-24-agv-robot-control\`.
+Все документы в `docs\agents\2026-11-24-agv-robot-control\`.
 
 | Файл | Содержание |
 |---|---|

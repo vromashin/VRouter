@@ -3,8 +3,8 @@ PASS: все требования спеки по коду подтвержде�
 # Проверка: хвосты этапа 1, шестой заход (профильная изоляция, обновлённая спека, ef-script)
 
 Дата: 2026-11-21. Репозиторий `VR.RoutePlanner`, ветка `ai/stage1-graph`, HEAD `d613b3c` (2026-11-21 19:24 +0300). Дерево чистое.
-Спека: `C:\Projects\VRouter\doc\agents\2026-11-20-stage1-tail\spec.md` (изменена 19:26, после коммита).
-Доказательства: `C:\Projects\VRouter\doc\agents\2026-11-20-stage1-tail\evidence\ef-has-pending.txt` + `ef-script.txt` (заход 5, не переснимались).
+Спека: `docs\agents\2026-11-20-stage1-tail\spec.md` (изменена 19:26, после коммита).
+Доказательства: `docs\agents\2026-11-20-stage1-tail\evidence\ef-has-pending.txt` + `ef-script.txt` (заход 5, не переснимались).
 
 ## Вердикт
 PASS. Блокер прошлого раза (стирание строк `narrow-0600`) закрыт: `ResourceRepository.SaveAsync` теперь удаляет только профили набора, новый тест `SaveAsync_OneProfile_KeepsRowsOfOtherProfile` подтверждает.

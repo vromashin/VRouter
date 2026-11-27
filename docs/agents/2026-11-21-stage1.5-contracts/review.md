@@ -3,8 +3,8 @@ PASS: все 7 пунктов приемочной выжимки подтвер
 # Проверка: этап 1.5 (контракты AGVControl)
 
 Дата: 2026-11-21. Репозиторий `VR.RoutePlanner`, ветка `ai/stage1-graph`, HEAD `769eea3` (2026-11-21 20:13 +0300). Дерево чистое.
-Спека: `C:\Projects\VRouter\doc\agents\2026-11-21-stage1.5-contracts\spec.md` (73 строки).
-Доказательства: `C:\Projects\VRouter\doc\agents\2026-11-21-stage1.5-contracts\evidence\` (7 файлов).
+Спека: `docs\agents\2026-11-21-stage1.5-contracts\spec.md` (73 строки).
+Доказательства: `docs\agents\2026-11-21-stage1.5-contracts\evidence\` (7 файлов).
 
 ## Вердикт
 PASS. Сборка без предупреждений, все тесты зелёные, контракты зафиксированы в репозитории, тесты проверяют целостность.

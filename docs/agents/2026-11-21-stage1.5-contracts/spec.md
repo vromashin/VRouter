@@ -17,7 +17,7 @@
    - `kafka-simple-tasks.json`, `kafka-tasks-events.json`, `kafka-agv-waiting.json`.
    Каждый файл — ровно одно сообщение, без правок.
 
-Файлы-источники для снимков лежат в `C:\Projects\VRouter\doc\agents\2026-11-21-stage1.5-contracts\evidence\`, переносить их содержимое один в один.
+Файлы-источники для снимков лежат в `docs\agents\2026-11-21-stage1.5-contracts\evidence\`, переносить их содержимое один в один.
 
 ## Часть 2. Что фиксируем как уровни паритета
 
