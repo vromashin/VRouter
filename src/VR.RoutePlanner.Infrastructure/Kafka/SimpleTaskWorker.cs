@@ -840,6 +840,18 @@ public sealed class SimpleTaskWorker : BackgroundService
             return true;
         }
 
+        if (string.Equals(existing.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal))
+        {
+            // О-15: Rejected — робот заказ не взял. Строка удаляется, заказ создается заново
+            // с тем же TSK:-идентификатором, как будто прежней попытки не было.
+            await _orderRepository.DeleteAsync(orderId, ct).ConfigureAwait(false);
+            logger.LogInformation(
+                "Задача {TaskId}: строка отказанного заказа {OrderId} удалена, заказ создается заново",
+                task.TaskId,
+                orderId);
+            return false;
+        }
+
         if (ActiveOrderStatuses.Contains(existing.Status))
         {
             logger.LogInformation(

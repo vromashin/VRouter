@@ -11,7 +11,8 @@
 | Отказ робота `Rejected` — тоже «не принял»: задача в очередь, `Failed` нет, строка удалена | `TaskNotAcceptedTests.Execute_Rejected_DeletesOrderAndRequeues` |
 | Повтор после паузы создает заказ заново с тем же `TSK:`-идентификатором, до конца паузы робот задачу не получает | `TaskNotAcceptedTests.Dispatch_AfterAcceptancePause_CreatesOrderAgain` |
 | После принятия заказа поведение прежнее: `PROGRESS_TIMEOUT`, `STATE_SILENCE`, `UPDATE_NOT_ACCEPTED` публикуют `Failed`, строка заказа не удаляется | `TaskNotAcceptedTests.Execute_AcceptedThenFailed_KeepsFailedAndOrder` |
-| `Rejected` в хранилище по-прежнему дает `DUPLICATE`, второй заказ не создается | `TaskIdempotencyTests.Execute_OrderFailed_PublishesDuplicateWithoutNewOrder` |
+| `Rejected` в хранилище: строка удаляется, заказ создается заново, `Failed` не публикуется | `TaskNotAcceptedTests.Execute_RejectedOrderInStore_DeletesItAndCreatesOrderAgain` |
+| `Failed`/`Cancelled` в хранилище по-прежнему дают `DUPLICATE`, второй заказ не создается | `TaskIdempotencyTests.Execute_OrderFailed_PublishesDuplicateWithoutNewOrder` |
 | Возврат в очередь не обнуляет ожидание: задача снимается `QUEUE_TIMEOUT` от первой постановки | `TaskNotAcceptedTests.RequeuedTask_KeepsOriginalWaitAndTimesOutWithQueueTimeout` |
 | `QUEUE_TIMEOUT` прежним механизмом | `SimpleTaskWorkerQueueTests.PurgeExpired_RemovesTaskAndPublishesFailedQueueTimeout` (не менялся) |
 

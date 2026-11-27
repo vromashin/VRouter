@@ -149,6 +149,36 @@ public sealed class TaskNotAcceptedTests
     }
 
     [Fact]
+    public async Task Execute_RejectedOrderInStore_DeletesItAndCreatesOrderAgain()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // Повторная доставка TaskId: в хранилище осталась строка отказанного заказа.
+        await stand.Orders.SaveAsync(
+            OrderTestData.Order(orderId: TaskOrderId, status: RobotOrderStatuses.Rejected),
+            cts.Token);
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+
+        await WaitAsync(() => stand.Orders.Snapshot().Any(order =>
+            order.OrderId == TaskOrderId && order.Status != RobotOrderStatuses.Rejected));
+        var created = Assert.Single(stand.Orders.Snapshot());
+
+        // Строка отказанного заказа удалена, заказ создан заново под тем же идентификатором.
+        Assert.Equal(TaskOrderId, created.OrderId);
+        Assert.Equal([TaskOrderId], stand.Orders.Deleted);
+        Assert.DoesNotContain(
+            stand.Events.Payloads,
+            payload => payload.Contains("\"Failed\"", StringComparison.Ordinal));
+
+        await stand.Orders.SaveAsync(
+            created with { Status = RobotOrderStatuses.Completed, CompletedAt = stand.Time.Now },
+            cts.Token);
+        await running;
+    }
+
+    [Fact]
     public async Task Dispatch_AfterAcceptancePause_CreatesOrderAgain()
     {
         var stand = new WorkerStand();
