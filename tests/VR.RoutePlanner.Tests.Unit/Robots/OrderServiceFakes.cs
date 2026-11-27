@@ -10,42 +10,73 @@ namespace VR.RoutePlanner.Tests.Unit.Robots;
 /// </summary>
 internal sealed class FakeOrderRepository : IRobotOrderRepository
 {
+    /// <summary>Замок: исполнения задач в фоне пишут заказы параллельно с проверками теста.</summary>
+    private readonly object _gate = new();
+
     public Dictionary<string, RobotOrder> Orders { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>Снимок заказов: безопасен при параллельных записях исполнителей.</summary>
+    /// <returns>Заказы на момент вызова.</returns>
+    public IReadOnlyList<RobotOrder> Snapshot()
+    {
+        lock (_gate)
+        {
+            return Orders.Values.ToList();
+        }
+    }
 
     public Task SaveAsync(RobotOrder order, CancellationToken ct)
     {
-        Orders[order.OrderId] = order;
+        lock (_gate)
+        {
+            Orders[order.OrderId] = order;
+        }
+
         return Task.CompletedTask;
     }
 
     public Task<RobotOrder?> GetAsync(string orderId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return Task.FromResult(Orders.GetValueOrDefault(orderId));
+        lock (_gate)
+        {
+            return Task.FromResult(Orders.GetValueOrDefault(orderId));
+        }
     }
 
-    public Task<RobotOrder?> GetLatestAsync(string agvSerialNumber, CancellationToken ct) =>
-        Task.FromResult(Orders.Values
-            .Where(order => order.AgvSerialNumber == agvSerialNumber)
-            .OrderByDescending(order => order.CreatedAt)
-            .FirstOrDefault());
+    public Task<RobotOrder?> GetLatestAsync(string agvSerialNumber, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            return Task.FromResult(Orders.Values
+                .Where(order => order.AgvSerialNumber == agvSerialNumber)
+                .OrderByDescending(order => order.CreatedAt)
+                .FirstOrDefault());
+        }
+    }
 
     public Task<IReadOnlyList<RobotOrder>> GetActiveAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         string[] active = [RobotOrderStatuses.Draft, RobotOrderStatuses.Sent, RobotOrderStatuses.Accepted, RobotOrderStatuses.Executing];
-        return Task.FromResult<IReadOnlyList<RobotOrder>>(
-            Orders.Values.Where(order => active.Contains(order.Status)).ToList());
+        lock (_gate)
+        {
+            return Task.FromResult<IReadOnlyList<RobotOrder>>(
+                Orders.Values.Where(order => active.Contains(order.Status)).ToList());
+        }
     }
 
     public Task<RobotOrder?> GetActiveForRobotAsync(string agvSerialNumber, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         string[] active = [RobotOrderStatuses.Draft, RobotOrderStatuses.Sent, RobotOrderStatuses.Accepted, RobotOrderStatuses.Executing];
-        return Task.FromResult(Orders.Values
-            .Where(order => order.AgvSerialNumber == agvSerialNumber && active.Contains(order.Status))
-            .OrderByDescending(order => order.CreatedAt)
-            .FirstOrDefault());
+        lock (_gate)
+        {
+            return Task.FromResult(Orders.Values
+                .Where(order => order.AgvSerialNumber == agvSerialNumber && active.Contains(order.Status))
+                .OrderByDescending(order => order.CreatedAt)
+                .FirstOrDefault());
+        }
     }
 }
 
@@ -107,19 +138,29 @@ internal sealed class TablePlanner : Application.Planning.IPathPlanner
 
 internal sealed class FakePublisher : IRobotOrderPublisher
 {
+    private readonly object _gate = new();
+
     public List<(string Manufacturer, string Serial, string Payload)> Orders { get; } = new();
 
     public List<(string Serial, string Payload)> Actions { get; } = new();
 
     public Task PublishAsync(string manufacturer, string serialNumber, string orderJson, CancellationToken ct)
     {
-        Orders.Add((manufacturer, serialNumber, orderJson));
+        lock (_gate)
+        {
+            Orders.Add((manufacturer, serialNumber, orderJson));
+        }
+
         return Task.CompletedTask;
     }
 
     public Task PublishInstantActionAsync(string manufacturer, string serialNumber, string payload, CancellationToken ct)
     {
-        Actions.Add((serialNumber, payload));
+        lock (_gate)
+        {
+            Actions.Add((serialNumber, payload));
+        }
+
         return Task.CompletedTask;
     }
 }

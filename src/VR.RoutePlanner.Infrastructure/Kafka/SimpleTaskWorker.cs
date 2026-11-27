@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -17,8 +18,8 @@ namespace VR.RoutePlanner.Infrastructure.Kafka;
 ///
 /// Чтение и выдача разделены на два независимых цикла (О-6): цикл чтения только разбирает
 /// сообщение и ставит задачу в <see cref="RobotTaskQueue"/>, цикл диспетчера забирает задачу
-/// из очереди, когда есть свободный робот. Пока задача исполняется, следующие продолжают
-/// ставиться в очередь.
+/// из очереди, когда есть свободный робот. Задача исполняется в фоне, поэтому несколько
+/// свободных роботов получают задачи параллельно, а следующие продолжают ставиться в очередь.
 /// </summary>
 public sealed class SimpleTaskWorker : BackgroundService
 {
@@ -51,6 +52,22 @@ public sealed class SimpleTaskWorker : BackgroundService
     private readonly ILogger<SimpleTaskWorker> logger;
 
     private readonly DateTimeOffset _startedAt;
+
+    /// <summary>
+    /// Занятые роботы: серийный номер → задача, которую робот исполняет сейчас. Заказ задачи
+    /// создается уже в фоне, поэтому одного признака «активный заказ в БД» мало: между выдачей
+    /// задачи и появлением заказа робот занят только здесь.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _busyRobots = new(StringComparer.Ordinal);
+
+    /// <summary>Запущенные исполнения: задача → робот и задача фона. По ним идет ожидание при остановке.</summary>
+    private readonly Dictionary<string, RunningExecution> _running = new(StringComparer.Ordinal);
+
+    /// <summary>Замок <see cref="_running"/>.</summary>
+    private readonly object _runningGate = new();
+
+    /// <summary>Токен остановки хоста: исполнения в фоне отменяются вместе с ним.</summary>
+    private CancellationToken _hostStoppingToken = CancellationToken.None;
 
     /// <summary>
     /// Создает обработчик задач WMS.
@@ -119,6 +136,8 @@ public sealed class SimpleTaskWorker : BackgroundService
             return;
         }
 
+        _hostStoppingToken = stoppingToken;
+
         await Task.Yield();
 
         using var consumer = new ConsumerBuilder<string, string>(new ConsumerConfig
@@ -135,9 +154,17 @@ public sealed class SimpleTaskWorker : BackgroundService
         logger.LogInformation("Чтение задач WMS включено: {Topic} через {Brokers}", settings.TasksTopic, settings.BootstrapServers);
 
         // О-6: чтение и выдача работают одновременно, консьюмер не ждет исполнения задачи.
-        await Task.WhenAll(
-            ConsumeLoopAsync(consumer, stoppingToken),
-            DispatchLoopAsync(stoppingToken)).ConfigureAwait(false);
+        try
+        {
+            await Task.WhenAll(
+                ConsumeLoopAsync(consumer, stoppingToken),
+                DispatchLoopAsync(stoppingToken)).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Остановка: запущенные задачи получают отмену, но их статусы не переписываются.
+            await DrainAsync().ConfigureAwait(false);
+        }
 
         consumer.Close();
     }
@@ -150,6 +177,9 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>Пауза диспетчера, когда очередь пуста.</summary>
     internal TimeSpan IdleDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>Сколько диспетчер ждет запущенные задачи при остановке хоста.</summary>
+    internal TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Цикл чтения: <c>Consume</c> → разбор → постановка в очередь. Исполнения задачи здесь нет:
@@ -201,8 +231,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Цикл диспетчера: снятие просроченных задач, выдача лучшей задачи свободному роботу,
-    /// исполнение. Пока робот занят, цикл спит <see cref="BusyDelay"/>.
+    /// Цикл диспетчера: снятие просроченных задач, выдача лучших задач свободным роботам,
+    /// запуск исполнений в фоне. Когда подходящего свободного робота нет, цикл спит
+    /// <see cref="BusyDelay"/>.
     /// </summary>
     private async Task DispatchLoopAsync(CancellationToken ct)
     {
@@ -240,31 +271,62 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Один шаг диспетчера: снять просроченные, выбрать задачу и робота, исполнить задачу.
+    /// Один шаг диспетчера: снять завершившиеся, затем выдавать задачи, пока в очереди есть
+    /// подходящая задача и подходящий свободный робот. Каждая задача исполняется в фоне,
+    /// поэтому второй свободный робот получает следующую задачу в том же проходе.
     /// </summary>
     /// <param name="ct">Токен отмены.</param>
-    /// <returns><c>true</c>, если задача была выдана и исполнена (или упала) в этом шаге.</returns>
+    /// <returns><c>true</c>, если хотя бы одна задача выдана в этом шаге.</returns>
     internal async Task<bool> DispatchOnceAsync(CancellationToken ct)
     {
         await PurgeExpiredAsync(ct).ConfigureAwait(false);
+        ReapFinished();
 
-        var now = _time.GetUtcNow();
-
-        // Порядок выдачи тот же, что у TryDequeue (О-2): снимок строится по тому же Compare.
-        // Задача снимается по ключу только после выбора робота: если подходящего робота нет,
-        // задача остается в очереди и не теряет время ожидания (О-12, О-5).
-        var snapshot = _queue.Snapshot(now);
-        if (snapshot.Count == 0)
+        var dispatched = false;
+        while (!ct.IsCancellationRequested)
         {
-            return false;
+            var now = _time.GetUtcNow();
+
+            // Порядок выдачи тот же, что у TryDequeue (О-2): снимок строится по тому же Compare.
+            // Задача снимается по ключу только после выбора робота: если подходящего робота нет,
+            // задача остается в очереди и не теряет время ожидания (О-12, О-5).
+            var snapshot = _queue.Snapshot(now);
+            if (snapshot.Count == 0)
+            {
+                break;
+            }
+
+            var candidates = await CandidatesAsync(ct).ConfigureAwait(false);
+            if (candidates.Count == 0)
+            {
+                break;
+            }
+
+            if (!await DispatchOneAsync(snapshot, candidates, now, ct).ConfigureAwait(false))
+            {
+                break;
+            }
+
+            dispatched = true;
         }
 
-        var candidates = await CandidatesAsync(ct).ConfigureAwait(false);
-        if (candidates.Count == 0)
-        {
-            return false;
-        }
+        return dispatched;
+    }
 
+    /// <summary>
+    /// Выдает одну задачу из снимка очереди свободному роботу и запускает исполнение в фоне.
+    /// </summary>
+    /// <param name="snapshot">Снимок очереди в порядке выдачи.</param>
+    /// <param name="candidates">Свободные роботы на связи.</param>
+    /// <param name="now">Текущее время: ожидание в очереди для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если задача выдана и запущена.</returns>
+    private async Task<bool> DispatchOneAsync(
+        IReadOnlyList<RobotTaskQueueItem> snapshot,
+        IReadOnlyList<RobotCandidate> candidates,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
         foreach (var item in snapshot)
         {
             if (item.Payload is OperatorTaskRequest operatorRequest)
@@ -294,7 +356,11 @@ public sealed class SimpleTaskWorker : BackgroundService
                     (now - operatorTaken.EnqueuedAt).TotalSeconds,
                     _queue.Count);
 
-                await _operatorTasks.ExecuteQueuedAsync(operatorRequest, ct).ConfigureAwait(false);
+                Launch(
+                    item.Key,
+                    operatorRequest.SerialNumber,
+                    token => _operatorTasks.ExecuteQueuedAsync(operatorRequest, token),
+                    ct);
                 return true;
             }
 
@@ -329,11 +395,143 @@ public sealed class SimpleTaskWorker : BackgroundService
                 (now - taken.EnqueuedAt).TotalSeconds,
                 _queue.Count);
 
-            await ExecuteAsync(task, robot.SerialNumber, ct).ConfigureAwait(false);
+            // О-10: задача попадает в реестр в момент выдачи, поэтому отмена находит робота
+            // и его заказ даже в те первые мгновения, когда заказ еще не создан.
+            _registry.TryStart(task.TaskId, robot.SerialNumber);
+
+            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token), ct);
             return true;
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Запускает исполнение задачи в фоне: робот помечается занятым, а цикл диспетчера
+    /// продолжается сразу, не дожидаясь завершения заказа.
+    /// </summary>
+    /// <param name="taskId">Задача (или ключ запроса), которую исполняет робот.</param>
+    /// <param name="serialNumber">Робот, получивший задачу.</param>
+    /// <param name="body">Исполнение задачи.</param>
+    /// <param name="ct">Токен диспетчера: отмена вместе с ним.</param>
+    private void Launch(string taskId, string serialNumber, Func<CancellationToken, Task> body, CancellationToken ct)
+    {
+        _busyRobots[serialNumber] = taskId;
+
+        var execution = CancellationTokenSource.CreateLinkedTokenSource(_hostStoppingToken, ct);
+        var completion = Task.Run(() => RunExecutionAsync(taskId, serialNumber, body, execution), CancellationToken.None);
+
+        lock (_runningGate)
+        {
+            _running[taskId] = new RunningExecution(serialNumber, completion);
+        }
+    }
+
+    /// <summary>
+    /// Исполнение в фоне: ошибка одного исполнения не роняет остальные и не остается
+    /// незамеченной, токен исполнения освобождается по завершении.
+    /// </summary>
+    private async Task RunExecutionAsync(
+        string taskId,
+        string serialNumber,
+        Func<CancellationToken, Task> body,
+        CancellationTokenSource execution)
+    {
+        try
+        {
+            await body(execution.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (execution.IsCancellationRequested)
+        {
+            // Остановка сервиса либо отмена диспетчера: исполнитель сам решает, что делать со статусом.
+            logger.LogDebug("Задача {TaskId}: исполнение роботом {Serial} снято отменой", taskId, serialNumber);
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Задача {TaskId}: исполнение роботом {Serial} прервано ошибкой", taskId, serialNumber);
+        }
+        finally
+        {
+            execution.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Снимает завершившиеся исполнения: робот освобождается и снова участвует в выборе (О-12).
+    /// Статус задачи к этому моменту уже опубликован исполнителем.
+    /// </summary>
+    private void ReapFinished()
+    {
+        List<(string TaskId, string SerialNumber)> released = [];
+        lock (_runningGate)
+        {
+            foreach (var (taskId, execution) in _running.ToList())
+            {
+                if (!execution.Completion.IsCompleted)
+                {
+                    continue;
+                }
+
+                _running.Remove(taskId);
+                released.Add((taskId, execution.SerialNumber));
+            }
+        }
+
+        foreach (var (taskId, serialNumber) in released)
+        {
+            _busyRobots.TryRemove(serialNumber, out _);
+            logger.LogInformation(
+                "Задача {TaskId}: робот {Serial} освобожден, исполняемых задач {Running}, занятых роботов {Busy}",
+                taskId,
+                serialNumber,
+                RunningCount,
+                _busyRobots.Count);
+        }
+    }
+
+    /// <summary>
+    /// Ожидание запущенных исполнений при остановке хоста: их статусы не переписываются,
+    /// а по истечении <see cref="ShutdownTimeout"/> диспетчер не ждет дальше.
+    /// </summary>
+    /// <returns>Задача ожидания.</returns>
+    internal async Task DrainAsync()
+    {
+        Task[] pending;
+        lock (_runningGate)
+        {
+            pending = _running.Values.Select(execution => execution.Completion).ToArray();
+        }
+
+        if (pending.Length == 0)
+        {
+            return;
+        }
+
+        logger.LogInformation("Диспетчер: остановка, исполняемых задач {Count}", pending.Length);
+        try
+        {
+            await Task.WhenAll(pending).WaitAsync(ShutdownTimeout, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            logger.LogWarning(
+                "Диспетчер: исполнения не завершились за {Timeout:F0} с, статусы оставлены как есть",
+                ShutdownTimeout.TotalSeconds);
+        }
+
+        ReapFinished();
+    }
+
+    /// <summary>Сколько задач исполняется прямо сейчас.</summary>
+    private int RunningCount
+    {
+        get
+        {
+            lock (_runningGate)
+            {
+                return _running.Count;
+            }
+        }
     }
 
     /// <summary>
@@ -437,7 +635,8 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Свободные роботы на связи (О-12): <c>ONLINE</c> в legacy-таблице и без активного заказа.
+    /// Свободные роботы на связи (О-12): <c>ONLINE</c> в legacy-таблице, без активного заказа
+    /// и без задачи, запущенной диспетчером в фоне.
     /// </summary>
     private async Task<IReadOnlyList<RobotCandidate>> CandidatesAsync(CancellationToken ct)
     {
@@ -450,7 +649,8 @@ public sealed class SimpleTaskWorker : BackgroundService
         {
             if (string.IsNullOrWhiteSpace(row.SerialNumber)
                 || !string.Equals(row.ConnectionState, OnlineState, StringComparison.OrdinalIgnoreCase)
-                || busy.Contains(row.SerialNumber))
+                || busy.Contains(row.SerialNumber)
+                || _busyRobots.ContainsKey(row.SerialNumber))
             {
                 continue;
             }
@@ -561,28 +761,29 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="ct">Токен отмены.</param>
     internal async Task ExecuteAsync(WmsTask task, string serialNumber, CancellationToken ct)
     {
-        // О-7: заказ задачи WMS детерминирован, поэтому повтор по TaskId ловится по vrt_RobotOrder,
-        // даже если реестр в памяти пуст после рестарта процесса.
-        if (await SkipDuplicateAsync(task, ct).ConfigureAwait(false))
-        {
-            return;
-        }
-
-        logger.LogInformation(
-            "Задача {TaskId}: действий {Count}, первое {First}, робот {Serial}",
-            task.TaskId,
-            task.Actions.Count,
-            task.Actions[0].Location,
-            serialNumber);
-
-        await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
-            .ConfigureAwait(false);
-
-        // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
-        _registry.TryStart(task.TaskId, serialNumber);
-
         try
         {
+            // О-7: заказ задачи WMS детерминирован, поэтому повтор по TaskId ловится по vrt_RobotOrder,
+            // даже если реестр в памяти пуст после рестарта процесса.
+            if (await SkipDuplicateAsync(task, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            logger.LogInformation(
+                "Задача {TaskId}: действий {Count}, первое {First}, робот {Serial}",
+                task.TaskId,
+                task.Actions.Count,
+                task.Actions[0].Location,
+                serialNumber);
+
+            await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
+                .ConfigureAwait(false);
+
+            // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
+            // Диспетчер ставит запись в момент выдачи; повторный TryStart для той же задачи безвреден.
+            _registry.TryStart(task.TaskId, serialNumber);
+
             var order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
 
             var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
@@ -608,6 +809,14 @@ public sealed class SimpleTaskWorker : BackgroundService
                 .ConfigureAwait(false);
             _registry.Finish(task.TaskId, RobotTaskRunState.Finished);
             logger.LogInformation("Задача {TaskId}: выполнена", task.TaskId);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Остановка сервиса: заказ робота не отменяется, статус задачи не становится Failed.
+            logger.LogInformation(
+                "Задача {TaskId}: исполнение прервано остановкой сервиса, робот {Serial}",
+                task.TaskId,
+                serialNumber);
         }
         catch (Exception exception)
         {
@@ -849,4 +1058,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Публикует отказ задачи: статус <c>Failed</c> и причина (О-8).</summary>
     private Task PublishFailedAsync(string taskId, string reason, CancellationToken ct) =>
         PublishAsync(new { TaskId = taskId, Status = "Failed", Reason = reason }, ct);
+
+    /// <summary>Запущенное исполнение: робот и задача фона.</summary>
+    /// <param name="SerialNumber">Робот, исполняющий задачу.</param>
+    /// <param name="Completion">Задача фона, по ней идет ожидание при остановке.</param>
+    private sealed record RunningExecution(string SerialNumber, Task Completion);
 }

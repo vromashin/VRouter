@@ -30,16 +30,15 @@ public sealed class SimpleTaskWorkerQueueTests
 
         await stand.Worker.EnqueueTaskAsync(TaskPayload("T-A", priority: 0), cts.Token);
 
-        // Диспетчер забирает задачу и ждет робота: исполнение блокируется до закрытия заказа.
-        var running = stand.Worker.DispatchOnceAsync(cts.Token);
-        await WaitAsync(() => stand.Queue.Count == 0);
+        // Диспетчер забирает задачу и запускает исполнение в фоне: цикл заказа не ждет.
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
 
         // Пока T-A исполняется, приходят следующие: чтение их не ждет (критерий 9).
         await stand.Worker.EnqueueTaskAsync(TaskPayload("T-B", priority: 5), cts.Token);
         await stand.Worker.EnqueueTaskAsync(TaskPayload("T-C", priority: 1), cts.Token);
         await stand.Worker.EnqueueTaskAsync(TaskPayload("T-D", highest: true), cts.Token);
 
-        Assert.False(running.IsCompleted);
         Assert.Equal(3, stand.Queue.Count);
         Assert.Equal(
             ["wms:T-D", "wms:T-C", "wms:T-B"],
@@ -49,15 +48,17 @@ public sealed class SimpleTaskWorkerQueueTests
             stand.Queue.Snapshot(stand.Time.Now)
                 .Select(item => Assert.IsType<WmsTask>(item.Payload).TaskId));
 
-        // Освобождаем робота: заказ закрыт, задача дописывает событие Finished.
-        var order = Assert.Single(stand.Orders.Orders.Values);
-        stand.Orders.Orders[order.OrderId] = order with { Status = RobotOrderStatuses.Completed };
-        await running;
+        // Свободного робота нет: единственный занят задачей T-A, очередь не разбирается.
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        Assert.Equal(3, stand.Queue.Count);
 
-        Assert.Contains(
-            stand.Events.Payloads,
-            payload => payload.Contains("\"Finished\"", StringComparison.Ordinal)
-                && payload.Contains("T-A", StringComparison.Ordinal));
+        // Освобождаем робота: заказ закрыт, задача дописывает событие Finished.
+        var order = Assert.Single(stand.Orders.Snapshot());
+        await stand.Orders.SaveAsync(order with { Status = RobotOrderStatuses.Completed }, cts.Token);
+
+        await WaitAsync(() => stand.Events.Payloads.Any(payload =>
+            payload.Contains("\"Finished\"", StringComparison.Ordinal)
+            && payload.Contains("T-A", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -96,13 +97,15 @@ public sealed class SimpleTaskWorkerQueueTests
             cts.Token);
 
         var running = stand.Worker.DispatchOnceAsync(cts.Token);
-        await WaitAsync(() => stand.Orders.Orders.Count == 1);
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
 
-        var order = stand.Orders.Orders.Values.Single();
+        var order = Assert.Single(stand.Orders.Snapshot());
         Assert.Equal("98003", order.AgvSerialNumber);
+        Assert.True(await running);
 
-        stand.Orders.Orders[order.OrderId] = order with { Status = RobotOrderStatuses.Completed };
-        await running;
+        // Дальше проверять нечего: исполнение в фоне снимается остановкой диспетчера.
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
     }
 
     [Fact]

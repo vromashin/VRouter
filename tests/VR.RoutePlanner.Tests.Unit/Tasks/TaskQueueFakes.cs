@@ -8,12 +8,19 @@ namespace VR.RoutePlanner.Tests.Unit.Tasks;
 /// </summary>
 internal sealed class FakeTaskEventPublisher : ITaskEventPublisher
 {
+    private readonly object _gate = new();
+
     /// <summary>Тела опубликованных событий в порядке публикации.</summary>
     public List<string> Payloads { get; } = [];
 
     public Task PublishAsync(object payload, CancellationToken ct)
     {
-        Payloads.Add(System.Text.Json.JsonSerializer.Serialize(payload));
+        var body = System.Text.Json.JsonSerializer.Serialize(payload);
+        lock (_gate)
+        {
+            Payloads.Add(body);
+        }
+
         return Task.CompletedTask;
     }
 }
