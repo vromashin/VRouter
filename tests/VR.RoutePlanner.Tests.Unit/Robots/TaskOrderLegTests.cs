@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Planning;
 using VR.RoutePlanner.Domain.Robots;
@@ -9,6 +10,7 @@ using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Infrastructure.Legacy;
 using VR.RoutePlanner.Infrastructure.Mqtt;
 using VR.RoutePlanner.Tests.Unit.Planning;
+using VR.RoutePlanner.Tests.Unit.Tasks;
 using Xunit;
 
 namespace VR.RoutePlanner.Tests.Unit.Robots;
@@ -536,7 +538,12 @@ public sealed class SimpleTaskWorkerLegTests
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
             stand.Service,
             new EmptyAgvRepository(),
+            stand.Orders,
+            new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
+            new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
+            new FakeTaskEventPublisher(),
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+            stand.Time,
             NullLogger<SimpleTaskWorker>.Instance)
         {
             PollInterval = TimeSpan.FromMilliseconds(10),
@@ -551,7 +558,7 @@ public sealed class SimpleTaskWorkerLegTests
             ]);
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var order = await worker.PublishLegsAsync(task, timeout.Token);
+        var order = await worker.PublishLegsAsync(task, OrderTestData.Serial, timeout.Token);
 
         Assert.Equal(1, stand.Numbers.Calls);
         Assert.Equal(2, stand.Publisher.Orders.Count);

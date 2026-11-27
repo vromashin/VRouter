@@ -118,6 +118,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IRobotLastNodeResolver, RobotLastNodeResolver>();
         services.AddSingleton<RobotOrderService>();
         services.AddSingleton<IRobotEventPublisher, KafkaRobotEventPublisher>();
+        services.AddSingleton<ITaskEventPublisher, KafkaTaskEventPublisher>();
         services.AddSingleton<RobotRelocationService>();
         services.AddSingleton<IMapRasterProvider, MapRasterProvider>();
         services.AddSingleton<TrafficResourceBuilder>();

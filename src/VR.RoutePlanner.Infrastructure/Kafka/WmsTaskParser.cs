@@ -6,7 +6,19 @@ namespace VR.RoutePlanner.Infrastructure.Kafka;
 public sealed record WmsTaskAction(int ActionOrder, string Location, int ActionType);
 
 /// <summary>Задача WMS из топика <c>simple-tasks</c>.</summary>
-public sealed record WmsTask(string TaskId, string AreaWmsId, DateTimeOffset CreatedAt, IReadOnlyList<WmsTaskAction> Actions);
+/// <param name="TaskId">Идентификатор задачи: ключ дедупликации очереди (О-3).</param>
+/// <param name="AreaWmsId">Карта задачи.</param>
+/// <param name="CreatedAt">Момент создания у источника; третий ключ порядка очереди (О-2).</param>
+/// <param name="Actions">Действия задачи в порядке выполнения.</param>
+/// <param name="Priority">Приоритет из payload: меньшее число важнее (О-1), по умолчанию 0.</param>
+/// <param name="IsHighestPriority">Флаг payload <c>isHighestPriority</c>: задача выше всех (О-1).</param>
+public sealed record WmsTask(
+    string TaskId,
+    string AreaWmsId,
+    DateTimeOffset CreatedAt,
+    IReadOnlyList<WmsTaskAction> Actions,
+    int Priority = 0,
+    bool IsHighestPriority = false);
 
 /// <summary>Разбор сообщений задач WMS.</summary>
 public static class WmsTaskParser
@@ -67,8 +79,20 @@ public static class WmsTaskParser
                     ? parsed
                     : DateTimeOffset.MinValue;
 
+            // Приоритет и флаг высшего приоритета читаются как есть (О-1): отрицательные
+            // значения допустимы, отсутствие или иной тип поля дает базовый приоритет WMS.
+            var priority = root.TryGetProperty("priority", out var priorityElement)
+                && priorityElement.ValueKind == JsonValueKind.Number
+                && priorityElement.TryGetInt32(out var parsedPriority)
+                    ? parsedPriority
+                    : 0;
+
+            var highest = root.TryGetProperty("isHighestPriority", out var highestElement)
+                && highestElement.ValueKind is JsonValueKind.True or JsonValueKind.False
+                && highestElement.GetBoolean();
+
             actions.Sort((left, right) => left.ActionOrder.CompareTo(right.ActionOrder));
-            return new WmsTask(taskId.GetString()!, area, createdAt, actions);
+            return new WmsTask(taskId.GetString()!, area, createdAt, actions, priority, highest);
         }
         catch (JsonException)
         {

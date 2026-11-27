@@ -1,6 +1,9 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Infrastructure;
 using VR.RoutePlanner.Infrastructure.Kafka;
@@ -36,6 +39,15 @@ var kafkaOptions = builder.Configuration
 
 if (kafkaOptions.Enabled)
 {
+    // Очередь задач робота: одна на все источники (О-1). Параметры Routing:TaskQueue
+    // проверяются на старте по образцу Routing:Charging.
+    builder.Services.AddOptions<TaskQueueOptions>()
+        .Bind(builder.Configuration.GetSection(TaskQueueOptions.SectionName))
+        .ValidateOnStart();
+    builder.Services.TryAddEnumerable(
+        ServiceDescriptor.Singleton<IValidateOptions<TaskQueueOptions>, TaskQueueOptionsValidator>());
+    builder.Services.AddSingleton<RobotTaskQueue>();
+
     builder.Services.AddHostedService<SimpleTaskWorker>();
 }
 

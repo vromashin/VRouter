@@ -1,9 +1,11 @@
-using System.Text.Json;
 using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using VR.RoutePlanner.Application.Graph;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Legacy;
 
@@ -12,22 +14,83 @@ namespace VR.RoutePlanner.Infrastructure.Kafka;
 /// <summary>
 /// Читает задачи WMS и исполняет их роботом: подбор в первом узле, выгрузка во втором.
 /// События выполнения публикуются в топик <c>tasks-events</c>.
+///
+/// Чтение и выдача разделены на два независимых цикла (О-6): цикл чтения только разбирает
+/// сообщение и ставит задачу в <see cref="RobotTaskQueue"/>, цикл диспетчера забирает задачу
+/// из очереди, когда есть свободный робот. Пока задача исполняется, следующие продолжают
+/// ставиться в очередь.
 /// </summary>
-public sealed class SimpleTaskWorker(
-    IOptions<KafkaOptions> options,
-    RobotOrderService orders,
-    ILegacyAgvRepository agvs,
-    IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
-    ILogger<SimpleTaskWorker> logger) : BackgroundService
+public sealed class SimpleTaskWorker : BackgroundService
 {
-    private readonly IOptions<Application.Configuration.RoutePlannerOptions> _orderOptions = orderOptions;
+    /// <summary>Состояние связи робота, при котором он годится в кандидаты (О-12).</summary>
+    private const string OnlineState = "ONLINE";
 
-    private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
+    private readonly IOptions<KafkaOptions> _kafka;
+    private readonly RobotOrderService orders;
+    private readonly ILegacyAgvRepository agvs;
+    private readonly IRobotOrderRepository _orderRepository;
+    private readonly IWarehouseGraphRepository _graphs;
+    private readonly RobotTaskQueue _queue;
+    private readonly ITaskEventPublisher _events;
+    private readonly IOptions<Application.Configuration.RoutePlannerOptions> _orderOptions;
+    private readonly TimeProvider _time;
+    private readonly ILogger<SimpleTaskWorker> logger;
+
+    private readonly DateTimeOffset _startedAt;
+
+    /// <summary>
+    /// Создает обработчик задач WMS.
+    /// </summary>
+    /// <param name="options">Параметры <c>Routing:Kafka</c>.</param>
+    /// <param name="orders">Заказы роботам.</param>
+    /// <param name="agvs">Чтение роботов из legacy-таблицы <c>Agvs</c>: связь, груз, позиция.</param>
+    /// <param name="orderRepository">Хранилище заказов: активный заказ делает робота занятым.</param>
+    /// <param name="graphs">Графы карт: координаты узла первого действия для выбора робота.</param>
+    /// <param name="queue">Очередь задач робота: одна на все источники (О-1).</param>
+    /// <param name="events">Публикация событий задач в <c>tasks-events</c>.</param>
+    /// <param name="orderOptions">Параметры <c>Routing</c>.</param>
+    /// <param name="time">Источник времени: ожидание в очереди и время постановки.</param>
+    /// <param name="logger">Журнал.</param>
+    public SimpleTaskWorker(
+        IOptions<KafkaOptions> options,
+        RobotOrderService orders,
+        ILegacyAgvRepository agvs,
+        IRobotOrderRepository orderRepository,
+        IWarehouseGraphRepository graphs,
+        RobotTaskQueue queue,
+        ITaskEventPublisher events,
+        IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
+        TimeProvider time,
+        ILogger<SimpleTaskWorker> logger)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(orders);
+        ArgumentNullException.ThrowIfNull(agvs);
+        ArgumentNullException.ThrowIfNull(orderRepository);
+        ArgumentNullException.ThrowIfNull(graphs);
+        ArgumentNullException.ThrowIfNull(queue);
+        ArgumentNullException.ThrowIfNull(events);
+        ArgumentNullException.ThrowIfNull(orderOptions);
+        ArgumentNullException.ThrowIfNull(time);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _kafka = options;
+        this.orders = orders;
+        this.agvs = agvs;
+        _orderRepository = orderRepository;
+        _graphs = graphs;
+        _queue = queue;
+        _events = events;
+        _orderOptions = orderOptions;
+        _time = time;
+        this.logger = logger;
+        _startedAt = time.GetUtcNow();
+    }
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var settings = options.Value;
+        var settings = _kafka.Value;
         if (!settings.Enabled)
         {
             logger.LogInformation("Чтение задач WMS выключено");
@@ -46,17 +109,35 @@ public sealed class SimpleTaskWorker(
             EnableAutoCommit = true,
         }).Build();
 
-        using var producer = new ProducerBuilder<string, string>(new ProducerConfig
-        {
-            BootstrapServers = settings.BootstrapServers,
-        }).Build();
-
         consumer.Subscribe(settings.TasksTopic);
         logger.LogInformation("Чтение задач WMS включено: {Topic} через {Brokers}", settings.TasksTopic, settings.BootstrapServers);
 
-        while (!stoppingToken.IsCancellationRequested)
+        // О-6: чтение и выдача работают одновременно, консьюмер не ждет исполнения задачи.
+        await Task.WhenAll(
+            ConsumeLoopAsync(consumer, stoppingToken),
+            DispatchLoopAsync(stoppingToken)).ConfigureAwait(false);
+
+        consumer.Close();
+    }
+
+    /// <summary>Шаг опроса состояния заказа. В тестах уменьшается.</summary>
+    internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Пауза диспетчера, когда подходящего свободного робота нет (О-6).</summary>
+    internal TimeSpan BusyDelay { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>Пауза диспетчера, когда очередь пуста.</summary>
+    internal TimeSpan IdleDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Цикл чтения: <c>Consume</c> → разбор → постановка в очередь. Исполнения задачи здесь нет:
+    /// следующий <c>Consume</c> идет сразу после постановки (О-6).
+    /// </summary>
+    private async Task ConsumeLoopAsync(IConsumer<string, string> consumer, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
         {
-            ConsumeResult<string, string>? result = null;
+            ConsumeResult<string, string>? result;
             try
             {
                 result = consumer.Consume(TimeSpan.FromSeconds(1));
@@ -64,7 +145,15 @@ public sealed class SimpleTaskWorker(
             catch (ConsumeException exception)
             {
                 logger.LogWarning(exception, "Ошибка чтения задач WMS");
-                await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
                 continue;
             }
 
@@ -73,44 +162,301 @@ public sealed class SimpleTaskWorker(
                 continue;
             }
 
-            var task = WmsTaskParser.Parse(result.Message.Value);
-            if (task is not null && task.CreatedAt != DateTimeOffset.MinValue && task.CreatedAt < _startedAt.AddMinutes(-1))
+            try
             {
-                // Старые задачи из истории топика не выполняем: робот уже не там, узлы могли измениться.
-                logger.LogInformation("Задача {TaskId} пропущена: создана до запуска сервиса", task.TaskId);
-                continue;
+                await EnqueueTaskAsync(result.Message.Value, ct).ConfigureAwait(false);
             }
-
-            if (task is null)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                logger.LogWarning("Задача WMS не разобрана: {Payload}", result.Message.Value);
-                continue;
+                break;
             }
-
-            await ExecuteAsync(task, producer, settings, stoppingToken).ConfigureAwait(false);
+            catch (Exception exception)
+            {
+                // Одно сообщение не останавливает чтение остальных.
+                logger.LogError(exception, "Задача WMS не поставлена в очередь");
+            }
         }
-
-        consumer.Close();
     }
 
-    private async Task ExecuteAsync(
+    /// <summary>
+    /// Цикл диспетчера: снятие просроченных задач, выдача лучшей задачи свободному роботу,
+    /// исполнение. Пока робот занят, цикл спит <see cref="BusyDelay"/>.
+    /// </summary>
+    private async Task DispatchLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            bool dispatched;
+            try
+            {
+                dispatched = await DispatchOnceAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception, "Диспетчер очереди задач: ошибка");
+                dispatched = false;
+            }
+
+            if (dispatched)
+            {
+                continue;
+            }
+
+            try
+            {
+                await Task.Delay(_queue.Count > 0 ? BusyDelay : IdleDelay, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Один шаг диспетчера: снять просроченные, выбрать задачу и робота, исполнить задачу.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если задача была выдана и исполнена (или упала) в этом шаге.</returns>
+    internal async Task<bool> DispatchOnceAsync(CancellationToken ct)
+    {
+        await PurgeExpiredAsync(ct).ConfigureAwait(false);
+
+        var now = _time.GetUtcNow();
+
+        // Порядок выдачи тот же, что у TryDequeue (О-2): снимок строится по тому же Compare.
+        // Задача снимается по ключу только после выбора робота: если подходящего робота нет,
+        // задача остается в очереди и не теряет время ожидания (О-12, О-5).
+        var snapshot = _queue.Snapshot(now);
+        if (snapshot.Count == 0)
+        {
+            return false;
+        }
+
+        var candidates = await CandidatesAsync(ct).ConfigureAwait(false);
+        if (candidates.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (var item in snapshot)
+        {
+            if (item.Payload is not WmsTask task)
+            {
+                // Операторские и авто-запросы исполняет свой обработчик (шаг 2b).
+                logger.LogDebug("Задача {Key}: источник {Source} пока не исполняется диспетчером", item.Key, item.Source);
+                continue;
+            }
+
+            var robot = await SelectRobotAsync(task, candidates, ct).ConfigureAwait(false);
+            if (robot is null)
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: подходящего робота нет, остается в очереди (свободных {Free})",
+                    task.TaskId,
+                    candidates.Count);
+                continue;
+            }
+
+            var taken = _queue.Remove(item.Key);
+            if (taken is null)
+            {
+                // Задачу забрал другой обработчик: берем следующую.
+                continue;
+            }
+
+            logger.LogInformation(
+                "Задача {TaskId}: выдана роботу {Serial}, ожидание {Wait:F1} с, размер очереди {Size}",
+                task.TaskId,
+                robot.SerialNumber,
+                (now - taken.EnqueuedAt).TotalSeconds,
+                _queue.Count);
+
+            await ExecuteAsync(task, robot.SerialNumber, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Разбирает сообщение задачи и ставит ее в очередь. Старые задачи из истории топика
+    /// не ставятся: робот уже не там, узлы могли измениться.
+    /// </summary>
+    /// <param name="payload">Тело сообщения <c>simple-tasks</c>.</param>
+    /// <param name="ct">Токен отмены.</param>
+    internal async Task EnqueueTaskAsync(string payload, CancellationToken ct)
+    {
+        var task = WmsTaskParser.Parse(payload);
+        if (task is null)
+        {
+            logger.LogWarning("Задача WMS не разобрана: {Payload}", payload);
+            return;
+        }
+
+        if (task.CreatedAt != DateTimeOffset.MinValue && task.CreatedAt < _startedAt.AddMinutes(-1))
+        {
+            logger.LogInformation("Задача {TaskId} пропущена: создана до запуска сервиса", task.TaskId);
+            return;
+        }
+
+        var item = RobotTaskQueueItem.Wms(
+            task.TaskId,
+            task.CreatedAt == DateTimeOffset.MinValue ? _time.GetUtcNow() : task.CreatedAt,
+            task.Priority,
+            task.IsHighestPriority,
+            task);
+
+        var result = _queue.Enqueue(item);
+        if (!result.Queued)
+        {
+            logger.LogWarning(
+                "Задача {TaskId}: не поставлена в очередь, причина {Reason}",
+                task.TaskId,
+                result.Reason);
+
+            // О-5: сверх предела длины задача отклоняется с публикацией отказа.
+            if (string.Equals(result.Reason, RobotTaskQueue.CodeQueueFull, StringComparison.Ordinal))
+            {
+                await PublishFailedAsync(task.TaskId, result.Reason!, ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        logger.LogInformation(
+            "Задача {TaskId}: в очереди WMS, приоритет {Priority}, высший {Highest}, размер {Size}, позиция {Position}",
+            task.TaskId,
+            task.Priority,
+            task.IsHighestPriority,
+            _queue.Count,
+            PositionOf(result.Item.Key));
+    }
+
+    /// <summary>
+    /// Снимает задачи, не дождавшиеся робота (О-5): публикует <c>Failed</c> с причиной
+    /// <c>QUEUE_TIMEOUT</c> и пишет в журнал.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    internal async Task PurgeExpiredAsync(CancellationToken ct)
+    {
+        var now = _time.GetUtcNow();
+        foreach (var removal in _queue.PurgeExpired(now))
+        {
+            var taskId = removal.Item.Payload is WmsTask task ? task.TaskId : removal.Item.Key;
+            logger.LogWarning(
+                "Задача {TaskId}: снята с очереди по ожиданию {Wait:F1} с, причина {Reason}",
+                taskId,
+                (now - removal.Item.EnqueuedAt).TotalSeconds,
+                removal.Reason);
+
+            await PublishFailedAsync(taskId, removal.Reason, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Позиция элемента в порядке выдачи, начиная с 1; <c>0</c>, если элемента нет.</summary>
+    private int PositionOf(string key)
+    {
+        var snapshot = _queue.Snapshot(_time.GetUtcNow());
+        for (var index = 0; index < snapshot.Count; index++)
+        {
+            if (string.Equals(snapshot[index].Key, key, StringComparison.Ordinal))
+            {
+                return index + 1;
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Свободные роботы на связи (О-12): <c>ONLINE</c> в legacy-таблице и без активного заказа.
+    /// </summary>
+    private async Task<IReadOnlyList<RobotCandidate>> CandidatesAsync(CancellationToken ct)
+    {
+        var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
+        var active = await _orderRepository.GetActiveAsync(ct).ConfigureAwait(false);
+        var busy = active.Select(order => order.AgvSerialNumber).ToHashSet(StringComparer.Ordinal);
+
+        var candidates = new List<RobotCandidate>(rows.Count);
+        foreach (var row in rows)
+        {
+            if (string.IsNullOrWhiteSpace(row.SerialNumber)
+                || !string.Equals(row.ConnectionState, OnlineState, StringComparison.OrdinalIgnoreCase)
+                || busy.Contains(row.SerialNumber))
+            {
+                continue;
+            }
+
+            candidates.Add(new RobotCandidate(row.SerialNumber, row.PositionX, row.PositionY, row.HasLoad));
+        }
+
+        // Порядок кандидатов не зависит от порядка строк таблицы: выбор воспроизводим.
+        candidates.Sort((left, right) => string.CompareOrdinal(left.SerialNumber, right.SerialNumber));
+        return candidates;
+    }
+
+    /// <summary>
+    /// Выбирает робота под задачу (О-12): несколько действий — только порожний робот,
+    /// одно действие — груз не важен; из подходящих берется ближайший к узлу первого действия.
+    /// </summary>
+    private async Task<RobotCandidate?> SelectRobotAsync(
         WmsTask task,
-        IProducer<string, string> producer,
-        KafkaOptions settings,
+        IReadOnlyList<RobotCandidate> candidates,
         CancellationToken ct)
     {
+        var target = await TargetPointAsync(task, ct).ConfigureAwait(false);
+        return RobotCandidateSelector.Select(candidates, target?.X, target?.Y, task.Actions.Count > 1);
+    }
+
+    /// <summary>Координаты узла первого действия задачи; <c>null</c>, если узел или карта неизвестны.</summary>
+    private async Task<(double X, double Y)?> TargetPointAsync(WmsTask task, CancellationToken ct)
+    {
+        var location = task.Actions[0].Location;
+        try
+        {
+            var graph = await _graphs.LoadAsync(task.AreaWmsId, ct).ConfigureAwait(false);
+            var node = graph.Nodes.Values
+                .FirstOrDefault(candidate => string.Equals(candidate.NodeId, location, StringComparison.Ordinal));
+            return node is null ? null : (node.X, node.Y);
+        }
+        catch (InvalidOperationException exception)
+        {
+            logger.LogWarning(
+                exception,
+                "Задача {TaskId}: карта {Map} недоступна, робот выбирается без расстояния",
+                task.TaskId,
+                task.AreaWmsId);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Исполняет задачу выбранным роботом: публикует <c>Running</c>, ведет заказ и публикует
+    /// <c>Finished</c> либо <c>Failed</c>.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, выбранный диспетчером.</param>
+    /// <param name="ct">Токен отмены.</param>
+    internal async Task ExecuteAsync(WmsTask task, string serialNumber, CancellationToken ct)
+    {
         logger.LogInformation(
-            "Задача {TaskId}: действий {Count}, первое {First}",
+            "Задача {TaskId}: действий {Count}, первое {First}, робот {Serial}",
             task.TaskId,
             task.Actions.Count,
-            task.Actions[0].Location);
+            task.Actions[0].Location,
+            serialNumber);
 
-        await PublishAsync(producer, settings, new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(ct).ConfigureAwait(false) }, ct)
+        await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
             .ConfigureAwait(false);
 
         try
         {
-            var order = await PublishLegsAsync(task, ct).ConfigureAwait(false);
+            var order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
 
             var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
             if (!string.Equals(outcome, RobotOrderStatuses.Completed, StringComparison.Ordinal))
@@ -118,20 +464,17 @@ public sealed class SimpleTaskWorker(
                 throw new InvalidOperationException($"Заказ {order.OrderId} завершился со статусом {outcome}.");
             }
 
-            await PublishAsync(producer, settings, new { TaskId = task.TaskId, Status = "Finished", AgvId = await ResolveAgvIdAsync(ct).ConfigureAwait(false) }, ct)
+            await PublishAsync(new { TaskId = task.TaskId, Status = "Finished", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
                 .ConfigureAwait(false);
             logger.LogInformation("Задача {TaskId}: выполнена", task.TaskId);
         }
         catch (Exception exception)
         {
             logger.LogError(exception, "Задача {TaskId}: ошибка исполнения", task.TaskId);
-            await PublishAsync(producer, settings, new { TaskId = task.TaskId, Status = "Failed", AgvId = await ResolveAgvIdAsync(ct).ConfigureAwait(false) }, ct)
+            await PublishAsync(new { TaskId = task.TaskId, Status = "Failed", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
                 .ConfigureAwait(false);
         }
     }
-
-    /// <summary>Шаг опроса состояния заказа. В тестах уменьшается.</summary>
-    internal TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// Один VDA-заказ на задачу: первое действие создает заказ (сообщение 0 несет только
@@ -141,11 +484,11 @@ public sealed class SimpleTaskWorker(
     /// заказ после публикации последнего плеча.
     /// </summary>
     /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, исполняющий задачу.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Заказ задачи.</returns>
-    internal async Task<RobotOrder> PublishLegsAsync(WmsTask task, CancellationToken ct)
+    internal async Task<RobotOrder> PublishLegsAsync(WmsTask task, string serialNumber, CancellationToken ct)
     {
-        var serial = await ResolveSerialAsync(ct).ConfigureAwait(false);
         var finalTarget = task.Actions[^1].Location;
         var sendFork = _orderOptions.Value.Order.SendForkActions;
         RobotOrder? order = null;
@@ -171,9 +514,9 @@ public sealed class SimpleTaskWorker(
             {
                 // Completed здесь только у заказа, закрытого сразу (робот уже в нерабочем узле):
                 // следующему действию нужен новый заказ.
-                await WaitFreeAsync(ct).ConfigureAwait(false);
+                await WaitFreeAsync(serialNumber, ct).ConfigureAwait(false);
                 order = await orders
-                    .CreateTaskOrderAsync(task.AreaWmsId, serial, action.Location, hasLoad, finalTarget, targetAction, ct)
+                    .CreateTaskOrderAsync(task.AreaWmsId, serialNumber, action.Location, hasLoad, finalTarget, targetAction, ct)
                     .ConfigureAwait(false);
             }
             else
@@ -256,32 +599,25 @@ public sealed class SimpleTaskWorker(
         return null;
     }
 
-    private async Task<Guid> ResolveAgvIdAsync(CancellationToken ct)
+    private async Task<Guid> ResolveAgvIdAsync(string serialNumber, CancellationToken ct)
     {
-        var serial = await ResolveSerialAsync(ct).ConfigureAwait(false);
         var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
-        var robot = rows.FirstOrDefault(row => string.Equals(row.SerialNumber, serial, StringComparison.Ordinal));
+        var robot = rows.FirstOrDefault(row => string.Equals(row.SerialNumber, serialNumber, StringComparison.Ordinal));
         return robot?.Id ?? Guid.Empty;
     }
 
-    private async Task WaitFreeAsync(CancellationToken ct)
+    private async Task WaitFreeAsync(string serialNumber, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(20);
         while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
         {
-            if (!await orders.HasActiveOrderAsync(await ResolveSerialAsync(ct).ConfigureAwait(false), ct).ConfigureAwait(false))
+            if (!await orders.HasActiveOrderAsync(serialNumber, ct).ConfigureAwait(false))
             {
                 return;
             }
 
             await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
         }
-    }
-
-    private static async Task<string> ResolveSerialAsync(CancellationToken ct)
-    {
-        await Task.CompletedTask.ConfigureAwait(false);
-        return "98001";
     }
 
     private async Task RunForkAsync(string serialNumber, bool pick, CancellationToken ct)
@@ -315,6 +651,7 @@ public sealed class SimpleTaskWorker(
 
         logger.LogWarning("Действие {Action} {ActionId} не завершилось за 120 секунд", actionType, actionId);
     }
+
     private async Task<string> WaitCompletionAsync(string orderId, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(15);
@@ -339,13 +676,10 @@ public sealed class SimpleTaskWorker(
         return RobotOrderStatuses.Failed;
     }
 
-    private static Task PublishAsync(
-        IProducer<string, string> producer,
-        KafkaOptions settings,
-        object payload,
-        CancellationToken ct) =>
-        producer.ProduceAsync(
-            settings.EventsTopic,
-            new Message<string, string> { Key = Guid.NewGuid().ToString("N"), Value = JsonSerializer.Serialize(payload) },
-            ct);
+    /// <summary>Публикует событие задачи в <c>tasks-events</c>.</summary>
+    private Task PublishAsync(object payload, CancellationToken ct) => _events.PublishAsync(payload, ct);
+
+    /// <summary>Публикует отказ задачи: статус <c>Failed</c> и причина (О-8).</summary>
+    private Task PublishFailedAsync(string taskId, string reason, CancellationToken ct) =>
+        PublishAsync(new { TaskId = taskId, Status = "Failed", Reason = reason }, ct);
 }

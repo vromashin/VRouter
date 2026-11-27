@@ -1,0 +1,273 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Domain.Graph;
+using VR.RoutePlanner.Domain.Planning;
+using VR.RoutePlanner.Domain.Robots;
+using VR.RoutePlanner.Infrastructure.Kafka;
+using VR.RoutePlanner.Infrastructure.Mqtt;
+using VR.RoutePlanner.Tests.Unit.Planning;
+using VR.RoutePlanner.Tests.Unit.Robots;
+using Xunit;
+
+namespace VR.RoutePlanner.Tests.Unit.Tasks;
+
+/// <summary>
+/// Очередь задач в обработчике WMS (О-6, О-12, критерий 9): пока задача исполняется,
+/// следующие ставятся в очередь, а выдача идет по приоритету; снятые по таймауту задачи
+/// публикуются как <c>Failed</c> с причиной <c>QUEUE_TIMEOUT</c>.
+/// </summary>
+public sealed class SimpleTaskWorkerQueueTests
+{
+    [Fact]
+    public async Task Dispatch_WhileTaskRuns_NextTasksQueuedInPriorityOrder()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-A", priority: 0), cts.Token);
+
+        // Диспетчер забирает задачу и ждет робота: исполнение блокируется до закрытия заказа.
+        var running = stand.Worker.DispatchOnceAsync(cts.Token);
+        await WaitAsync(() => stand.Queue.Count == 0);
+
+        // Пока T-A исполняется, приходят следующие: чтение их не ждет (критерий 9).
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-B", priority: 5), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-C", priority: 1), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-D", highest: true), cts.Token);
+
+        Assert.False(running.IsCompleted);
+        Assert.Equal(3, stand.Queue.Count);
+        Assert.Equal(
+            ["wms:T-D", "wms:T-C", "wms:T-B"],
+            stand.Queue.Snapshot(stand.Time.Now).Select(item => item.Key));
+        Assert.Equal(
+            ["T-D", "T-C", "T-B"],
+            stand.Queue.Snapshot(stand.Time.Now)
+                .Select(item => Assert.IsType<WmsTask>(item.Payload).TaskId));
+
+        // Освобождаем робота: заказ закрыт, задача дописывает событие Finished.
+        var order = Assert.Single(stand.Orders.Orders.Values);
+        stand.Orders.Orders[order.OrderId] = order with { Status = RobotOrderStatuses.Completed };
+        await running;
+
+        Assert.Contains(
+            stand.Events.Payloads,
+            payload => payload.Contains("\"Finished\"", StringComparison.Ordinal)
+                && payload.Contains("T-A", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PurgeExpired_RemovesTaskAndPublishesFailedQueueTimeout()
+    {
+        var stand = new WorkerStand(new TaskQueueOptions { MaxWaitMinutes = 1 });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1"), cts.Token);
+        stand.Time.Now += TimeSpan.FromMinutes(2);
+
+        await stand.Worker.PurgeExpiredAsync(cts.Token);
+
+        Assert.Equal(0, stand.Queue.Count);
+        var failed = Assert.Single(stand.Events.Payloads);
+        using var document = JsonDocument.Parse(failed);
+        Assert.Equal("T-1", document.RootElement.GetProperty("TaskId").GetString());
+        Assert.Equal("Failed", document.RootElement.GetProperty("Status").GetString());
+        Assert.Equal(RobotTaskQueue.CodeQueueTimeout, document.RootElement.GetProperty("Reason").GetString());
+    }
+
+    [Fact]
+    public async Task Dispatch_SeveralActions_TakesNearestEmptyRobot()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // 98002 ближе к узлу подбора, но везет груз; 98003 порожний и дальше.
+        stand.Agvs.Rows.Clear();
+        stand.Agvs.Add("98002", 3.9, 0, hasLoad: true);
+        stand.Agvs.Add("98003", 0, 0);
+        stand.States.Snapshots["98003"] = stand.Snapshot("98003");
+
+        await stand.Worker.EnqueueTaskAsync(
+            TaskPayload("T-2", locations: [WorkerStand.PickNodeId, WorkerStand.DropNodeId]),
+            cts.Token);
+
+        var running = stand.Worker.DispatchOnceAsync(cts.Token);
+        await WaitAsync(() => stand.Orders.Orders.Count == 1);
+
+        var order = stand.Orders.Orders.Values.Single();
+        Assert.Equal("98003", order.AgvSerialNumber);
+
+        stand.Orders.Orders[order.OrderId] = order with { Status = RobotOrderStatuses.Completed };
+        await running;
+    }
+
+    [Fact]
+    public async Task Dispatch_NoFreeRobot_LeavesTaskInQueue()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // Робот занят активным заказом: задача не снимается с очереди (О-12).
+        stand.Orders.Orders["ORD_09999"] = OrderTestData.Order(
+            orderId: "ORD_09999",
+            status: RobotOrderStatuses.Executing);
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-3"), cts.Token);
+
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        Assert.Equal(1, stand.Queue.Count);
+        Assert.Single(stand.Orders.Orders.Values);
+    }
+
+    private static async Task WaitAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            await Task.Delay(5);
+        }
+
+        Assert.Fail("Условие не выполнено за 10 секунд");
+    }
+
+    /// <summary>Сообщение задачи WMS: действия подбора и выгрузки.</summary>
+    private static string TaskPayload(
+        string taskId,
+        int? priority = null,
+        bool highest = false,
+        params string[] locations)
+    {
+        var items = (locations.Length == 0 ? [WorkerStand.PickNodeId] : locations)
+            .Select((location, index) => new Dictionary<string, object>
+            {
+                ["actionOrder"] = index + 1,
+                ["location"] = location,
+                ["actionType"] = index == 0 ? WmsTaskParser.PickUp : WmsTaskParser.DropOff,
+            })
+            .ToList();
+
+        var body = new Dictionary<string, object>
+        {
+            ["taskId"] = taskId,
+            ["areaWmsId"] = OrderFixtures.MapId,
+            ["actions"] = items,
+        };
+
+        if (priority is not null)
+        {
+            body["priority"] = priority.Value;
+        }
+
+        if (highest)
+        {
+            body["isHighestPriority"] = true;
+        }
+
+        return JsonSerializer.Serialize(body);
+    }
+}
+
+/// <summary>
+/// Стенд обработчика: граф <c>wa500</c> (0, 0) → подбор <c>wa501</c> (4, 0) → выгрузка
+/// <c>wa502</c> (8, 0), робот <c>98001</c> на связи и свободен в начале карты.
+/// </summary>
+internal sealed class WorkerStand
+{
+    public const string PickNodeId = "wa501";
+    public const string DropNodeId = "wa502";
+
+    public WorkerStand(TaskQueueOptions? queueOptions = null)
+    {
+        Start = OrderFixtures.Node("wa500", 0, 0);
+        Pick = OrderFixtures.Node(PickNodeId, 4, 0, "WORKING");
+        Drop = OrderFixtures.Node(DropNodeId, 8, 0, "WORKING");
+        var toPick = OrderFixtures.Edge(Start, Pick, "801-wa500-wa501");
+        var toDrop = OrderFixtures.Edge(Pick, Drop, "801-wa501-wa502");
+        Graph = OrderFixtures.Graph([Start, Pick, Drop], [toPick, toDrop]);
+
+        Planner.Routes[(Start.Id, Pick.Id)] = OrderFixtures.Route([(toPick.EdgeId, RouteEdgeDirection.Forward)]);
+        Planner.Routes[(Pick.Id, Drop.Id)] = OrderFixtures.Route([(toDrop.EdgeId, RouteEdgeDirection.Forward)]);
+
+        var created = RobotOrderServiceTests.CreateWithTraffic(
+            order: new OrderOptions { ReleasedNodes = 0 },
+            graph: Graph,
+            composer: new VdaOrderComposer(),
+            publisher: Publisher,
+            planner: Planner,
+            numbers: Numbers);
+
+        Orders = created.Orders;
+        Time = created.Time;
+        States = created.States;
+        States.Snapshots[OrderTestData.Serial] = Snapshot(OrderTestData.Serial);
+
+        Agvs = new FakeAgvRepository();
+        Agvs.Add(OrderTestData.Serial, Start.X, Start.Y);
+        Events = new FakeTaskEventPublisher();
+        Queue = new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(queueOptions ?? new TaskQueueOptions()), Time);
+        Worker = new SimpleTaskWorker(
+            new FixedOptions<KafkaOptions>(new KafkaOptions()),
+            created.Service,
+            Agvs,
+            Orders,
+            new FakeGraphRepository(Graph),
+            Queue,
+            Events,
+            new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+            Time,
+            NullLogger<SimpleTaskWorker>.Instance)
+        {
+            PollInterval = TimeSpan.FromMilliseconds(5),
+            BusyDelay = TimeSpan.FromMilliseconds(5),
+            IdleDelay = TimeSpan.FromMilliseconds(5),
+        };
+    }
+
+    public WarehouseNode Start { get; }
+
+    public WarehouseNode Pick { get; }
+
+    public WarehouseNode Drop { get; }
+
+    public WarehouseGraph Graph { get; }
+
+    public TablePlanner Planner { get; } = new();
+
+    public FakePublisher Publisher { get; } = new();
+
+    public FakeNumberSource Numbers { get; } = new();
+
+    public FakeOrderRepository Orders { get; }
+
+    public TestTimeProvider Time { get; }
+
+    public FakeStateReader States { get; }
+
+    public FakeAgvRepository Agvs { get; }
+
+    public FakeTaskEventPublisher Events { get; }
+
+    public RobotTaskQueue Queue { get; }
+
+    public SimpleTaskWorker Worker { get; }
+
+    /// <summary>Состояние робота в начале карты без заказа.</summary>
+    public RobotSnapshot Snapshot(string serialNumber) =>
+        OrderTestData.Snapshot(
+            null,
+            receivedAt: Time.Now,
+            lastNodeId: Start.NodeId,
+            positionX: Start.X,
+            positionY: Start.Y) with
+        {
+            SerialNumber = serialNumber,
+        };
+}
