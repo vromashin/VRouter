@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
-using System.Text;
 using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -185,6 +183,21 @@ public sealed class SimpleTaskWorker : BackgroundService
 
         consumer.Subscribe(settings.TasksTopic);
         logger.LogInformation("Чтение задач WMS включено: {Topic} через {Brokers}", settings.TasksTopic, settings.BootstrapServers);
+
+        // О-7: заказы, созданные до остановки сервиса, досматриваются после старта — иначе
+        // их финал не уйдет в tasks-events и задача в WMS останется «Выполняется».
+        try
+        {
+            await RecoverActiveOrdersAsync(stoppingToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Восстановление задач WMS после старта: ошибка, чтение задач продолжается");
+        }
 
         try
         {
@@ -826,6 +839,18 @@ public sealed class SimpleTaskWorker : BackgroundService
         var existing = await _orderRepository.GetAsync(orderId, ct).ConfigureAwait(false);
         if (existing is null)
         {
+            // Заказ мог быть создан в прежнем формате идентификатора (обрезанный hex):
+            // повтор из Kafka не должен создавать по нему второй заказ.
+            var legacyId = TaskOrderIdLegacy(task.TaskId);
+            if (!string.Equals(legacyId, orderId, StringComparison.Ordinal))
+            {
+                existing = await _orderRepository.GetAsync(legacyId, ct).ConfigureAwait(false);
+                orderId = legacyId;
+            }
+        }
+
+        if (existing is null)
+        {
             return false;
         }
 
@@ -878,26 +903,229 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>
     /// Идентификатор заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7). Детерминирован по TaskId
     /// и не длиннее <see cref="TaskOrderIdMaxLength"/>: <c>"TSK:" + GUID</c> дает 40 символов
-    /// и не влезает в <c>vrt_RobotOrder.OrderId varchar(32)</c>. Короткий TaskId остается как
-    /// есть, GUID сжимается до первых 28 hex-символов (ровно 32 символа с префиксом).
+    /// и не влезает в <c>vrt_RobotOrder.OrderId varchar(32)</c>. GUID кодируется обратимо —
+    /// base32 из 16 байт (26 символов, всего 30), — поэтому после рестарта процесса по заказу
+    /// восстанавливается <c>TaskId</c> (см. <see cref="TaskOrderIdCodec"/>).
     /// </summary>
     /// <param name="taskId">Идентификатор задачи WMS.</param>
     /// <returns>Идентификатор заказа задачи длиной не более 32 символов.</returns>
-    internal static string TaskOrderId(string taskId)
+    internal static string TaskOrderId(string taskId) => TaskOrderIdCodec.Encode(taskId);
+
+    /// <summary>
+    /// Идентификатор заказа задачи в прежнем формате (обрезанный hex, обратно не восстанавливается):
+    /// по нему повтор из Kafka находит заказ, созданный до перехода на base32.
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    /// <returns>Идентификатор заказа задачи в прежнем формате.</returns>
+    internal static string TaskOrderIdLegacy(string taskId) => TaskOrderIdCodec.EncodeLegacy(taskId);
+
+    /// <summary>
+    /// Статусы заказа задачи WMS, при которых заказ переживает рестарт процесса: робот заказ уже
+    /// получил, а задача в WMS остается исполняемой, поэтому финал заказа надо досмотреть.
+    /// </summary>
+    private static readonly string[] RecoverableStatuses =
+    [
+        RobotOrderStatuses.Sent,
+        RobotOrderStatuses.Accepted,
+        RobotOrderStatuses.Executing,
+    ];
+
+    /// <summary>
+    /// Сколько ждать финала восстановленного заказа за один проход. По истечении ожидание
+    /// повторяется: заказ мог быть создан до рестарта и ехать долго.
+    /// </summary>
+    internal TimeSpan RecoveryWatchTimeout { get; init; } = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Восстановление после старта воркера: заказы задач WMS, созданные до остановки сервиса,
+    /// никто не досматривает, и их финал не уходит в <c>tasks-events</c> — задача в WMS остается
+    /// в статусе «Выполняется» навсегда. Для каждого активного заказа восстанавливается
+    /// <c>TaskId</c> из <c>orderId</c>, задача регистрируется в реестре исполнителем и берется
+    /// под наблюдение тем же опросом состояния заказа, что и обычное исполнение.
+    /// </summary>
+    /// <param name="ct">Токен остановки.</param>
+    /// <returns>Сколько заказов взято под наблюдение.</returns>
+    internal async Task<int> RecoverActiveOrdersAsync(CancellationToken ct)
     {
-        var plain = TaskOrderIdPrefix + taskId;
-        if (plain.Length <= TaskOrderIdMaxLength)
+        var active = await _orderRepository.GetActiveAsync(ct).ConfigureAwait(false);
+        var recovered = 0;
+        foreach (var order in active)
         {
-            return plain;
+            if (!RecoverableStatuses.Contains(order.Status, StringComparer.Ordinal))
+            {
+                continue;
+            }
+
+            if (!order.OrderId.StartsWith(TaskOrderIdCodec.Prefix, StringComparison.Ordinal))
+            {
+                // Заказ не от задачи WMS: его ведет тот, кто создал.
+                continue;
+            }
+
+            if (!TaskOrderIdCodec.TryDecode(order.OrderId, out var taskId))
+            {
+                // Прежний формат идентификатора: TaskId не восстановить, задача WMS неизвестна.
+                logger.LogWarning(
+                    "Задача WMS неизвестна: заказ {OrderId} в статусе {Status}, TaskId из идентификатора не восстанавливается (прежний формат); заказ досматривается без события задачи",
+                    order.OrderId,
+                    order.Status);
+                Launch(order.OrderId, order.AgvSerialNumber, token => WatchUnknownOrderAsync(order.OrderId, token), ct);
+                continue;
+            }
+
+            if (_registry.Contains(taskId) || !_registry.TryStart(taskId, order.AgvSerialNumber))
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: восстановление не нужно, задача уже в реестре (заказ {OrderId})",
+                    taskId,
+                    order.OrderId);
+                continue;
+            }
+
+            _registry.SetOrderId(taskId, order.OrderId);
+            logger.LogInformation(
+                "Задача {TaskId}: восстановлен досмотр заказа {OrderId} (робот {Serial}, статус {Status})",
+                taskId,
+                order.OrderId,
+                order.AgvSerialNumber,
+                order.Status);
+            Launch(taskId, order.AgvSerialNumber, token => WatchRecoveredOrderAsync(order.OrderId, taskId, order.AgvSerialNumber, token), ct);
+            recovered++;
         }
 
-        // Не GUID (нестандартный TaskId): детерминированный хеш, чтобы длина тоже уложилась в колонку.
-        var compact = Guid.TryParse(taskId, out var guid)
-            ? guid.ToString("N")
-            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(taskId)));
+        if (recovered > 0)
+        {
+            logger.LogInformation("Восстановление задач WMS: заказов под наблюдением {Count}", recovered);
+        }
 
-        return TaskOrderIdPrefix + compact[..(TaskOrderIdMaxLength - TaskOrderIdPrefix.Length)];
+        return recovered;
     }
+
+    /// <summary>
+    /// Досматривает восстановленный заказ до терминального статуса и публикует финал задачи
+    /// ровно один раз: <c>Completed</c> → <c>Finished</c>, <c>Failed</c>/<c>Rejected</c> →
+    /// <c>Failed</c>, <c>Cancelled</c> наружу публикует обработчик отмены (О-10).
+    /// </summary>
+    /// <param name="orderId">Заказ задачи.</param>
+    /// <param name="taskId">Восстановленный идентификатор задачи WMS.</param>
+    /// <param name="serialNumber">Робот, исполняющий заказ.</param>
+    /// <param name="ct">Токен остановки.</param>
+    private async Task WatchRecoveredOrderAsync(string orderId, string taskId, string serialNumber, CancellationToken ct)
+    {
+        string? outcome;
+        do
+        {
+            outcome = await WaitTerminalAsync(orderId, ct).ConfigureAwait(false);
+        }
+        while (outcome is null && !ct.IsCancellationRequested);
+
+        if (outcome is null || !IsRunningInRegistry(taskId))
+        {
+            // Остановка сервиса либо задача уже закрыта (отмена WMS): второй раз не публикуем.
+            return;
+        }
+
+        if (string.Equals(outcome, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+        {
+            await PublishAsync(new { TaskId = taskId, Status = "Finished", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
+                .ConfigureAwait(false);
+            _registry.Finish(taskId, RobotTaskRunState.Finished);
+            logger.LogInformation(
+                "Задача {TaskId}: восстановленный заказ {OrderId} выполнен, опубликован Finished",
+                taskId,
+                orderId);
+            return;
+        }
+
+        if (string.Equals(outcome, RobotOrderStatuses.Cancelled, StringComparison.Ordinal)
+            || _registry.IsCancelRequested(taskId))
+        {
+            _registry.Finish(taskId, RobotTaskRunState.Cancelled);
+            logger.LogInformation(
+                "Задача {TaskId}: восстановленный заказ {OrderId} отменен",
+                taskId,
+                orderId);
+            return;
+        }
+
+        await PublishAsync(new { TaskId = taskId, Status = "Failed", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
+            .ConfigureAwait(false);
+        _registry.Finish(taskId, RobotTaskRunState.Failed);
+        logger.LogWarning(
+            "Задача {TaskId}: восстановленный заказ {OrderId} завершился со статусом {Status}, опубликован Failed",
+            taskId,
+            orderId,
+            outcome);
+    }
+
+    /// <summary>
+    /// Досматривает заказ, у которого <c>TaskId</c> не восстанавливается (прежний формат
+    /// идентификатора): задача WMS останется неизвестной, но заказ доводится до терминального
+    /// статуса, чтобы робот освободился, а в журнал попал факт неизвестной задачи.
+    /// </summary>
+    /// <param name="orderId">Заказ задачи.</param>
+    /// <param name="ct">Токен остановки.</param>
+    private async Task WatchUnknownOrderAsync(string orderId, CancellationToken ct)
+    {
+        string? outcome;
+        do
+        {
+            outcome = await WaitTerminalAsync(orderId, ct).ConfigureAwait(false);
+        }
+        while (outcome is null && !ct.IsCancellationRequested);
+
+        if (outcome is null)
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            "Задача WMS неизвестна: заказ {OrderId} завершился со статусом {Status}, событие задачи не публикуется",
+            orderId,
+            outcome);
+    }
+
+    /// <summary>
+    /// Ждет терминального статуса заказа. В отличие от <see cref="WaitCompletionAsync"/> ожидание
+    /// не завершает заказ провалом по таймауту: по истечении <see cref="RecoveryWatchTimeout"/>
+    /// возвращается <c>null</c> и наблюдение продолжается.
+    /// </summary>
+    /// <param name="orderId">Заказ задачи.</param>
+    /// <param name="ct">Токен остановки.</param>
+    /// <returns>Терминальный статус либо <c>null</c>, если заказ еще исполняется.</returns>
+    private async Task<string?> WaitTerminalAsync(string orderId, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.Add(RecoveryWatchTimeout);
+        while (!ct.IsCancellationRequested)
+        {
+            var order = await orders.GetOrderAsync(orderId, ct).ConfigureAwait(false);
+            if (order is null)
+            {
+                return RobotOrderStatuses.Failed;
+            }
+
+            if (order.Status is RobotOrderStatuses.Completed or RobotOrderStatuses.Failed
+                or RobotOrderStatuses.Cancelled or RobotOrderStatuses.Rejected)
+            {
+                return order.Status;
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                return null;
+            }
+
+            await Task.Delay(PollInterval, ct).ConfigureAwait(false);
+        }
+
+        return null;
+    }
+
+    /// <summary>Задача еще исполняется по реестру: финал публикуется только для нее.</summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    /// <returns><c>true</c>, если задача в реестре исполняется.</returns>
+    private bool IsRunningInRegistry(string taskId) => _registry.Find(taskId) is { IsRunning: true };
+
 
     /// <summary>
     /// Исполняет задачу выбранным роботом: публикует <c>Running</c>, ведет заказ и публикует
