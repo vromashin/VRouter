@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using VR.RoutePlanner.Api.Controllers;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Tests.Unit.Tasks;
 
 namespace VR.RoutePlanner.Tests.Unit.Robots;
 
@@ -18,7 +19,7 @@ public sealed class LegacyOrderRelocationEndpointTests
         var harness = RelocationFixtures.Create();
         harness.States.Snapshots[RelocationFixtures.Serial] =
             RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 15);
-        var controller = new LegacyOrderController(harness.Orders, harness.Service);
+        var controller = RelocationController(harness);
 
         var result = await controller.MoveToChargeAsync(RelocationFixtures.Serial, null, Ct);
 
@@ -42,7 +43,7 @@ public sealed class LegacyOrderRelocationEndpointTests
             lastNodeId: "ch1",
             x: 5,
             y: 0);
-        var controller = new LegacyOrderController(harness.Orders, harness.Service);
+        var controller = RelocationController(harness);
 
         var result = await controller.MoveToChargeAsync(RelocationFixtures.Serial, null, Ct);
 
@@ -57,7 +58,7 @@ public sealed class LegacyOrderRelocationEndpointTests
     public async Task MoveToCharge_UnknownRobot_ReturnsStateNotFound()
     {
         var harness = RelocationFixtures.Create();
-        var controller = new LegacyOrderController(harness.Orders, harness.Service);
+        var controller = RelocationController(harness);
 
         var result = await controller.MoveToChargeAsync(RelocationFixtures.Serial, null, Ct);
 
@@ -72,7 +73,7 @@ public sealed class LegacyOrderRelocationEndpointTests
         var harness = RelocationFixtures.Create();
         harness.States.Snapshots[RelocationFixtures.Serial] =
             RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 90);
-        var controller = new LegacyOrderController(harness.Orders, harness.Service);
+        var controller = RelocationController(harness);
 
         var result = await controller.MoveToParkingAsync(RelocationFixtures.Serial, "pk2", Ct);
 
@@ -89,7 +90,7 @@ public sealed class LegacyOrderRelocationEndpointTests
         var harness = RelocationFixtures.Create(RelocationFixtures.Graph(parkingCount: 0));
         harness.States.Snapshots[RelocationFixtures.Serial] =
             RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 90);
-        var controller = new LegacyOrderController(harness.Orders, harness.Service);
+        var controller = RelocationController(harness);
 
         var result = await controller.MoveToParkingAsync(RelocationFixtures.Serial, null, Ct);
 
@@ -100,4 +101,14 @@ public sealed class LegacyOrderRelocationEndpointTests
 
     private static object? Property(object body, string name) =>
         body.GetType().GetProperty(name)!.GetValue(body);
+
+    /// <summary>Контроллер с операторскими запросами через очередь на тех же подстановках.</summary>
+    private static LegacyOrderController RelocationController(RelocationFixtures.Harness harness) =>
+        new(
+            harness.Orders,
+            OperatorQueueFixtures.Service(
+                harness.Service,
+                harness.Orders,
+                harness.Repository,
+                harness.Time));
 }

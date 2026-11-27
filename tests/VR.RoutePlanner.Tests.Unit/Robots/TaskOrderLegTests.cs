@@ -180,6 +180,11 @@ internal sealed class TaskOrderStand
         Time = created.Time;
         States = created.States;
         Traffic = created.Traffic;
+        OperatorTasks = OperatorQueueFixtures.Service(
+            OperatorQueueFixtures.Relocation(graph, created.Orders, created.States, created.Service, created.Time),
+            created.Service,
+            created.Orders,
+            created.Time);
     }
 
     public WarehouseNode Start { get; }
@@ -205,6 +210,8 @@ internal sealed class TaskOrderStand
     public FakeStateReader States { get; }
 
     public FakeTrafficCoordinator Traffic { get; }
+
+    public OperatorTaskService OperatorTasks { get; }
 
     /// <summary>State робота: узел, позиция, заказ.</summary>
     public RobotSnapshot State(
@@ -541,6 +548,8 @@ public sealed class SimpleTaskWorkerLegTests
             stand.Orders,
             new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
             new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
+            new RobotTaskRegistry(stand.Time),
+            stand.OperatorTasks,
             new FakeTaskEventPublisher(),
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
             stand.Time,

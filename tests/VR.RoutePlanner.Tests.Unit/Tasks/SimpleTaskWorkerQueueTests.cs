@@ -10,6 +10,7 @@ using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Infrastructure.Mqtt;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
+using VR.RoutePlanner.Tests.Unit.Support;
 using Xunit;
 
 namespace VR.RoutePlanner.Tests.Unit.Tasks;
@@ -207,12 +208,20 @@ internal sealed class WorkerStand
         Orders = created.Orders;
         Time = created.Time;
         States = created.States;
+        Service = created.Service;
         States.Snapshots[OrderTestData.Serial] = Snapshot(OrderTestData.Serial);
 
         Agvs = new FakeAgvRepository();
         Agvs.Add(OrderTestData.Serial, Start.X, Start.Y);
         Events = new FakeTaskEventPublisher();
         Queue = new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(queueOptions ?? new TaskQueueOptions()), Time);
+        Registry = new RobotTaskRegistry(Time);
+        OperatorTasks = OperatorQueueFixtures.Service(
+            OperatorQueueFixtures.Relocation(Graph, Orders, States, created.Service, Time),
+            created.Service,
+            Orders,
+            Time,
+            Queue);
         Worker = new SimpleTaskWorker(
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
             created.Service,
@@ -220,10 +229,12 @@ internal sealed class WorkerStand
             Orders,
             new FakeGraphRepository(Graph),
             Queue,
+            Registry,
+            OperatorTasks,
             Events,
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
             Time,
-            NullLogger<SimpleTaskWorker>.Instance)
+            Log)
         {
             PollInterval = TimeSpan.FromMilliseconds(5),
             BusyDelay = TimeSpan.FromMilliseconds(5),
@@ -256,6 +267,15 @@ internal sealed class WorkerStand
     public FakeTaskEventPublisher Events { get; }
 
     public RobotTaskQueue Queue { get; }
+
+    public RobotTaskRegistry Registry { get; }
+
+    public RobotOrderService Service { get; }
+
+    /// <summary>Журнал обработчика: по нему проверяются причины отказов.</summary>
+    public RecordingLogger<SimpleTaskWorker> Log { get; } = new();
+
+    public OperatorTaskService OperatorTasks { get; }
 
     public SimpleTaskWorker Worker { get; }
 

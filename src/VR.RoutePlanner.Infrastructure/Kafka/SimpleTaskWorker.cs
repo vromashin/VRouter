@@ -31,6 +31,8 @@ public sealed class SimpleTaskWorker : BackgroundService
     private readonly IRobotOrderRepository _orderRepository;
     private readonly IWarehouseGraphRepository _graphs;
     private readonly RobotTaskQueue _queue;
+    private readonly RobotTaskRegistry _registry;
+    private readonly OperatorTaskService _operatorTasks;
     private readonly ITaskEventPublisher _events;
     private readonly IOptions<Application.Configuration.RoutePlannerOptions> _orderOptions;
     private readonly TimeProvider _time;
@@ -47,6 +49,8 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="orderRepository">Хранилище заказов: активный заказ делает робота занятым.</param>
     /// <param name="graphs">Графы карт: координаты узла первого действия для выбора робота.</param>
     /// <param name="queue">Очередь задач робота: одна на все источники (О-1).</param>
+    /// <param name="registry">Реестр исполняемых и завершенных задач: дедупликация по TaskId (О-3).</param>
+    /// <param name="operatorTasks">Операторские запросы из очереди (О-1).</param>
     /// <param name="events">Публикация событий задач в <c>tasks-events</c>.</param>
     /// <param name="orderOptions">Параметры <c>Routing</c>.</param>
     /// <param name="time">Источник времени: ожидание в очереди и время постановки.</param>
@@ -58,6 +62,8 @@ public sealed class SimpleTaskWorker : BackgroundService
         IRobotOrderRepository orderRepository,
         IWarehouseGraphRepository graphs,
         RobotTaskQueue queue,
+        RobotTaskRegistry registry,
+        OperatorTaskService operatorTasks,
         ITaskEventPublisher events,
         IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
         TimeProvider time,
@@ -69,6 +75,8 @@ public sealed class SimpleTaskWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(orderRepository);
         ArgumentNullException.ThrowIfNull(graphs);
         ArgumentNullException.ThrowIfNull(queue);
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(operatorTasks);
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(orderOptions);
         ArgumentNullException.ThrowIfNull(time);
@@ -80,6 +88,8 @@ public sealed class SimpleTaskWorker : BackgroundService
         _orderRepository = orderRepository;
         _graphs = graphs;
         _queue = queue;
+        _registry = registry;
+        _operatorTasks = operatorTasks;
         _events = events;
         _orderOptions = orderOptions;
         _time = time;
@@ -245,9 +255,40 @@ public sealed class SimpleTaskWorker : BackgroundService
 
         foreach (var item in snapshot)
         {
+            if (item.Payload is OperatorTaskRequest operatorRequest)
+            {
+                // Операторский запрос адресован конкретному роботу: нужен именно он и свободный.
+                if (!candidates.Any(candidate =>
+                        string.Equals(candidate.SerialNumber, operatorRequest.SerialNumber, StringComparison.Ordinal)))
+                {
+                    logger.LogDebug(
+                        "Запрос {Key}: робот {Serial} занят или не на связи, остается в очереди",
+                        item.Key,
+                        operatorRequest.SerialNumber);
+                    continue;
+                }
+
+                var operatorTaken = _queue.Remove(item.Key);
+                if (operatorTaken is null)
+                {
+                    continue;
+                }
+
+                logger.LogInformation(
+                    "Запрос {Key}: выдан роботу {Serial} ({Kind}), ожидание {Wait:F1} с, размер очереди {Size}",
+                    item.Key,
+                    operatorRequest.SerialNumber,
+                    operatorRequest.Kind,
+                    (now - operatorTaken.EnqueuedAt).TotalSeconds,
+                    _queue.Count);
+
+                await _operatorTasks.ExecuteQueuedAsync(operatorRequest, ct).ConfigureAwait(false);
+                return true;
+            }
+
             if (item.Payload is not WmsTask task)
             {
-                // Операторские и авто-запросы исполняет свой обработчик (шаг 2b).
+                // Иные источники (автопереезды по флагу зарядки) исполняет свой обработчик.
                 logger.LogDebug("Задача {Key}: источник {Source} пока не исполняется диспетчером", item.Key, item.Source);
                 continue;
             }
@@ -301,6 +342,16 @@ public sealed class SimpleTaskWorker : BackgroundService
         if (task.CreatedAt != DateTimeOffset.MinValue && task.CreatedAt < _startedAt.AddMinutes(-1))
         {
             logger.LogInformation("Задача {TaskId} пропущена: создана до запуска сервиса", task.TaskId);
+            return;
+        }
+
+        // О-3: задача, которая уже исполняется или завершилась, второй раз не ставится.
+        if (_registry.Contains(task.TaskId))
+        {
+            logger.LogWarning(
+                "Задача {TaskId}: повтор не поставлен в очередь, причина {Reason}",
+                task.TaskId,
+                RobotTaskQueue.CodeDuplicate);
             return;
         }
 
@@ -454,11 +505,27 @@ public sealed class SimpleTaskWorker : BackgroundService
         await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
             .ConfigureAwait(false);
 
+        // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
+        _registry.TryStart(task.TaskId, serialNumber);
+
         try
         {
             var order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
 
             var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
+            if (string.Equals(outcome, RobotOrderStatuses.Cancelled, StringComparison.Ordinal)
+                || _registry.IsCancelRequested(task.TaskId))
+            {
+                // Статус Cancelled наружу публикует обработчик отмены (О-10): второй раз не шлем.
+                logger.LogInformation(
+                    "Задача {TaskId}: отменена по событию WMS, робот {Serial}, заказ {OrderId}",
+                    task.TaskId,
+                    serialNumber,
+                    order.OrderId);
+                _registry.Finish(task.TaskId, RobotTaskRunState.Cancelled);
+                return;
+            }
+
             if (!string.Equals(outcome, RobotOrderStatuses.Completed, StringComparison.Ordinal))
             {
                 throw new InvalidOperationException($"Заказ {order.OrderId} завершился со статусом {outcome}.");
@@ -466,13 +533,25 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             await PublishAsync(new { TaskId = task.TaskId, Status = "Finished", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
                 .ConfigureAwait(false);
+            _registry.Finish(task.TaskId, RobotTaskRunState.Finished);
             logger.LogInformation("Задача {TaskId}: выполнена", task.TaskId);
         }
         catch (Exception exception)
         {
+            if (_registry.IsCancelRequested(task.TaskId))
+            {
+                logger.LogInformation(
+                    exception,
+                    "Задача {TaskId}: исполнение прервано отменой WMS",
+                    task.TaskId);
+                _registry.Finish(task.TaskId, RobotTaskRunState.Cancelled);
+                return;
+            }
+
             logger.LogError(exception, "Задача {TaskId}: ошибка исполнения", task.TaskId);
             await PublishAsync(new { TaskId = task.TaskId, Status = "Failed", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
                 .ConfigureAwait(false);
+            _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
         }
     }
 
@@ -530,6 +609,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             }
 
             previousTarget = action.Location;
+            _registry.SetOrderId(task.TaskId, order.OrderId);
             logger.LogInformation(
                 "Задача {TaskId}: шаг {Location} под заказом {OrderId}, версия {Version}",
                 task.TaskId,

@@ -22,4 +22,10 @@ public sealed class KafkaOptions
 
     /// <summary>Топик событий выполнения задач.</summary>
     public string EventsTopic { get; set; } = "tasks-events";
+
+    /// <summary>
+    /// Группа консьюмера событий задач: по ней читается отмена (О-10). Отдельная от
+    /// <see cref="GroupId"/>, чтобы отмена не делила партиции с чтением задач WMS.
+    /// </summary>
+    public string CancellationGroupId { get; set; } = "vrp-fleet-cancel";
 }

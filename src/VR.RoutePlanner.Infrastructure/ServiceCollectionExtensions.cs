@@ -9,6 +9,7 @@ using VR.RoutePlanner.Application.Legacy;
 using VR.RoutePlanner.Application.Planning;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Startup;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Infrastructure.Graph;
 using VR.RoutePlanner.Infrastructure.Kafka;
@@ -85,6 +86,16 @@ public static class ServiceCollectionExtensions
 
         services.AddMemoryCache();
 
+        // Очередь задач робота: одна на все источники (О-1). Регистрируется здесь, а не в Workers,
+        // чтобы снимок очереди (GET /api/tasks/queue) собирался в том же процессе, что и Api.
+        services.AddOptions<TaskQueueOptions>()
+            .Bind(configuration.GetSection(TaskQueueOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<TaskQueueOptions>, TaskQueueOptionsValidator>());
+        services.TryAddSingleton<RobotTaskQueue>();
+        services.TryAddSingleton<RobotTaskRegistry>();
+
         services.AddDbContextFactory<RoutePlannerDbContext>((_, options) => options
             .UseNpgsql(connectionString, npgsql => npgsql
                 .MigrationsHistoryTable(MigrationRunner.HistoryTable)));
@@ -120,6 +131,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IRobotEventPublisher, KafkaRobotEventPublisher>();
         services.AddSingleton<ITaskEventPublisher, KafkaTaskEventPublisher>();
         services.AddSingleton<RobotRelocationService>();
+        services.AddSingleton<OperatorTaskService>();
         services.AddSingleton<IMapRasterProvider, MapRasterProvider>();
         services.AddSingleton<TrafficResourceBuilder>();
         services.AddSingleton<ITrafficResourceBuilder>(provider => provider.GetRequiredService<TrafficResourceBuilder>());

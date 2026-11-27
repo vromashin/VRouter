@@ -73,6 +73,17 @@ public sealed record RobotTaskQueueItem(
     public object? Payload { get; init; }
 
     /// <summary>
+    /// Ключ дедупликации задачи WMS: по нему задача стоит в очереди и снимается отменой (О-3, О-10).
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    /// <returns>Ключ элемента очереди.</returns>
+    public static string WmsKey(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+        return $"wms:{taskId}";
+    }
+
+    /// <summary>
     /// Задача WMS: ключ дедупликации — <c>TaskId</c> (О-3), робот не задан, приоритет из payload.
     /// </summary>
     /// <param name="taskId">Идентификатор задачи WMS.</param>
@@ -91,7 +102,7 @@ public sealed record RobotTaskQueueItem(
         ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
 
         return new RobotTaskQueueItem(
-            $"wms:{taskId}",
+            WmsKey(taskId),
             RobotTaskSource.Wms,
             RobotTaskKind.WmsTask,
             priority,
