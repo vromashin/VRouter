@@ -31,6 +31,20 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
         }
     }
 
+    /// <summary>Удаленные заказы: по ним проверяется снятие строки непринятого заказа (О-15).</summary>
+    public IReadOnlyList<string> Deleted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return DeletedOrders.ToList();
+            }
+        }
+    }
+
+    private List<string> DeletedOrders { get; } = new();
+
     public Task SaveAsync(RobotOrder order, CancellationToken ct)
     {
         if (SaveError is not null)
@@ -53,6 +67,20 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
         {
             return Task.FromResult(Orders.GetValueOrDefault(orderId));
         }
+    }
+
+    public Task DeleteAsync(string orderId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (Orders.Remove(orderId))
+            {
+                DeletedOrders.Add(orderId);
+            }
+        }
+
+        return Task.CompletedTask;
     }
 
     public Task<RobotOrder?> GetLatestAsync(string agvSerialNumber, CancellationToken ct)

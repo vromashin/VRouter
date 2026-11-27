@@ -86,8 +86,12 @@ public sealed class RobotTaskQueue
     /// назначает очередь.
     /// </summary>
     /// <param name="item">Элемент очереди: ключ, источник, приоритет и время создания у источника.</param>
+    /// <param name="enqueuedAt">
+    /// Момент постановки, который нужно сохранить: возврат задачи в очередь после отказа робота (О-15)
+    /// не должен обнулять ее ожидание, иначе <see cref="PurgeExpired"/> никогда не снимет задачу.
+    /// </param>
     /// <returns>Итог приема либо отказа с кодом.</returns>
-    public RobotTaskEnqueueResult Enqueue(RobotTaskQueueItem item)
+    public RobotTaskEnqueueResult Enqueue(RobotTaskQueueItem item, DateTimeOffset? enqueuedAt = null)
     {
         ArgumentNullException.ThrowIfNull(item);
 
@@ -105,7 +109,7 @@ public sealed class RobotTaskQueue
 
             var queued = item with
             {
-                EnqueuedAt = _time.GetUtcNow(),
+                EnqueuedAt = enqueuedAt ?? _time.GetUtcNow(),
                 Sequence = ++_lastSequence,
             };
             _items.Add(queued.Key, queued);

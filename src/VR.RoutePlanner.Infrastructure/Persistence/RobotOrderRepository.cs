@@ -78,6 +78,31 @@ public sealed class RobotOrderRepository : IRobotOrderRepository
     }
 
     /// <inheritdoc />
+    public async Task DeleteAsync(string orderId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        // Узлы удаляются первыми: на vrt_RobotOrder ссылается внешний ключ vrt_RobotOrderNode.
+        var nodes = await context.RobotOrderNodes
+            .Where(node => node.OrderId == orderId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        context.RobotOrderNodes.RemoveRange(nodes);
+
+        var row = await context.RobotOrders
+            .SingleOrDefaultAsync(item => item.OrderId == orderId, ct)
+            .ConfigureAwait(false);
+        if (row is not null)
+        {
+            context.RobotOrders.Remove(row);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async Task<RobotOrder?> GetAsync(string orderId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(orderId);

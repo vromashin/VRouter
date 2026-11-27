@@ -37,6 +37,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// </summary>
     private const int TaskOrderIdMaxLength = 32;
 
+    /// <summary>Предел паузы перед повторной выдачей задачи тому же роботу (О-15).</summary>
+    private static readonly TimeSpan MaxAcceptanceRetryDelay = TimeSpan.FromMinutes(5);
+
     /// <summary>Статусы заказа, в которых задача считается исполняемой (О-7).</summary>
     private static readonly string[] ActiveOrderStatuses =
     [
@@ -75,6 +78,16 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// задачи и появлением заказа робот занят только здесь.
     /// </summary>
     private readonly ConcurrentDictionary<string, string> _busyRobots = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Роботы, которым задача не выдавалась после отказа принятия заказа: серийный номер →
+    /// момент, до которого робот пропускается (О-15). Без паузы диспетчер выдал бы ему ту же
+    /// задачу следующим проходом.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _acceptanceBlocked = new(StringComparer.Ordinal);
+
+    /// <summary>Попытки задачи WMS по <c>TaskId</c>: от них растет пауза перед повтором (О-15).</summary>
+    private readonly ConcurrentDictionary<string, int> _taskAttempts = new(StringComparer.Ordinal);
 
     /// <summary>Запущенные исполнения: задача → робот и задача фона. По ним идет ожидание при остановке.</summary>
     private readonly Dictionary<string, RunningExecution> _running = new(StringComparer.Ordinal);
@@ -436,7 +449,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             // и его заказ даже в те первые мгновения, когда заказ еще не создан.
             _registry.TryStart(task.TaskId, robot.SerialNumber);
 
-            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token), ct);
+            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt), ct);
             return true;
         }
 
@@ -653,6 +666,7 @@ public sealed class SimpleTaskWorker : BackgroundService
                 removal.Reason);
 
             await PublishFailedAsync(taskId, removal.Reason, ct).ConfigureAwait(false);
+            _taskAttempts.TryRemove(taskId, out _);
         }
     }
 
@@ -720,6 +734,17 @@ public sealed class SimpleTaskWorker : BackgroundService
                 }
 
                 _chargingBlocked.TryRemove(row.SerialNumber, out _);
+            }
+
+            // О-15: робот, не принявший заказ, пропускается до конца паузы перед повтором.
+            if (_acceptanceBlocked.TryGetValue(row.SerialNumber, out var acceptanceUntil))
+            {
+                if (_time.GetUtcNow() < acceptanceUntil)
+                {
+                    continue;
+                }
+
+                _acceptanceBlocked.TryRemove(row.SerialNumber, out _);
             }
 
             candidates.Add(new RobotCandidate(row.SerialNumber, row.PositionX, row.PositionY, row.HasLoad));
@@ -869,8 +894,14 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="task">Задача WMS.</param>
     /// <param name="serialNumber">Робот, выбранный диспетчером.</param>
     /// <param name="ct">Токен отмены.</param>
-    internal async Task ExecuteAsync(WmsTask task, string serialNumber, CancellationToken ct)
+    /// <param name="enqueuedAt">Момент постановки задачи в очередь: возврат в очередь его сохраняет (О-15).</param>
+    internal async Task ExecuteAsync(
+        WmsTask task,
+        string serialNumber,
+        CancellationToken ct,
+        DateTimeOffset? enqueuedAt = null)
     {
+        RobotOrder? order = null;
         try
         {
             // О-7: заказ задачи WMS детерминирован, поэтому повтор по TaskId ловится по vrt_RobotOrder,
@@ -901,7 +932,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             // Диспетчер ставит запись в момент выдачи; повторный TryStart для той же задачи безвреден.
             _registry.TryStart(task.TaskId, serialNumber);
 
-            var order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
+            order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
 
             var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
             if (string.Equals(outcome, RobotOrderStatuses.Cancelled, StringComparison.Ordinal)
@@ -919,6 +950,13 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             if (!string.Equals(outcome, RobotOrderStatuses.Completed, StringComparison.Ordinal))
             {
+                // О-15: заказ, который робот так и не принял (нет перехода в Accepted, NO_ACCEPT),
+                // задачу не проваливает: она возвращается в очередь, Failed не публикуется.
+                if (await TryRequeueNotAcceptedAsync(task, serialNumber, order, enqueuedAt, ct).ConfigureAwait(false))
+                {
+                    return;
+                }
+
                 throw new InvalidOperationException($"Заказ {order.OrderId} завершился со статусом {outcome}.");
             }
 
@@ -957,6 +995,13 @@ public sealed class SimpleTaskWorker : BackgroundService
                     "Задача {TaskId}: исполнение прервано отменой WMS",
                     task.TaskId);
                 _registry.Finish(task.TaskId, RobotTaskRunState.Cancelled);
+                return;
+            }
+
+            // О-15: отказ до принятия заказа (ошибка сохранения до публикации, отказ обновления)
+            // задачу не проваливает: она возвращается в очередь с прежними TaskId и CreatedAt.
+            if (await TryRequeueNotAcceptedAsync(task, serialNumber, order, enqueuedAt, ct).ConfigureAwait(false))
+            {
                 return;
             }
 
@@ -1057,6 +1102,116 @@ public sealed class SimpleTaskWorker : BackgroundService
             requeued.Queued,
             RobotTaskQueue.CodeChargingNotStopped);
         return false;
+    }
+
+    /// <summary>
+    /// Возвращает задачу в очередь, если робот не принял заказ (О-15). Строка неудавшегося
+    /// заказа удаляется: следующая попытка создает заказ заново с тем же детерминированным
+    /// <c>TSK:</c>-идентификатором, иначе проверка идемпотентности О-7 увидит прежний заказ.
+    /// <c>Failed</c> не публикуется, <c>cancelOrder</c> роботу не отправляется: отменять нечего.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, не принявший заказ.</param>
+    /// <param name="order">Заказ задачи, если он успел создаться.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если задача возвращена в очередь; <c>false</c>, если заказ принят роботом.</returns>
+    private async Task<bool> TryRequeueNotAcceptedAsync(
+        WmsTask task,
+        string serialNumber,
+        RobotOrder? order,
+        DateTimeOffset? enqueuedAt,
+        CancellationToken ct)
+    {
+        var current = order;
+        try
+        {
+            // Статус читается из хранилища: строка в памяти отстает от состояния робота.
+            current = await _orderRepository.GetAsync(TaskOrderId(task.TaskId), ct).ConfigureAwait(false) ?? order;
+            if (current is not null && !IsNotAccepted(current))
+            {
+                return false;
+            }
+
+            if (current is not null)
+            {
+                await _orderRepository.DeleteAsync(current.OrderId, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // Строку удалить не удалось: повтор упрется в О-7, поэтому задача закрывается как раньше.
+            logger.LogWarning(
+                exception,
+                "Задача {TaskId}: строка неудавшегося заказа не удалена, повтор невозможен",
+                task.TaskId);
+            return false;
+        }
+
+        var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
+        var delay = AcceptanceRetryDelay(attempts);
+        _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
+
+        // Реестр: задача не в терминальном состоянии, повторная выдача должна пройти (О-3, О-15).
+        _registry.Forget(task.TaskId);
+
+        var item = RobotTaskQueueItem.Wms(
+            task.TaskId,
+            task.CreatedAt == DateTimeOffset.MinValue ? _time.GetUtcNow() : task.CreatedAt,
+            task.Priority,
+            task.IsHighestPriority,
+            task);
+        var requeued = _queue.Enqueue(item, enqueuedAt);
+
+        logger.LogWarning(
+            "Задача {TaskId}: робот {Serial} не принял заказ {OrderId} ({Reason}), попытка {Attempt}, "
+            + "пауза {Delay:F0} с, заказ удален, задача возвращена в очередь ({Queued}), Failed не публикуется",
+            task.TaskId,
+            serialNumber,
+            current?.OrderId ?? TaskOrderId(task.TaskId),
+            current?.FailureReason ?? current?.Status ?? "ORDER_NOT_SAVED",
+            attempts,
+            delay.TotalSeconds,
+            requeued.Queued);
+        return true;
+    }
+
+    /// <summary>
+    /// Заказ не принят роботом (О-15): нет перехода в <c>Accepted</c> и нет подтверждения.
+    /// Принятый (<c>Accepted</c>/<c>Executing</c>), завершенный и <c>Rejected</c> заказ сюда
+    /// не относятся: строку такого заказа не удаляют, решение о повторе принимает WMS.
+    /// </summary>
+    /// <param name="order">Заказ задачи.</param>
+    /// <returns><c>true</c>, если заказ не был принят роботом.</returns>
+    private static bool IsNotAccepted(RobotOrder order)
+    {
+        if (order.AcceptedAt is not null
+            || string.Equals(order.Status, RobotOrderStatuses.Accepted, StringComparison.Ordinal)
+            || string.Equals(order.Status, RobotOrderStatuses.Executing, StringComparison.Ordinal)
+            || string.Equals(order.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal)
+            || string.Equals(order.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return string.Equals(order.Status, RobotOrderStatuses.Draft, StringComparison.Ordinal)
+            || string.Equals(order.Status, RobotOrderStatuses.Sent, StringComparison.Ordinal)
+            || string.Equals(order.FailureReason, RobotOrderService.ReasonNoAccept, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Пауза перед повторной выдачей задачи тому же роботу (О-15): удвоение от
+    /// <c>Routing:Charging:RetryDelaySeconds</c> до предела <see cref="MaxAcceptanceRetryDelay"/>.
+    /// </summary>
+    /// <param name="attempts">Номер попытки по <c>TaskId</c>, начиная с 1.</param>
+    /// <returns>Пауза для этого робота.</returns>
+    private TimeSpan AcceptanceRetryDelay(int attempts)
+    {
+        var baseSeconds = Math.Max(_chargingOptions.Value.RetryDelaySeconds, 1);
+        var doubled = baseSeconds * Math.Pow(2, Math.Clamp(attempts - 1, 0, 20));
+        return doubled >= MaxAcceptanceRetryDelay.TotalSeconds
+            ? MaxAcceptanceRetryDelay
+            : TimeSpan.FromSeconds(doubled);
     }
 
     /// <summary>Строка legacy-таблицы <c>Agvs</c> по серийному номеру; <c>null</c>, если робота нет.</summary>

@@ -36,6 +36,14 @@ public interface IRobotOrderRepository
     Task SaveAsync(RobotOrder order, CancellationToken ct);
 
     /// <summary>
+    /// Удаляет заказ вместе с его узлами. Нужен, когда робот не принял заказ (О-15):
+    /// повторная выдача создает заказ заново с тем же детерминированным идентификатором.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <param name="ct">Токен отмены.</param>
+    Task DeleteAsync(string orderId, CancellationToken ct);
+
+    /// <summary>
     /// Читает заказ по идентификатору вместе с узлами.
     /// </summary>
     /// <param name="orderId">Идентификатор заказа.</param>

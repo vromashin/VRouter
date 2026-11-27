@@ -83,6 +83,7 @@ public sealed class TaskIdempotencyTests
     [Theory]
     [InlineData(RobotOrderStatuses.Failed)]
     [InlineData(RobotOrderStatuses.Cancelled)]
+    [InlineData(RobotOrderStatuses.Rejected)]
     public async Task Execute_OrderFailed_PublishesDuplicateWithoutNewOrder(string status)
     {
         var stand = new WorkerStand();
@@ -169,14 +170,16 @@ public sealed class TaskIdempotencyTests
 
         await stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
 
-        // Заказ не сохранился: роботу не ушло ни одного заказа, задача закрыта отказом.
+        // Заказ не сохранился: роботу не ушло ни одного заказа. О-15: задача возвращается
+        // в очередь, а не закрывается отказом.
         Assert.Empty(stand.Publisher.Orders);
-        Assert.Contains(
+        Assert.DoesNotContain(
             stand.Events.Payloads,
             payload => payload.Contains("\"Failed\"", StringComparison.Ordinal));
+        Assert.Equal(1, stand.Queue.Count);
         Assert.Contains(
             stand.Log.Entries,
-            entry => entry.Message.Contains("ошибка исполнения", StringComparison.Ordinal));
+            entry => entry.Message.Contains("не принял заказ", StringComparison.Ordinal));
     }
 
     private static void SeedOrder(WorkerStand stand, string status) =>

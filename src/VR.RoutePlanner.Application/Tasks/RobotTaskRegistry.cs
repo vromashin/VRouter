@@ -215,6 +215,21 @@ public sealed class RobotTaskRegistry
         }
     }
 
+    /// <summary>
+    /// Забывает запись реестра: задача возвращена в очередь и будет выдана заново (О-15).
+    /// Терминальное состояние не ставится, иначе повторная выдача считается дублем.
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    public void Forget(string taskId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskId);
+
+        lock (_gate)
+        {
+            _runs.Remove(taskId);
+        }
+    }
+
     /// <summary>Задачи, исполняемые прямо сейчас: кто какую задачу ведет.</summary>
     /// <returns>Записи в порядке выдачи.</returns>
     public IReadOnlyList<RobotTaskRun> Running()
