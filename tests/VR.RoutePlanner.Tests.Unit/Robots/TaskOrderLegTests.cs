@@ -281,6 +281,49 @@ public sealed class TaskOrderServiceTests
     }
 
     [Fact]
+    public async Task CreateTaskOrder_SaveFails_DoesNotPublishToRobot()
+    {
+        var stand = new TaskOrderStand();
+        stand.State(stand.Start.NodeId, stand.Start.X, stand.Start.Y);
+        stand.Orders.SaveError = new InvalidOperationException("22001: value too long for type character varying(32)");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stand.Service.CreateTaskOrderAsync(
+            OrderFixtures.MapId,
+            OrderTestData.Serial,
+            stand.Pick.NodeId,
+            false,
+            stand.Drop.NodeId,
+            targetActionType: null,
+            CancellationToken.None));
+
+        // Заказ не сохранен — сообщение роботу не уходит и в базе заказа нет.
+        Assert.Empty(stand.Publisher.Orders);
+        Assert.Empty(stand.Orders.Snapshot());
+    }
+
+    [Fact]
+    public async Task AppendLeg_SaveFails_DoesNotPublishToRobot()
+    {
+        var stand = new TaskOrderStand();
+        var first = await stand.CreateFirstLegAsync();
+        Assert.Single(stand.Publisher.Orders);
+
+        stand.Orders.SaveError = new InvalidOperationException("22001: value too long for type character varying(32)");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stand.Service.AppendLegAsync(
+            first.OrderId,
+            stand.Drop.NodeId,
+            hasLoad: true,
+            anchorActionType: null,
+            targetActionType: "drop",
+            CancellationToken.None));
+
+        // Плечо не записано в vrt_RobotOrder — второго сообщения роботу нет.
+        Assert.Single(stand.Publisher.Orders);
+        Assert.Equal(0, stand.Orders.Orders[first.OrderId].OrderUpdateId);
+    }
+
+    [Fact]
     public async Task AppendLeg_StartsWithAnchorTripleAndRoute()
     {
         // Весь план одним сообщением: чанк по умолчанию (3 узла) кончается на тройке.

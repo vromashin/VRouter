@@ -392,10 +392,6 @@ public sealed class RobotOrderService
                 $"Коридор занят роботом {traffic.BlockedBySerial}: ресурс {traffic.BlockedResourceCode}.");
         }
 
-        await _publisher
-            .PublishAsync(options.Order.Manufacturer, serialNumber, orderJson, ct)
-            .ConfigureAwait(false);
-
         var nodes = BuildNodes(planJson, orderId, chunk);
         var order = new RobotOrder(
             orderId,
@@ -414,7 +410,15 @@ public sealed class RobotOrderService
             null,
             nodes);
 
+        // Сначала сохранение, затем публикация: если vrt_RobotOrder не принял заказ (например,
+        // OrderId длиннее varchar(32)), робот не должен получить заказ, которого нет в базе.
+        // Ошибка сохранения уходит наверх, в ExecuteAsync: задача завершается Failed по общему
+        // обработчику, сообщение роботу не публикуется.
         await _orders.SaveAsync(order, ct).ConfigureAwait(false);
+
+        await _publisher
+            .PublishAsync(options.Order.Manufacturer, serialNumber, orderJson, ct)
+            .ConfigureAwait(false);
         LogPublication(orderId, 0, orderJson, to.NodeId, "заказ");
         _logger.LogInformation(
             "Заказ {OrderId} роботу {Serial}: узлов {Nodes} (в сообщении {Sent}, кусков {Chunks}), длина {Length:F2} м",
@@ -605,12 +609,6 @@ public sealed class RobotOrderService
                 SliceNodeCount = chunk.NodeCount,
             });
 
-        await _publisher
-            .PublishAsync(options.Order.Manufacturer, order.AgvSerialNumber, messageJson, ct)
-            .ConfigureAwait(false);
-        RememberUpdate(order, updateId, now);
-        LogPublication(order.OrderId, updateId, messageJson, to.NodeId, "плечо");
-
         // Узлы прошлого плеча из заказа уходят: PlanJson и узлы хранят только текущее плечо.
         // Резерв трафика пересоберется по новому PlanJson на следующем state.
         var updated = order with
@@ -621,7 +619,16 @@ public sealed class RobotOrderService
             Nodes = BuildNodes(planJson, order.OrderId, chunk),
         };
 
+        // Сначала сохранение, затем публикация: плечо уходит роботу только после того, как заказ
+        // с новым orderUpdateId записан в vrt_RobotOrder. Иначе при ошибке записи робот получил бы
+        // продолжение заказа, которого нет в базе.
         await _orders.SaveAsync(updated, ct).ConfigureAwait(false);
+
+        await _publisher
+            .PublishAsync(options.Order.Manufacturer, order.AgvSerialNumber, messageJson, ct)
+            .ConfigureAwait(false);
+        RememberUpdate(order, updateId, now);
+        LogPublication(order.OrderId, updateId, messageJson, to.NodeId, "плечо");
         return updated;
     }
 

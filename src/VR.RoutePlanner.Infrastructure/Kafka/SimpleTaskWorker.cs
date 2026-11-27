@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -28,6 +30,12 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>Префикс идентификатора заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7).</summary>
     private const string TaskOrderIdPrefix = "TSK:";
+
+    /// <summary>
+    /// Предел длины <c>orderId</c>: колонка <c>vrt_RobotOrder.OrderId</c> — <c>varchar(32)</c>,
+    /// значение длиннее роняет сохранение заказа (PostgreSQL 22001).
+    /// </summary>
+    private const int TaskOrderIdMaxLength = 32;
 
     /// <summary>Статусы заказа, в которых задача считается исполняемой (О-7).</summary>
     private static readonly string[] ActiveOrderStatuses =
@@ -830,8 +838,29 @@ public sealed class SimpleTaskWorker : BackgroundService
         return true;
     }
 
-    /// <summary>Идентификатор заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7).</summary>
-    private static string TaskOrderId(string taskId) => TaskOrderIdPrefix + taskId;
+    /// <summary>
+    /// Идентификатор заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7). Детерминирован по TaskId
+    /// и не длиннее <see cref="TaskOrderIdMaxLength"/>: <c>"TSK:" + GUID</c> дает 40 символов
+    /// и не влезает в <c>vrt_RobotOrder.OrderId varchar(32)</c>. Короткий TaskId остается как
+    /// есть, GUID сжимается до первых 28 hex-символов (ровно 32 символа с префиксом).
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    /// <returns>Идентификатор заказа задачи длиной не более 32 символов.</returns>
+    internal static string TaskOrderId(string taskId)
+    {
+        var plain = TaskOrderIdPrefix + taskId;
+        if (plain.Length <= TaskOrderIdMaxLength)
+        {
+            return plain;
+        }
+
+        // Не GUID (нестандартный TaskId): детерминированный хеш, чтобы длина тоже уложилась в колонку.
+        var compact = Guid.TryParse(taskId, out var guid)
+            ? guid.ToString("N")
+            : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(taskId)));
+
+        return TaskOrderIdPrefix + compact[..(TaskOrderIdMaxLength - TaskOrderIdPrefix.Length)];
+    }
 
     /// <summary>
     /// Исполняет задачу выбранным роботом: публикует <c>Running</c>, ведет заказ и публикует

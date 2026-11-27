@@ -15,6 +15,12 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
 
     public Dictionary<string, RobotOrder> Orders { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Ошибка сохранения: подставной репозиторий падает, как настоящий при нарушении схемы
+    /// (например, PostgreSQL 22001 — <c>OrderId</c> длиннее <c>varchar(32)</c>).
+    /// </summary>
+    public Exception? SaveError { get; set; }
+
     /// <summary>Снимок заказов: безопасен при параллельных записях исполнителей.</summary>
     /// <returns>Заказы на момент вызова.</returns>
     public IReadOnlyList<RobotOrder> Snapshot()
@@ -27,6 +33,11 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
 
     public Task SaveAsync(RobotOrder order, CancellationToken ct)
     {
+        if (SaveError is not null)
+        {
+            throw SaveError;
+        }
+
         lock (_gate)
         {
             Orders[order.OrderId] = order;

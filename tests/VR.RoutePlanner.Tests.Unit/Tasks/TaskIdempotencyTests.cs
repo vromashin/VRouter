@@ -122,6 +122,63 @@ public sealed class TaskIdempotencyTests
         await running;
     }
 
+    [Fact]
+    public void TaskOrderId_LongGuid_FitsColumnAndIsDeterministic()
+    {
+        var taskId = Guid.NewGuid().ToString();
+
+        var orderId = SimpleTaskWorker.TaskOrderId(taskId);
+
+        // Один и тот же TaskId дает один и тот же orderId: повтор ловится по О-7.
+        Assert.Equal(orderId, SimpleTaskWorker.TaskOrderId(taskId));
+        Assert.Equal(orderId, SimpleTaskWorker.TaskOrderId(taskId.ToUpperInvariant()));
+
+        // Колонка vrt_RobotOrder.OrderId — varchar(32): "TSK:" + GUID (40) туда не влезает.
+        Assert.StartsWith("TSK:", orderId, StringComparison.Ordinal);
+        Assert.True(orderId.Length <= 32, $"orderId '{orderId}' длиннее varchar(32)");
+    }
+
+    [Fact]
+    public async Task Execute_LongTaskId_SavesOrderWithIdFittingColumn()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var taskId = Guid.NewGuid().ToString();
+        var expected = SimpleTaskWorker.TaskOrderId(taskId);
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(taskId), OrderTestData.Serial, cts.Token);
+
+        var order = await WaitOrderAsync(stand, expected);
+        Assert.Equal(expected, order.OrderId);
+        Assert.True(order.OrderId.Length <= 32, $"orderId '{order.OrderId}' длиннее varchar(32)");
+
+        stand.Orders.Orders[order.OrderId] = order with
+        {
+            Status = RobotOrderStatuses.Completed,
+            CompletedAt = stand.Time.Now,
+        };
+        await running;
+    }
+
+    [Fact]
+    public async Task Execute_SaveFails_DoesNotPublishOrderToRobot()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        stand.Orders.SaveError = new InvalidOperationException("22001: value too long for type character varying(32)");
+
+        await stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+
+        // Заказ не сохранился: роботу не ушло ни одного заказа, задача закрыта отказом.
+        Assert.Empty(stand.Publisher.Orders);
+        Assert.Contains(
+            stand.Events.Payloads,
+            payload => payload.Contains("\"Failed\"", StringComparison.Ordinal));
+        Assert.Contains(
+            stand.Log.Entries,
+            entry => entry.Message.Contains("ошибка исполнения", StringComparison.Ordinal));
+    }
+
     private static void SeedOrder(WorkerStand stand, string status) =>
         stand.Orders.Orders[TaskOrderId] = OrderTestData.Order(orderId: TaskOrderId, status: status) with
         {
@@ -129,18 +186,19 @@ public sealed class TaskIdempotencyTests
             CompletedAt = status == RobotOrderStatuses.Completed ? stand.Time.Now : null,
         };
 
-    private static WmsTask TaskMessage() => new(
-        TaskId,
+    private static WmsTask TaskMessage(string taskId = TaskId) => new(
+        taskId,
         OrderFixtures.MapId,
         DateTimeOffset.MinValue,
         [new WmsTaskAction(1, WorkerStand.PickNodeId, WmsTaskParser.PickUp)]);
 
-    private static async Task<RobotOrder> WaitOrderAsync(WorkerStand stand)
+    private static async Task<RobotOrder> WaitOrderAsync(WorkerStand stand, string? orderId = null)
     {
+        var expected = orderId ?? TaskOrderId;
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < deadline)
         {
-            if (stand.Orders.Orders.TryGetValue(TaskOrderId, out var order))
+            if (stand.Orders.Orders.TryGetValue(expected, out var order))
             {
                 return order;
             }
@@ -148,7 +206,7 @@ public sealed class TaskIdempotencyTests
             await Task.Delay(5);
         }
 
-        Assert.Fail("Заказ задачи не создан за 10 секунд");
+        Assert.Fail($"Заказ {expected} не создан за 10 секунд");
         throw new InvalidOperationException();
     }
 }
