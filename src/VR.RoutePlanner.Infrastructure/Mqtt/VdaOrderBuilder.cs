@@ -551,6 +551,17 @@ public static class VdaOrderBuilder
         var firstMovement = plan.AnchorStart ? index == 1 : first;
         var orientation = firstMovement ? FirstEdgeOrientation(request, plan, index, link) : 0;
 
+        // Концы кривой берутся из узлов сообщения, а не из узлов карты: у рабочего узла робот
+        // останавливается на точке перед стеллажом, и кривая, начинающаяся в узле карты,
+        // тянет его назад (на стенде робот колебался у слота wo-3-1 на 1.475 м).
+        // Направление проезда по-прежнему считается по координатам карты.
+        var trajectory = AlignTrajectoryEnds(
+            BuildTrajectory(edge, link.Direction, from.X, from.Y, to.X, to.Y),
+            PlanNodePosition(request, plan, index, first),
+            PlanNodePosition(request, plan, index + 1, first: false),
+            from,
+            to);
+
         return new JsonObject
         {
             ["edgeId"] = edge.EdgeId,
@@ -562,9 +573,93 @@ public static class VdaOrderBuilder
                 ? OrientationTypeTangential
                 : edge.OrientationType,
             ["released"] = true,
-            ["trajectory"] = BuildTrajectory(edge, link.Direction, from.X, from.Y, to.X, to.Y),
+            ["trajectory"] = trajectory,
             ["actions"] = new JsonArray(),
         };
+    }
+
+    /// <summary>
+    /// Координаты узла плана в сообщении теми же правилами, что и в <see cref="BuildNode"/>:
+    /// точка остановки у рабочего узла, поза робота в первом узле первого сообщения, иначе
+    /// координаты карты. Нужны, чтобы концы кривой ребра совпадали с узлами заказа.
+    /// </summary>
+    /// <param name="request">Запрос сборки.</param>
+    /// <param name="plan">Полный план сообщения.</param>
+    /// <param name="index">Индекс узла в плане.</param>
+    /// <param name="first">Узел является первым узлом сообщения.</param>
+    /// <returns>Координаты узла в заказе.</returns>
+    private static (double X, double Y) PlanNodePosition(
+        VdaOrderRequest request,
+        PlanChain plan,
+        int index,
+        bool first)
+    {
+        var node = plan.Nodes[index];
+        if (first && request.SliceStartIndex == 0 && request.FirstNodeIsPose)
+        {
+            return (request.RobotX ?? node.X, request.RobotY ?? node.Y);
+        }
+
+        if (!WorkingNodeGeometry.IsWorking(node))
+        {
+            return (node.X, node.Y);
+        }
+
+        var stop = ResolveStop(request, plan, index);
+        return (stop.StopX, stop.StopY);
+    }
+
+    /// <summary>
+    /// Согласует концевые контрольные точки траектории с координатами узлов сообщения.
+    ///
+    /// Двигаются только первая и последняя точки: они задают концы кривой, форма и степень
+    /// не меняются. Узел без смещения (точка остановки совпала с узлом карты) оставляет
+    /// траекторию как в карте, поэтому обычные узлы собираются как раньше.
+    /// </summary>
+    /// <param name="trajectory">Траектория ребра в направлении проезда.</param>
+    /// <param name="start">Координаты начального узла в заказе.</param>
+    /// <param name="end">Координаты конечного узла в заказе.</param>
+    /// <param name="from">Начальный узел карты.</param>
+    /// <param name="to">Конечный узел карты.</param>
+    /// <returns>Та же траектория с согласованными концами.</returns>
+    private static JsonObject AlignTrajectoryEnds(
+        JsonObject trajectory,
+        (double X, double Y) start,
+        (double X, double Y) end,
+        WarehouseNode from,
+        WarehouseNode to)
+    {
+        if (trajectory["controlPoints"] is not JsonArray points || points.Count == 0)
+        {
+            return trajectory;
+        }
+
+        if (IsShifted(from, start))
+        {
+            SetControlPoint(points[0], start);
+        }
+
+        if (points.Count > 1 && IsShifted(to, end))
+        {
+            SetControlPoint(points[^1], end);
+        }
+
+        return trajectory;
+    }
+
+    /// <summary>Узел заказа смещен относительно узла карты.</summary>
+    private static bool IsShifted(WarehouseNode node, (double X, double Y) position) =>
+        Math.Abs(position.X - node.X) > 1e-9 || Math.Abs(position.Y - node.Y) > 1e-9;
+
+    private static void SetControlPoint(JsonNode? point, (double X, double Y) position)
+    {
+        if (point is not JsonObject body)
+        {
+            return;
+        }
+
+        body["x"] = position.X;
+        body["y"] = position.Y;
     }
 
     /// <summary>
