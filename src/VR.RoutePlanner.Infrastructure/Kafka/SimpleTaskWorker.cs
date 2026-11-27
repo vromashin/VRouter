@@ -1605,6 +1605,11 @@ public sealed class SimpleTaskWorker : BackgroundService
     {
         var finalTarget = task.Actions[^1].Location;
         var sendFork = _orderOptions.Value.Order.SendForkActions;
+
+        // О-7: у задачи ровно один заказ — TSK:<taskId>. Плечи продолжаются только в собственном
+        // заказе задачи: «активный заказ робота» (автопереезд, другая задача) продолжением
+        // не считается, даже если робот стоит под ним.
+        var taskOrderId = TaskOrderId(task.TaskId);
         RobotOrder? order = null;
         string? previousTarget = null;
 
@@ -1626,15 +1631,11 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             if (order is null || order.Status == RobotOrderStatuses.Completed)
             {
-                // Completed здесь только у заказа, закрытого сразу (робот уже в нерабочем узле):
-                // следующему действию нужен новый заказ.
+                // Completed здесь только у заказа, закрытого сразу (робот уже стоял в узле):
+                // следующему действию нужен заказ заново, но с тем же идентификатором задачи —
+                // строка в vrt_RobotOrder одна (SaveAsync обновляет ее по OrderId).
                 await WaitFreeAsync(serialNumber, ct).ConfigureAwait(false);
 
-                // О-7: первый заказ задачи получает детерминированный идентификатор TSK:<taskId>,
-                // повторное исполнение задачи второй заказ не создаст. Дальнейшие заказы задачи
-                // (робот уже стоял в узле и заказ закрылся сразу) остаются на номерах счётчика:
-                // на задачу приходится один orderId, а повтор ловится по первому.
-                var overrideOrderId = order is null ? TaskOrderId(task.TaskId) : null;
                 order = await orders
                     .CreateTaskOrderAsync(
                         task.AreaWmsId,
@@ -1644,7 +1645,7 @@ public sealed class SimpleTaskWorker : BackgroundService
                         finalTarget,
                         targetAction,
                         ct,
-                        orderIdOverride: overrideOrderId)
+                        orderIdOverride: taskOrderId)
                     .ConfigureAwait(false);
             }
             else
@@ -1656,6 +1657,11 @@ public sealed class SimpleTaskWorker : BackgroundService
                     .AppendLegAsync(order.OrderId, action.Location, hasLoad, anchorAction, targetAction, ct)
                     .ConfigureAwait(false);
             }
+
+            // Защита: заказ с идентификатором, не принадлежащим задаче, продолжать нельзя. Это
+            // ошибка конфигурации, а не повод вести чужой заказ: чужой заказ не трогается,
+            // ошибка уходит в журнал, задача возвращается в очередь по правилу непринятия (О-15).
+            order = orders.EnsureTaskOrder(order, taskOrderId);
 
             previousTarget = action.Location;
             _registry.SetOrderId(task.TaskId, order.OrderId);

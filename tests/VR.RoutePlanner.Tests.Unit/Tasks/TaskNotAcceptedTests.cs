@@ -238,6 +238,49 @@ public sealed class TaskNotAcceptedTests
         Assert.Equal(RobotTaskQueue.CodeQueueTimeout, document.RootElement.GetProperty("Reason").GetString());
     }
 
+    [Fact]
+    public async Task Execute_RobotHasForeignActiveOrder_DoesNotAdoptAndCreatesOwnTaskOrder()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+
+        // Параллельный заказ другого источника уже держит робота.
+        var foreign = OrderTestData.Order("ORD_00001", RobotOrderStatuses.Executing);
+        await stand.Orders.SaveAsync(foreign, cts.Token);
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(), OrderTestData.Serial, cts.Token);
+
+        // Задача ждет освобождения робота: чужой заказ не перехвачен и не изменен.
+        await Task.Delay(200);
+        Assert.Empty(stand.Publisher.Orders);
+        Assert.Equal(RobotOrderStatuses.Executing, stand.Orders.Orders[foreign.OrderId].Status);
+
+        // Робот освободился: заказ создается заново под идентификатором задачи (О-7).
+        await stand.Orders.SaveAsync(
+            foreign with { Status = RobotOrderStatuses.Completed, CompletedAt = stand.Time.Now },
+            cts.Token);
+        var created = await WaitOrderAsync(stand);
+        Assert.Equal(TaskOrderId, created.OrderId);
+
+        // Чужая строка заказа не изменяется ни продолжением, ни удалением.
+        Assert.Equal(foreign.PlanJson, stand.Orders.Orders[foreign.OrderId].PlanJson);
+        Assert.Equal(foreign.OrderUpdateId, stand.Orders.Orders[foreign.OrderId].OrderUpdateId);
+        Assert.Empty(stand.Orders.Deleted);
+
+        // Исполнение завершается, чтобы фоновая задача не пережила тест.
+        await stand.Orders.SaveAsync(
+            created with
+            {
+                Status = RobotOrderStatuses.Completed,
+                CompletedAt = stand.Time.Now,
+                AcceptedAt = stand.Time.Now,
+            },
+            cts.Token);
+        await WaitAsync(() => stand.Events.Payloads.Any(payload =>
+            payload.Contains("\"Finished\"", StringComparison.Ordinal)));
+        await running;
+    }
+
     private static async Task WaitAsync(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);

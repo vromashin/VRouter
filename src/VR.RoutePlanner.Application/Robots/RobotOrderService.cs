@@ -42,6 +42,12 @@ public sealed class RobotOrderService
     /// <summary>Код отказа <see cref="AppendLegAsync"/>: исчерпан предел <c>MaxOrderUpdates</c>.</summary>
     public const string ReasonMaxOrderUpdates = "MAX_ORDER_UPDATES";
 
+    /// <summary>
+    /// Код отказа <see cref="EnsureTaskOrder"/>: получен заказ другого источника
+    /// (автопереезд, другая задача) вместо заказа задачи WMS.
+    /// </summary>
+    public const string ReasonOrderNotOwned = "ORDER_NOT_OWNED";
+
     private static readonly TimeSpan UpdateThrottle = TimeSpan.FromSeconds(2);
 
     private static readonly string[] ActiveStatuses =
@@ -238,6 +244,26 @@ public sealed class RobotOrderService
             throw new OrderInProgressException(current.OrderId, current.Status);
         }
 
+        if (!string.IsNullOrWhiteSpace(orderIdOverride))
+        {
+            // О-7: заказ задачи пересоздается с тем же TSK:-идентификатором (робот уже стоял в узле,
+            // прошлое плечо закрылось сразу). Строку с этим идентификатором, выданную другому роботу,
+            // не перезаписываем: SaveAsync обновил бы чужой заказ, а это ошибка конфигурации.
+            var sameId = await _orders.GetAsync(orderIdOverride, ct).ConfigureAwait(false);
+            if (sameId is not null
+                && !string.Equals(sameId.AgvSerialNumber, serialNumber, StringComparison.Ordinal))
+            {
+                _logger.LogError(
+                    "Заказ {OrderId} принадлежит роботу {Owner}, а не {Serial}: создание отменено, чужой заказ не изменяется",
+                    orderIdOverride,
+                    sameId.AgvSerialNumber,
+                    serialNumber);
+                throw new OrderRejectedException(
+                    ReasonOrderNotOwned,
+                    $"Заказ {orderIdOverride} принадлежит роботу {sameId.AgvSerialNumber}, а не {serialNumber}.");
+            }
+        }
+
         // Прежний orderId в state робота — норма: заказ публикуется сразу, без cancelOrder
         // и ожидания очистки состояния (Д-8 spec-order-updates).
         var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
@@ -272,6 +298,9 @@ public sealed class RobotOrderService
         if (from.Id == to.Id && !stationary)
         {
             // Робот уже стоит на узле подъезда: движение не нужно, сразу фиксируем выполнение.
+            // О-7: заказ задачи сохраняется со своим детерминированным идентификатором и терминальным
+            // статусом, поэтому продолжение плеч идет по нему, а не по чужому активному заказу
+            // робота (автопереезд). Строка одна: следующее плечо перезаписывает ее по OrderId.
             var immediateId = string.IsNullOrWhiteSpace(orderIdOverride)
                 ? $"ORD_{await _numbers.NextAsync(ct).ConfigureAwait(false):D5}"
                 : orderIdOverride;
@@ -430,6 +459,35 @@ public sealed class RobotOrderService
             plan.Route.TotalLengthMeters);
 
         return order;
+    }
+
+    /// <summary>
+    /// Проверяет, что заказ принадлежит задаче WMS (О-7): идентификатор заказа задачи
+    /// детерминирован — <c>TSK:&lt;taskId&gt;</c>. Плечи задачи продолжаются только в собственном
+    /// заказе: полученный заказ автопереезда или другой задачи — ошибка конфигурации,
+    /// чужой заказ при этом не изменяется.
+    /// </summary>
+    /// <param name="order">Полученный заказ.</param>
+    /// <param name="taskOrderId">Идентификатор заказа задачи.</param>
+    /// <returns>Тот же заказ, если он принадлежит задаче.</returns>
+    /// <exception cref="OrderRejectedException">Заказ принадлежит другому источнику.</exception>
+    public RobotOrder EnsureTaskOrder(RobotOrder order, string taskOrderId)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskOrderId);
+
+        if (string.Equals(order.OrderId, taskOrderId, StringComparison.Ordinal))
+        {
+            return order;
+        }
+
+        _logger.LogError(
+            "Заказ {OrderId} не принадлежит задаче: ожидался {Expected}. Чужой заказ не изменяется",
+            order.OrderId,
+            taskOrderId);
+        throw new OrderRejectedException(
+            ReasonOrderNotOwned,
+            $"Заказ {order.OrderId} не принадлежит задаче (ожидался {taskOrderId}).");
     }
 
     /// <summary>

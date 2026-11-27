@@ -200,8 +200,15 @@ internal sealed class FakePublisher : IRobotOrderPublisher
             Orders.Add((manufacturer, serialNumber, orderJson));
         }
 
+        AfterPublish?.Invoke(orderJson);
         return Task.CompletedTask;
     }
+
+    /// <summary>
+    /// Обработчик после публикации сообщения: тест вставляет событие между плечами задачи
+    /// (например, заказ автопереезда, появившийся после первого плеча).
+    /// </summary>
+    public Action<string>? AfterPublish { get; set; }
 
     public Task PublishInstantActionAsync(string manufacturer, string serialNumber, string payload, CancellationToken ct)
     {

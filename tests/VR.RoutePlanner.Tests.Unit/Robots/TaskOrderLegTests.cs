@@ -559,6 +559,56 @@ public sealed class TaskOrderServiceTests
         Assert.Equal(RobotOrderStatuses.Sent, order.Status);
         Assert.Equal(stand.Pick.NodeId, order.TargetNodeId);
     }
+
+    [Fact]
+    public void EnsureTaskOrder_ForeignOrder_ThrowsAndKeepsForeignRow()
+    {
+        // Плечи задачи продолжаются только в собственном заказе TSK:<taskId> (О-7).
+        var stand = new TaskOrderStand();
+        var foreign = OrderTestData.Order("ORD_00077", RobotOrderStatuses.Executing);
+        stand.Orders.Orders[foreign.OrderId] = foreign;
+
+        var exception = Assert.Throws<OrderRejectedException>(
+            () => stand.Service.EnsureTaskOrder(foreign, "TSK:T-1"));
+
+        Assert.Equal(RobotOrderService.ReasonOrderNotOwned, exception.Reason);
+
+        // Чужой заказ не изменяется: ни статуса, ни версии, ни плана.
+        var row = Assert.Single(stand.Orders.Snapshot());
+        Assert.Equal(foreign.OrderId, row.OrderId);
+        Assert.Equal(RobotOrderStatuses.Executing, row.Status);
+        Assert.Equal(foreign.OrderUpdateId, row.OrderUpdateId);
+        Assert.Equal(foreign.PlanJson, row.PlanJson);
+        Assert.Empty(stand.Publisher.Orders);
+    }
+
+    [Fact]
+    public async Task CreateTaskOrder_TaskOrderIdOwnedByAnotherRobot_RejectedAndRowKept()
+    {
+        // Ошибка конфигурации: идентификатор задачи уже занят строкой другого робота.
+        var stand = new TaskOrderStand();
+        var foreign = OrderTestData.Order("TSK:T-1", RobotOrderStatuses.Executing) with
+        {
+            AgvSerialNumber = "11111",
+        };
+        stand.Orders.Orders[foreign.OrderId] = foreign;
+        stand.State(stand.Start.NodeId, stand.Start.X, stand.Start.Y);
+
+        var exception = await Assert.ThrowsAsync<OrderRejectedException>(() => stand.Service.CreateTaskOrderAsync(
+            OrderFixtures.MapId,
+            OrderTestData.Serial,
+            stand.Pick.NodeId,
+            false,
+            stand.Drop.NodeId,
+            targetActionType: null,
+            CancellationToken.None,
+            orderIdOverride: "TSK:T-1"));
+
+        Assert.Equal(RobotOrderService.ReasonOrderNotOwned, exception.Reason);
+        Assert.Equal("11111", stand.Orders.Orders["TSK:T-1"].AgvSerialNumber);
+        Assert.Equal(RobotOrderStatuses.Executing, stand.Orders.Orders["TSK:T-1"].Status);
+        Assert.Empty(stand.Publisher.Orders);
+    }
 }
 
 /// <summary>
@@ -652,4 +702,111 @@ public sealed class SimpleTaskWorkerLegTests
         public Task<LegacyAgvRecord?> FindAsync(Guid id, CancellationToken ct) =>
             Task.FromResult<LegacyAgvRecord?>(null);
     }
+
+    [Fact]
+    public async Task PublishLegs_FirstLegWithoutMovement_SecondLegCreatesOwnTaskOrder()
+    {
+        // Весь план плеча одним сообщением: продолжение видит выпущенный узел сразу.
+        var stand = new TaskOrderStand(new OrderOptions { ReleasedNodes = 0 });
+
+        // Робот уже стоит в узле подбора: первое плечо не требует движения и закрывается сразу.
+        stand.State(stand.Pick.NodeId, stand.Pick.X, stand.Pick.Y);
+
+        // Заказ другого источника, закрытый ранее: его плечо задачи не должно ни взять, ни изменить.
+        var foreign = OrderTestData.Order("ORD_00001", RobotOrderStatuses.Completed) with
+        {
+            CreatedAt = stand.Time.Now - TimeSpan.FromMinutes(5),
+        };
+        stand.Orders.Orders[foreign.OrderId] = foreign;
+
+        var worker = CreateWorker(stand);
+        var task = TwoActionTask(stand);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var order = await worker.PublishLegsAsync(task, OrderTestData.Serial, timeout.Token);
+
+        // Заказ задачи один: TSK:<taskId>, второй номер заказа не создается (О-7).
+        Assert.Equal("TSK:T-1", order.OrderId);
+        Assert.Equal(0, stand.Numbers.Calls);
+        Assert.Single(stand.Publisher.Orders);
+        Assert.Equal("TSK:T-1", stand.Message(0)["orderId"]!.GetValue<string>());
+        Assert.Equal(0, stand.Message(0)["orderUpdateId"]!.GetValue<int>());
+
+        // В хранилище ровно одна строка задачи, а не две (первое плечо и продолжение).
+        var taskRow = Assert.Single(
+            stand.Orders.Snapshot(),
+            item => item.OrderId.StartsWith("TSK:", StringComparison.Ordinal));
+        Assert.Equal(RobotOrderStatuses.Sent, taskRow.Status);
+        Assert.Equal(stand.Drop.NodeId, taskRow.TargetNodeId);
+
+        // Чужая строка заказа не изменяется.
+        var foreignRow = stand.Orders.Orders[foreign.OrderId];
+        Assert.Equal(RobotOrderStatuses.Completed, foreignRow.Status);
+        Assert.Equal(foreign.OrderUpdateId, foreignRow.OrderUpdateId);
+        Assert.Equal(foreign.PlanJson, foreignRow.PlanJson);
+        Assert.Empty(stand.Orders.Deleted);
+    }
+
+    [Fact]
+    public async Task PublishLegs_ContinuationKeepsTaskOrder_WhenForeignOrderBecomesActive()
+    {
+        var stand = new TaskOrderStand(new OrderOptions { ReleasedNodes = 0 });
+        stand.State(stand.Start.NodeId, stand.Start.X, stand.Start.Y);
+
+        // Между плечами у робота появляется активный заказ автопереезда: продолжение плеча
+        // идет по заказу задачи, а не по «текущему активному заказу робота».
+        stand.Publisher.AfterPublish = _ =>
+        {
+            stand.Publisher.AfterPublish = null;
+            stand.Orders.Orders["ORD_00002"] = OrderTestData.Order("ORD_00002", RobotOrderStatuses.Executing);
+        };
+
+        var worker = CreateWorker(stand);
+        var task = TwoActionTask(stand);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var order = await worker.PublishLegsAsync(task, OrderTestData.Serial, timeout.Token);
+
+        Assert.Equal("TSK:T-1", order.OrderId);
+        Assert.Equal(1, order.OrderUpdateId);
+        Assert.Equal(0, stand.Numbers.Calls);
+        Assert.Equal(2, stand.Publisher.Orders.Count);
+        Assert.All(
+            [stand.Message(0), stand.Message(1)],
+            message => Assert.Equal("TSK:T-1", message["orderId"]!.GetValue<string>()));
+
+        // Чужой активный заказ остался в прежнем состоянии: ни версии, ни статуса.
+        var foreignRow = stand.Orders.Orders["ORD_00002"];
+        Assert.Equal(RobotOrderStatuses.Executing, foreignRow.Status);
+        Assert.Equal(0, foreignRow.OrderUpdateId);
+        Assert.Equal("{}", foreignRow.PlanJson);
+        Assert.Single(stand.Orders.Snapshot(), item => item.OrderId == "TSK:T-1");
+    }
+
+    private static WmsTask TwoActionTask(TaskOrderStand stand) => new(
+        "T-1",
+        OrderFixtures.MapId,
+        stand.Time.Now,
+        [
+            new WmsTaskAction(1, stand.Pick.NodeId, WmsTaskParser.PickUp),
+            new WmsTaskAction(2, stand.Drop.NodeId, WmsTaskParser.DropOff),
+        ]);
+
+    private static SimpleTaskWorker CreateWorker(TaskOrderStand stand) => new(
+        new FixedOptions<KafkaOptions>(new KafkaOptions()),
+        stand.Service,
+        new EmptyAgvRepository(),
+        stand.Orders,
+        new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
+        new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
+        new RobotTaskRegistry(stand.Time),
+        stand.OperatorTasks,
+        new FakeTaskEventPublisher(),
+        new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+        new FixedOptions<ChargingOptions>(new ChargingOptions()),
+        stand.Time,
+        NullLogger<SimpleTaskWorker>.Instance)
+    {
+        PollInterval = TimeSpan.FromMilliseconds(10),
+    };
 }
