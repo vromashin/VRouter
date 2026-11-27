@@ -252,6 +252,7 @@ internal sealed class WorkerStand
             PollInterval = TimeSpan.FromMilliseconds(5),
             BusyDelay = TimeSpan.FromMilliseconds(5),
             IdleDelay = TimeSpan.FromMilliseconds(5),
+            Committer = Committer,
         };
     }
 
@@ -287,6 +288,9 @@ internal sealed class WorkerStand
     public FakeAgvRepository Agvs { get; }
 
     public FakeTaskEventPublisher Events { get; }
+
+    /// <summary>Подтверждение офсетов задач: запоминает коммиты вместо Kafka.</summary>
+    public FakeOffsetCommitter Committer { get; } = new();
 
     public RobotTaskQueue Queue { get; }
 

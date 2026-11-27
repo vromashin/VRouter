@@ -97,6 +97,13 @@ public sealed class SimpleTaskWorker : BackgroundService
     private CancellationToken _hostStoppingToken = CancellationToken.None;
 
     /// <summary>
+    /// Офсеты прочитанных задач и подтверждение по партиции. Автокоммит выключен: сообщение
+    /// подтверждается только после того, как задача получила итог, иначе задача, стоявшая
+    /// в очереди в момент остановки воркера, теряется молча.
+    /// </summary>
+    private readonly TaskOffsetTracker _offsets = new();
+
+    /// <summary>
     /// Создает обработчик задач WMS.
     /// </summary>
     /// <param name="options">Параметры <c>Routing:Kafka</c>.</param>
@@ -178,8 +185,14 @@ public sealed class SimpleTaskWorker : BackgroundService
             AutoOffsetReset = Enum.TryParse<AutoOffsetReset>(settings.AutoOffsetReset, ignoreCase: true, out var reset)
                 ? reset
                 : AutoOffsetReset.Latest,
-            EnableAutoCommit = true,
+
+            // Офсет подтверждается вручную и только после итога задачи: при автокоммите
+            // задача, стоявшая в очереди в момент перезапуска, не вернулась бы после рестарта.
+            EnableAutoCommit = false,
+            EnableAutoOffsetStore = false,
         }).Build();
+
+        Committer ??= new ConsumerOffsetCommitter(consumer);
 
         consumer.Subscribe(settings.TasksTopic);
         logger.LogInformation("Чтение задач WMS включено: {Topic} через {Brokers}", settings.TasksTopic, settings.BootstrapServers);
@@ -245,6 +258,12 @@ public sealed class SimpleTaskWorker : BackgroundService
     internal TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
+    /// Подтверждение офсетов Kafka: создается вместе с консьюмером, в тестах подменяется
+    /// записью вызовов.
+    /// </summary>
+    internal ITaskOffsetCommitter? Committer { get; set; }
+
+    /// <summary>
     /// Цикл чтения: <c>Consume</c> → разбор → постановка в очередь. Исполнения задачи здесь нет:
     /// следующий <c>Consume</c> идет сразу после постановки (О-6).
     /// </summary>
@@ -274,12 +293,13 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             if (result?.Message?.Value is null)
             {
+                CommitPending();
                 continue;
             }
 
             try
             {
-                await EnqueueTaskAsync(result.Message.Value, ct).ConfigureAwait(false);
+                await EnqueueTaskAsync(result.Message.Value, ct, result.TopicPartitionOffset).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -290,7 +310,43 @@ public sealed class SimpleTaskWorker : BackgroundService
                 // Одно сообщение не останавливает чтение остальных.
                 logger.LogError(exception, "Задача WMS не поставлена в очередь");
             }
+
+            // Офсет подтверждается только здесь: к этому моменту задача либо получила итог,
+            // либо стоит в очереди и своего итога еще ждет.
+            CommitPending();
         }
+    }
+
+    /// <summary>
+    /// Подтверждает офсеты задач, получивших итог: по партиции только непрерывную
+    /// последовательность. При остановке хоста не вызывается, поэтому активные задачи
+    /// после рестарта доставляются снова.
+    /// </summary>
+    internal void CommitPending()
+    {
+        var pending = _offsets.Pending();
+        if (pending.Count == 0 || Committer is null)
+        {
+            return;
+        }
+
+        try
+        {
+            Committer.Commit(pending);
+        }
+        catch (KafkaException exception)
+        {
+            // Офсеты не подтверждены: повторим следующим проходом, итог задачи уже опубликован.
+            logger.LogWarning(
+                exception,
+                "Офсеты задач WMS не подтверждены: ошибка коммита, повтор при следующем чтении");
+            return;
+        }
+
+        _offsets.Confirmed(pending);
+        logger.LogDebug(
+            "Офсеты задач WMS подтверждены: {Offsets}",
+            string.Join(", ", pending.Select(offset => offset.ToString())));
     }
 
     /// <summary>
@@ -603,18 +659,32 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// </summary>
     /// <param name="payload">Тело сообщения <c>simple-tasks</c>.</param>
     /// <param name="ct">Токен отмены.</param>
-    internal async Task EnqueueTaskAsync(string payload, CancellationToken ct)
+    /// <param name="offset">
+    /// Офсет сообщения: подтверждается только после итога задачи. <c>null</c> — сообщение
+    /// пришло не из Kafka (тест, восстановление).
+    /// </param>
+    internal async Task EnqueueTaskAsync(string payload, CancellationToken ct, TopicPartitionOffset? offset = null)
     {
+        if (offset is not null)
+        {
+            _offsets.Track(offset);
+        }
+
         var task = WmsTaskParser.Parse(payload);
         if (task is null)
         {
             logger.LogWarning("Задача WMS не разобрана: {Payload}", payload);
+
+            // Разобрать сообщение не выйдет и после рестарта: офсет подтверждается, иначе
+            // оно блокирует подтверждение всей партиции.
+            CompleteOffset(offset);
             return;
         }
 
         if (task.CreatedAt != DateTimeOffset.MinValue && task.CreatedAt < _startedAt.AddMinutes(-1))
         {
             logger.LogInformation("Задача {TaskId} пропущена: создана до запуска сервиса", task.TaskId);
+            CompleteOffset(offset);
             return;
         }
 
@@ -625,7 +695,17 @@ public sealed class SimpleTaskWorker : BackgroundService
                 "Задача {TaskId}: повтор не поставлен в очередь, причина {Reason}",
                 task.TaskId,
                 RobotTaskQueue.CodeDuplicate);
+
+            // Повторная доставка после рестарта: задача уже исполняется (ее ведет восстановление
+            // заказов) либо завершена — второй заказ не создается, офсет подтверждается.
+            CompleteOffset(offset);
             return;
+        }
+
+        if (offset is not null)
+        {
+            // Итог задачи подтверждает офсет ее сообщения: связь нужна до постановки в очередь.
+            _offsets.Associate(task.TaskId, offset);
         }
 
         var item = RobotTaskQueueItem.Wms(
@@ -649,6 +729,8 @@ public sealed class SimpleTaskWorker : BackgroundService
                 await PublishFailedAsync(task.TaskId, result.Reason!, ct).ConfigureAwait(false);
             }
 
+            // Отказ опубликован: задача получила итог, повтор из Kafka не нужен.
+            CompleteOffset(offset);
             return;
         }
 
@@ -680,8 +762,32 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             await PublishFailedAsync(taskId, removal.Reason, ct).ConfigureAwait(false);
             _taskAttempts.TryRemove(taskId, out _);
+
+            // Задача снята окончательно (QUEUE_TIMEOUT) — итог получен, офсет подтверждается.
+            // Возврат в очередь по О-15 сюда не попадает: он итогом не считается.
+            if (string.Equals(removal.Reason, RobotTaskQueue.CodeQueueTimeout, StringComparison.Ordinal))
+            {
+                _offsets.Complete(taskId);
+            }
         }
     }
+
+    /// <summary>Отмечает офсет сообщения получившим итог; <c>null</c> — сообщение не из Kafka.</summary>
+    /// <param name="offset">Офсет сообщения.</param>
+    private void CompleteOffset(TopicPartitionOffset? offset)
+    {
+        if (offset is not null)
+        {
+            _offsets.Complete(offset);
+        }
+    }
+
+    /// <summary>
+    /// Отмечает офсет задачи получившим итог: <c>Finished</c>, <c>Failed</c>, <c>Cancelled</c>
+    /// или <c>DUPLICATE</c>. Задача, вернувшаяся в очередь, офсет не подтверждает.
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    private void CompleteTask(string taskId) => _offsets.Complete(taskId);
 
     /// <summary>Позиция элемента в порядке выдачи, начиная с 1; <c>0</c>, если элемента нет.</summary>
     private int PositionOf(string key)
@@ -858,10 +964,14 @@ public sealed class SimpleTaskWorker : BackgroundService
         {
             // Finished второй раз не публикуется: WMS уже получила результат задачи.
             logger.LogInformation(
-                "Задача {TaskId}: задача уже выполнена, повтор пропущен (заказ {OrderId})",
+                "Задача {TaskId}: задача уже выполнена, повтор пропущен (заказ {OrderId}), причина {Reason}",
                 task.TaskId,
-                orderId);
+                orderId,
+                RobotTaskQueue.CodeDuplicate);
             _registry.Finish(task.TaskId, RobotTaskRunState.Finished);
+
+            // Повтор после рестарта: задача уже завершена, второго заказа нет — офсет подтверждается.
+            CompleteTask(task.TaskId);
             return true;
         }
 
@@ -884,6 +994,10 @@ public sealed class SimpleTaskWorker : BackgroundService
                 task.TaskId,
                 orderId,
                 existing.Status);
+
+            // Заказ активен: задачу досматривает восстановление заказов после старта,
+            // поэтому повторное сообщение итогом не считается, но подтверждается.
+            CompleteTask(task.TaskId);
             return true;
         }
 
@@ -897,6 +1011,9 @@ public sealed class SimpleTaskWorker : BackgroundService
             RobotTaskQueue.CodeDuplicate);
         await PublishFailedAsync(task.TaskId, RobotTaskQueue.CodeDuplicate, ct).ConfigureAwait(false);
         _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
+
+        // Отказ DUPLICATE опубликован: итог задачи получен, офсет подтверждается.
+        CompleteTask(task.TaskId);
         return true;
     }
 
@@ -1185,6 +1302,9 @@ public sealed class SimpleTaskWorker : BackgroundService
                     serialNumber,
                     order.OrderId);
                 _registry.Finish(task.TaskId, RobotTaskRunState.Cancelled);
+
+                // Итог получен: офсет сообщения подтверждается.
+                CompleteTask(task.TaskId);
                 return;
             }
 
@@ -1204,6 +1324,9 @@ public sealed class SimpleTaskWorker : BackgroundService
                 .ConfigureAwait(false);
             _registry.Finish(task.TaskId, RobotTaskRunState.Finished);
             logger.LogInformation("Задача {TaskId}: выполнена", task.TaskId);
+
+            // Задача дошла до итога: только теперь офсет сообщения подтверждается.
+            CompleteTask(task.TaskId);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1235,6 +1358,9 @@ public sealed class SimpleTaskWorker : BackgroundService
                     "Задача {TaskId}: исполнение прервано отменой WMS",
                     task.TaskId);
                 _registry.Finish(task.TaskId, RobotTaskRunState.Cancelled);
+
+                // Отмена WMS — тоже итог: офсет подтверждается.
+                CompleteTask(task.TaskId);
                 return;
             }
 
@@ -1249,6 +1375,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             await PublishAsync(new { TaskId = task.TaskId, Status = "Failed", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
                 .ConfigureAwait(false);
             _registry.Finish(task.TaskId, RobotTaskRunState.Failed);
+            CompleteTask(task.TaskId);
         }
     }
 

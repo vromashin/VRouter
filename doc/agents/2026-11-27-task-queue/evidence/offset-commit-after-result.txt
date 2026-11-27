@@ -1,0 +1,33 @@
+Подтверждение офсета задачи WMS только после итога (ветка ai/task-queue)
+
+Стенд: брокер Kafka не запускается. Проверка правила «офсет подтверждается только после
+итога задачи» выполнена юнит-тестами с подставным подтверждением (FakeOffsetCommitter)
+и чистым тестом TaskOffsetTracker, без брокера.
+
+1) dotnet build VR.RoutePlanner.sln -c Release
+   Сборка успешно завершена.
+       Предупреждений: 0
+       Ошибок: 0
+
+2) powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+   Пройден!   : не пройдено 0, пройдено   1, пропущено 0, всего   1 - VR.RoutePlanner.Tests.Simulation.dll (net9.0)
+   Пройден!   : не пройдено 0, пройдено   1, пропущено 0, всего   1 - VR.RoutePlanner.Tests.Load.dll (net9.0)
+   Пройден!   : не пройдено 0, пройдено  13, пропущено 0, всего  13 - VR.RoutePlanner.Tests.Contracts.dll (net9.0)
+   Пройден!   : не пройдено 0, пройдено 528, пропущено 0, всего 528 - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+   Пройден!   : не пройдено 0, пройдено  44, пропущено 0, всего  44 - VR.RoutePlanner.Tests.Integration.dll (net9.0)
+
+3) Новые тесты (VR.RoutePlanner.Tests.Unit/Tasks/TaskOffsetCommitTests.cs), 6 из 6 пройдены:
+   - Enqueue_DoesNotCommitOffset — постановка в очередь офсет не подтверждает;
+   - Finished_CommitsOffset — после Finished коммитится следующий читаемый офсет (10 -> 11);
+   - NotAccepted_Requeue_DoesNotCommitOffset — возврат в очередь по О-15 офсет не подтверждает;
+   - ParallelDelivery_CommitsOnlyContinuousSequence — подтверждение второго офсета не
+     подтверждает первый: коммит только непрерывной последовательности;
+   - DuplicateAfterRestart_NoSecondOrderAndCommitsOffset — повтор после рестарта не создает
+     второй заказ, пишет DUPLICATE в журнал и подтверждает офсет;
+   - Shutdown_DoesNotCommitActiveTask — при остановке хоста активная задача не подтверждается.
+
+Проверяется владельцем на стенде (в моей роли невозможно): реальная повторная доставка
+сообщения после перезапуска воркера против живого брокера — нужен Kafka и два запуска
+процесса. Файл-доказательство правила: src/VR.RoutePlanner.Infrastructure/Kafka/SimpleTaskWorker.cs
+(EnableAutoCommit = false, CommitPending, CompleteTask/CompleteOffset),
+src/VR.RoutePlanner.Infrastructure/Kafka/TaskOffsetTracker.cs (непрерывная последовательность).

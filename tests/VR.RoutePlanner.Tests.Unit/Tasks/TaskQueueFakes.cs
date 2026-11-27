@@ -1,3 +1,4 @@
+using Confluent.Kafka;
 using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Infrastructure.Legacy;
 
@@ -66,5 +67,29 @@ internal sealed class FakeAgvRepository : ILegacyAgvRepository
 
         Rows.Add(row);
         return row;
+    }
+}
+
+/// <summary>
+/// Подставное подтверждение офсетов: запоминает коммиты вместо Kafka, брокер для проверки
+/// правила «офсет только после итога задачи» не нужен.
+/// </summary>
+internal sealed class FakeOffsetCommitter : ITaskOffsetCommitter
+{
+    private readonly object _gate = new();
+
+    /// <summary>Офсеты всех коммитов в порядке подтверждения.</summary>
+    public List<TopicPartitionOffset> Committed { get; } = [];
+
+    /// <summary>Сколько раз вызывался коммит.</summary>
+    public int Commits { get; private set; }
+
+    public void Commit(IReadOnlyList<TopicPartitionOffset> offsets)
+    {
+        lock (_gate)
+        {
+            Commits++;
+            Committed.AddRange(offsets);
+        }
     }
 }
