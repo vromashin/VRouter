@@ -23,7 +23,7 @@ public sealed class LegacyAgvRepositoryTests
 
         try
         {
-            var repository = new LegacyAgvRepository(context);
+            var repository = new LegacyAgvRepository(new FixedOptionsFactory(options));
             var rows = await repository.ListAsync(CancellationToken.None);
             var found = Assert.Single(rows, row => row.SerialNumber == serial);
             Assert.Equal("IDLE", found.CurrentState);
@@ -35,5 +35,15 @@ public sealed class LegacyAgvRepositoryTests
         {
             await context.Database.ExecuteSqlRawAsync("""DELETE FROM "Agvs" WHERE "Id" = {0}""", id);
         }
+    }
+
+    // Репозиторий создает контексты фабрикой: тест подставляет фабрику с теми же опциями.
+    private sealed class FixedOptionsFactory(DbContextOptions<LegacyReadDbContext> options)
+        : IDbContextFactory<LegacyReadDbContext>
+    {
+        public LegacyReadDbContext CreateDbContext() => new(options);
+
+        public ValueTask<LegacyReadDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(CreateDbContext());
     }
 }
