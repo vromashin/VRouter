@@ -1237,6 +1237,23 @@ public sealed class RobotOrderService
     }
 
     /// <summary>
+    /// Идентификатор заказа из последнего сообщения <c>state</c> робота: по нему видно, очистил ли
+    /// робот состояние прошлого заказа. Робот отклоняет новый заказ, пока держит прежний
+    /// (<c>NO_ACCEPT</c>), поэтому перед публикацией заказа состояние проверяется.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Идентификатор заказа либо <c>null</c>, если поле пусто или свежих данных нет.</returns>
+    public async Task<string?> GetRobotOrderIdAsync(string serialNumber, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
+
+        var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+        var orderId = snapshot?.OrderId;
+        return string.IsNullOrWhiteSpace(orderId) ? null : orderId.Trim();
+    }
+
+    /// <summary>
     /// Публикует мгновенное действие роботу.
     /// </summary>
     /// <param name="serialNumber">Серийный номер робота.</param>

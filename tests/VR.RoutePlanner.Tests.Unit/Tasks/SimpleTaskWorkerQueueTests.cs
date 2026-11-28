@@ -194,7 +194,10 @@ internal sealed class WorkerStand
     /// <summary>Узел <c>PARKING</c> стенда (О-14).</summary>
     public const string ParkingNodeId = "pk1";
 
-    public WorkerStand(TaskQueueOptions? queueOptions = null, ChargingOptions? chargingOptions = null)
+    public WorkerStand(
+        TaskQueueOptions? queueOptions = null,
+        ChargingOptions? chargingOptions = null,
+        KafkaOptions? kafkaOptions = null)
     {
         Charging = chargingOptions ?? new ChargingOptions();
         Start = OrderFixtures.Node("wa500", 0, 0);
@@ -236,7 +239,7 @@ internal sealed class WorkerStand
             Time,
             Queue);
         Worker = new SimpleTaskWorker(
-            new FixedOptions<KafkaOptions>(new KafkaOptions()),
+            new FixedOptions<KafkaOptions>(kafkaOptions ?? new KafkaOptions()),
             created.Service,
             Agvs,
             Orders,
@@ -254,6 +257,7 @@ internal sealed class WorkerStand
             PollInterval = TimeSpan.FromMilliseconds(5),
             BusyDelay = TimeSpan.FromMilliseconds(5),
             IdleDelay = TimeSpan.FromMilliseconds(5),
+            OrderClearPollInterval = TimeSpan.FromMilliseconds(5),
             Committer = Committer,
         };
     }

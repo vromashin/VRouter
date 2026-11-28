@@ -28,4 +28,11 @@ public sealed class KafkaOptions
     /// <see cref="GroupId"/>, чтобы отмена не делила партиции с чтением задач WMS.
     /// </summary>
     public string CancellationGroupId { get; set; } = "vrp-fleet-cancel";
+
+    /// <summary>
+    /// Сколько секунд ждать очистки <c>orderId</c> в состоянии робота перед публикацией нового
+    /// заказа. Робот отклоняет заказ, пока держит идентификатор прошлого (<c>NO_ACCEPT</c>).
+    /// По истечении срока роботу уходит <c>cancelOrder</c> и ожидание повторяется столько же.
+    /// </summary>
+    public double OrderAcceptTimeoutSeconds { get; set; } = 15;
 }

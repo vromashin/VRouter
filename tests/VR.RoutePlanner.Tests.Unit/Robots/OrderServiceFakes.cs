@@ -138,8 +138,19 @@ internal sealed class FakeStateReader : IRobotStateReader
     /// </summary>
     public Queue<RobotSnapshot?> Sequence { get; } = new();
 
+    /// <summary>
+    /// Обработчик чтения по серийному номеру: вызывается раньше очереди и словаря, когда задан.
+    /// Нужен сценариям, где состояние меняется между опросами.
+    /// </summary>
+    public Func<string, RobotSnapshot?>? Provider { get; set; }
+
     public Task<RobotSnapshot?> GetLatestAsync(string serialNumber, CancellationToken ct)
     {
+        if (Provider is not null)
+        {
+            return Task.FromResult(Provider(serialNumber));
+        }
+
         if (Sequence.Count > 0)
         {
             return Task.FromResult(Sequence.Dequeue());
