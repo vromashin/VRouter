@@ -24,6 +24,15 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <summary>Причина занятости: робот исполняет задачу очереди по реестру диспетчера.</summary>
     private const string BusyQueueTask = "исполняемая задача очереди";
 
+    /// <summary>Статус действия, при котором робот не готов принять новый заказ: действие исполняется.</summary>
+    private const string ActionStateRunning = "RUNNING";
+
+    /// <summary>Статус действия, при котором робот не готов принять новый заказ: действие ждет исполнения.</summary>
+    private const string ActionStatePending = "PENDING";
+
+    /// <summary>Причина отказа: робот не принял заказ переезда (<c>NO_ACCEPT</c>).</summary>
+    private const string OrderNotAcceptedReason = "NO_ACCEPT";
+
     private readonly IRobotStateReader _states;
     private readonly IRobotOrderRepository _orders;
     private readonly RobotRelocationService _relocation;
@@ -53,10 +62,27 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly HashSet<string> _completedSent = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Созданные заказы автопереездов: робот → заказ и тип узла. По ним убирается строка
+    /// заказа, который робот не принял (<c>NO_ACCEPT</c>): иначе она остается в базе мусором.
+    /// </summary>
+    private readonly Dictionary<string, RelocationOrder> _relocationOrders = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Сколько планировщик ждет освобождения робота, занятого диспетчером задач.
     /// Не дождался — переезд не создается, повтор на следующем тике.
     /// </summary>
     internal TimeSpan RobotLockWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Сколько ждать готовности робота к новому заказу так же, как это делает диспетчер задач:
+    /// <c>driving == false</c> и нет действий <c>PENDING</c>/<c>RUNNING</c>. Не дождались —
+    /// переезд не создается, повтор на следующем тике. На стенде переезд стартовал сразу после
+    /// задачи WMS, и робот отвечал <c>NO_ACCEPT</c>.
+    /// </summary>
+    internal TimeSpan RobotReadyWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Шаг опроса состояния робота в ожидании готовности.</summary>
+    internal TimeSpan ReadyPollInterval { get; init; } = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
     /// Создает сервис автопереездов.
@@ -155,6 +181,10 @@ public sealed class RobotRelocationWorker : BackgroundService
     {
         var options = _options.Value;
         var now = _time.GetUtcNow();
+
+        // Строки заказов переездов, которые робот так и не принял (NO_ACCEPT), убираются до пакетов:
+        // это мусор, а пауза и счетчик попыток ставятся тем же механизмом, что у обычных отказов.
+        await DropNotAcceptedAsync(now, options, ct).ConfigureAwait(false);
 
         var states = await _states.GetAllAsync(ct).ConfigureAwait(false);
         var activeOrders = await _orders.GetActiveAsync(ct).ConfigureAwait(false);
@@ -376,6 +406,13 @@ public sealed class RobotRelocationWorker : BackgroundService
                 return false;
             }
 
+            // Заказ переезда создается только готовому роботу: сразу после задачи WMS он еще
+            // не принимает новый заказ и отвечает NO_ACCEPT (стенд: ORD_00240–ORD_00243).
+            if (!await WaitReadyAsync(serial, nodeType, ct).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             var result = await TryRelocateAsync(snapshot, nodeType, occupancy, now, options, ct)
                 .ConfigureAwait(false);
             return result.Success;
@@ -449,8 +486,36 @@ public sealed class RobotRelocationWorker : BackgroundService
         {
             _attempts[serial] = 0;
             _attemptsStopped.Remove(serial);
+            if (!string.IsNullOrWhiteSpace(result.OrderId))
+            {
+                _relocationOrders[serial] = new RelocationOrder(result.OrderId!, nodeType);
+            }
+
             return result;
         }
+
+        RecordFailure(serial, nodeType, result.Message, now, options);
+        return result;
+    }
+
+    /// <summary>
+    /// Учет неудачной попытки автопереезда: счетчик до <c>MaxAttempts</c> и пауза
+    /// <c>RetryDelaySeconds</c> перед следующей. После исчерпания попыток новые строки заказов
+    /// не создаются, а в журнал пишется последняя причина отказа.
+    /// </summary>
+    /// <param name="serial">Серийный номер робота.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="reason">Причина отказа.</param>
+    /// <param name="now">Текущее время тика.</param>
+    /// <param name="options">Параметры автопереездов.</param>
+    private void RecordFailure(
+        string serial,
+        string nodeType,
+        string reason,
+        DateTimeOffset now,
+        ChargingOptions options)
+    {
+        _lastAttempt[serial] = now;
 
         _attempts.TryGetValue(serial, out var attempts);
         attempts++;
@@ -461,25 +526,124 @@ public sealed class RobotRelocationWorker : BackgroundService
             if (_attemptsStopped.Add(serial))
             {
                 _logger.LogWarning(
-                    "Релокация {Serial} приостановлена: {Attempts} попыток, все узлы {Type} заняты",
+                    "Релокация {Serial} приостановлена после {Attempts} попыток на {Type}: причина {Reason}",
                     serial,
                     attempts,
-                    nodeType);
+                    nodeType,
+                    reason);
             }
 
-            return result;
+            return;
         }
 
         _logger.LogInformation(
             "Робот {Serial}: автопереезд на {Type} отложен ({Reason}, попытка {Attempt}/{Max})",
             serial,
             nodeType,
-            result.Message,
+            reason,
             attempts,
             options.MaxAttempts);
-
-        return result;
     }
+
+    /// <summary>
+    /// Убирает строки заказов автопереездов, которые робот не принял (<c>NO_ACCEPT</c>):
+    /// сервис удаляет строку, здесь ставится пауза и растет счетчик попыток. <c>Failed</c>
+    /// наружу не публикуется, переезд повторяется на следующем разрешенном тике.
+    /// </summary>
+    /// <param name="now">Текущее время тика.</param>
+    /// <param name="options">Параметры автопереездов.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task DropNotAcceptedAsync(DateTimeOffset now, ChargingOptions options, CancellationToken ct)
+    {
+        if (_relocationOrders.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (serial, order) in _relocationOrders.ToList())
+        {
+            bool dropped;
+            try
+            {
+                dropped = await _relocation.DropNotAcceptedAsync(order.OrderId, ct).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogError(
+                    exception,
+                    "Робот {Serial}: строка заказа переезда {OrderId} не проверена",
+                    serial,
+                    order.OrderId);
+                continue;
+            }
+
+            if (!dropped)
+            {
+                continue;
+            }
+
+            _relocationOrders.Remove(serial);
+            RecordFailure(serial, order.NodeType, OrderNotAcceptedReason, now, options);
+        }
+    }
+
+    /// <summary>
+    /// Ждет готовности робота к новому заказу так же, как диспетчер задач: <c>driving == false</c>
+    /// и нет действий <c>PENDING</c>/<c>RUNNING</c>. Ожидание не дольше <see cref="RobotReadyWait"/>.
+    /// </summary>
+    /// <param name="serial">Серийный номер робота.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если робот готов принять заказ.</returns>
+    private async Task<bool> WaitReadyAsync(string serial, string nodeType, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.Add(RobotReadyWait);
+        while (true)
+        {
+            var snapshot = await _states.GetLatestAsync(serial, ct).ConfigureAwait(false);
+            if (IsReady(snapshot))
+            {
+                return true;
+            }
+
+            var left = deadline - DateTimeOffset.UtcNow;
+            if (left <= TimeSpan.Zero)
+            {
+                _logger.LogInformation(
+                    "Робот {Serial}: переезд на {Type} отложен, робот не готов принять заказ за {Wait:F1} с",
+                    serial,
+                    nodeType,
+                    RobotReadyWait.TotalSeconds);
+                return false;
+            }
+
+            await Task
+                .Delay(left < ReadyPollInterval ? left : ReadyPollInterval, ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Робот готов принять заказ: не едет и не исполняет действий. Отсутствие состояния
+    /// ожиданием не считается: ждать нечего, решение принимает сервис переезда.
+    /// </summary>
+    /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
+    /// <returns><c>true</c>, если робот готов принять заказ.</returns>
+    private static bool IsReady(RobotSnapshot? snapshot) =>
+        snapshot is null || (!snapshot.Driving && !HasActiveActions(snapshot));
+
+    /// <summary>Есть ли у робота действия в статусах <c>PENDING</c> или <c>RUNNING</c>.</summary>
+    /// <param name="snapshot">Состояние робота.</param>
+    /// <returns><c>true</c>, если робот еще исполняет действия.</returns>
+    private static bool HasActiveActions(RobotSnapshot snapshot) =>
+        snapshot.ActionStates?.Any(action => IsActiveAction(action.ActionStatus)) ?? false;
+
+    /// <summary>Действие еще исполняется либо ждет исполнения.</summary>
+    /// <param name="status">Статус действия из <c>state.actionStates</c>.</param>
+    /// <returns><c>true</c> для <c>PENDING</c> и <c>RUNNING</c>.</returns>
+    private static bool IsActiveAction(string? status) =>
+        string.Equals(status, ActionStatePending, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateRunning, StringComparison.OrdinalIgnoreCase);
 
     private async Task PublishChargingCompletedAsync(
         IReadOnlyCollection<RobotSnapshot> states,
@@ -633,4 +797,11 @@ public sealed class RobotRelocationWorker : BackgroundService
 
     private static bool IsCharging(Dictionary<string, RobotRelocationState> machines, string serial) =>
         machines.TryGetValue(serial, out var state) && state == RobotRelocationState.Charging;
+
+    /// <summary>
+    /// Заказ автопереезда, выданный роботу: идентификатор и тип узла, к которому он едет.
+    /// </summary>
+    /// <param name="OrderId">Идентификатор заказа.</param>
+    /// <param name="NodeType">Тип целевого узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    private sealed record RelocationOrder(string OrderId, string NodeType);
 }

@@ -91,7 +91,8 @@ internal static class RelocationFixtures
         string? lastNodeId = "wa100",
         double x = 0,
         double y = 0,
-        IEnumerable<string>? errors = null) =>
+        IEnumerable<string>? errors = null,
+        IEnumerable<(string ActionId, string? ActionType, string? Status)>? actions = null) =>
         new(
             serial,
             "ONLINE",
@@ -110,7 +111,7 @@ internal static class RelocationFixtures
             lastNodeId,
             null,
             false,
-            null,
+            actions?.Select(action => new RobotActionState(action.ActionId, action.ActionType, action.Status)).ToList(),
             null,
             charging);
 

@@ -216,6 +216,46 @@ public sealed class RobotRelocationServiceTests
     }
 
     [Fact]
+    public async Task DropNotAccepted_NotAcceptedOrder_RowDeleted()
+    {
+        // Заказ переезда, который робот не принял (NO_ACCEPT), — мусор: строка удаляется,
+        // Failed наружу не публикуется.
+        var harness = RelocationFixtures.Create();
+        harness.Repository.Orders["ORD_00240"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00240",
+            RobotOrderStatuses.Failed,
+            "ch1") with
+        {
+            FailureReason = RobotOrderService.ReasonNoAccept,
+        };
+
+        var dropped = await harness.Service.DropNotAcceptedAsync("ORD_00240", Ct);
+
+        Assert.True(dropped);
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Contains("ORD_00240", harness.Repository.Deleted);
+        Assert.Empty(harness.Publisher.Orders);
+    }
+
+    [Fact]
+    public async Task DropNotAccepted_ExecutingOrder_KeepsRow()
+    {
+        // Исполняемый заказ не трогается: решение по нему за роботом, а не за переездом.
+        var harness = RelocationFixtures.Create();
+        harness.Repository.Orders["ORD_00241"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00241",
+            RobotOrderStatuses.Executing,
+            "ch1");
+
+        var dropped = await harness.Service.DropNotAcceptedAsync("ORD_00241", Ct);
+
+        Assert.False(dropped);
+        Assert.Single(harness.Repository.Orders);
+    }
+
+    [Fact]
     public async Task MoveToCharge_ActiveOrder_ReturnsFailureWithoutSecondOrder()
     {
         var harness = RelocationFixtures.Create();

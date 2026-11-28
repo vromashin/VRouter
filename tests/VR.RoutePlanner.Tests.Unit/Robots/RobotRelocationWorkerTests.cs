@@ -1,9 +1,11 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Tests.Unit.Planning;
+using VR.RoutePlanner.Tests.Unit.Support;
 using VR.RoutePlanner.Workers;
 
 namespace VR.RoutePlanner.Tests.Unit.Robots;
@@ -393,10 +395,159 @@ public sealed class RobotRelocationWorkerTests
         Assert.Equal("ORD_00224", Assert.Single(harness.Repository.Orders).Key);
     }
 
+    [Fact]
+    public async Task TickAsync_RobotDriving_DoesNotCreateOrderAndWaits()
+    {
+        // Робот еще едет после задачи WMS: заказ переезда не создается, иначе робот отвечает
+        // NO_ACCEPT (стенд: ORD_00240–ORD_00243). Состояние машины автомата тут тоже Busy,
+        // поэтому проверяется отсутствие заказа.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 10,
+            driving: true);
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Empty(harness.Composer.Requests);
+    }
+
+    [Fact]
+    public async Task TickAsync_ReadyRobot_GetsRelocation()
+    {
+        // Готовый робот (не едет, действий нет) получает переезд в том же тике.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task TickAsync_RobotHasRunningAction_DoesNotCreateOrder()
+    {
+        // Действие в статусе RUNNING: робот занят, новый заказ не принимается.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 10,
+            actions: [("A-1", "pick", "RUNNING")]);
+        var log = new RecordingLogger<RobotRelocationWorker>();
+
+        await CreateWorker(harness, log: log).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Contains(log.Entries, entry => entry.Message.Contains("не готов", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TickAsync_RobotHasPendingAction_DoesNotCreateOrder()
+    {
+        // Действие в статусе PENDING тоже считается занятостью.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 10,
+            actions: [("A-2", "drop", "PENDING")]);
+
+        await CreateWorker(harness, log: new RecordingLogger<RobotRelocationWorker>()).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+    }
+
+    [Fact]
+    public async Task TickAsync_RobotBecameReadyDuringWait_CreatesOrder()
+    {
+        // Состояние обновилось, пока планировщик ждал готовности: заказ создается в том же тике.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        var ready = RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        harness.States.Snapshots[RelocationFixtures.Serial] = ready;
+        var calls = 0;
+        harness.States.Provider = _ => ++calls <= 2 ? ready with { Driving = true } : ready;
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task TickAsync_OrderNotAccepted_RowDeletedAndRetryAfterPause()
+    {
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        var worker = CreateWorker(harness);
+
+        await worker.TickAsync(Ct);
+        var orderId = Assert.Single(harness.Repository.Orders).Key;
+
+        // Робот заказ не принял: служба таймаутов поставила Failed с причиной NO_ACCEPT.
+        MarkNotAccepted(harness);
+
+        await worker.TickAsync(Ct);
+
+        // Строка не осталась мусором, пауза повтора еще идет, второго заказа нет.
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Contains(orderId, harness.Repository.Deleted);
+        Assert.Single(harness.Publisher.Orders);
+
+        // Пауза RetryDelaySeconds истекла: переезд повторяется новой строкой.
+        harness.Time.Now = harness.Time.Now.AddSeconds(61);
+        await worker.TickAsync(Ct);
+
+        Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task TickAsync_MaxAttemptsAfterNoAccept_NoNewRowsAndReasonLogged()
+    {
+        // Одна попытка до исчерпания: после отказа робота новых строк заказов нет, причина в журнале.
+        var options = new ChargingOptions { MaxAttempts = 1, RetryDelaySeconds = 0 };
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1), options);
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10);
+        var log = new RecordingLogger<RobotRelocationWorker>();
+        var worker = CreateWorker(harness, options, log);
+
+        // Попытка 1: заказ создан, робот его не принял.
+        await worker.TickAsync(Ct);
+        Assert.Single(harness.Repository.Orders);
+        MarkNotAccepted(harness);
+
+        // Тик удаляет строку, исчерпывает попытки и новых строк не создает.
+        await worker.TickAsync(Ct);
+        await worker.TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Single(harness.Composer.Requests);
+        Assert.Contains(
+            log.Warnings,
+            message => message.Contains("NO_ACCEPT", StringComparison.Ordinal));
+    }
+
+    /// <summary>Помечает единственный заказ стенда как не принятый роботом.</summary>
+    private static void MarkNotAccepted(RelocationFixtures.Harness harness)
+    {
+        var orderId = Assert.Single(harness.Repository.Orders).Key;
+        harness.Repository.Orders[orderId] = harness.Repository.Orders[orderId] with
+        {
+            Status = RobotOrderStatuses.Failed,
+            FailureReason = RobotOrderService.ReasonNoAccept,
+        };
+    }
+
     private static RobotRelocationWorker CreateWorker(
         RelocationFixtures.Harness harness,
-        ChargingOptions? options = null) =>
-        new(
+        ChargingOptions? options = null,
+        RecordingLogger<RobotRelocationWorker>? log = null)
+    {
+        ILogger<RobotRelocationWorker> logger = log is null
+            ? NullLogger<RobotRelocationWorker>.Instance
+            : log;
+        return new(
             harness.States,
             harness.Repository,
             harness.Service,
@@ -405,5 +556,11 @@ public sealed class RobotRelocationWorkerTests
             harness.RobotLock,
             new FixedOptions<ChargingOptions>(options ?? harness.Charging),
             harness.Time,
-            NullLogger<RobotRelocationWorker>.Instance);
+            logger)
+        {
+            // Ожидание готовности в тестах короткое: проверяется сам факт ожидания.
+            RobotReadyWait = TimeSpan.FromMilliseconds(300),
+            ReadyPollInterval = TimeSpan.FromMilliseconds(20),
+        };
+    }
 }

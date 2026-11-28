@@ -397,6 +397,48 @@ public sealed class RobotRelocationService
     }
 
     /// <summary>
+    /// Убирает строку заказа автопереезда, который робот так и не принял: <c>Rejected</c> либо
+    /// <c>Failed</c> с причиной <c>NO_ACCEPT</c>. Такая строка — мусор: переезд повторяется
+    /// следующим тиком, а <c>Failed</c> наружу не публикуется (на стенде четыре строки
+    /// <c>ORD_00240</c>–<c>ORD_00243</c> остались в базе именно так).
+    /// Принятый и исполняемый заказ не трогается: решение по нему за роботом.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа автопереезда.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если строка удалена.</returns>
+    public async Task<bool> DropNotAcceptedAsync(string orderId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
+
+        var order = await _orders.GetAsync(orderId, ct).ConfigureAwait(false);
+        if (order is null || !IsNotAccepted(order))
+        {
+            return false;
+        }
+
+        await _orders.DeleteAsync(orderId, ct).ConfigureAwait(false);
+        _logger.LogInformation(
+            "Заказ {OrderId} автопереезда не принят роботом {Serial} ({Status}, {Reason}): строка удалена, "
+            + "повтор на следующем тике",
+            orderId,
+            order.AgvSerialNumber,
+            order.Status,
+            order.FailureReason ?? order.Status);
+        return true;
+    }
+
+    /// <summary>
+    /// Заказ не принят роботом: отказ (<c>Rejected</c>) либо <c>Failed</c> с причиной
+    /// <c>NO_ACCEPT</c>. Заказ в статусах <c>Sent</c>/<c>Draft</c> еще в окне приема и сюда
+    /// не относится: удалять его рано.
+    /// </summary>
+    /// <param name="order">Заказ автопереезда.</param>
+    /// <returns><c>true</c>, если строку заказа можно удалить.</returns>
+    private static bool IsNotAccepted(RobotOrder order) =>
+        string.Equals(order.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal)
+        || string.Equals(order.FailureReason, RobotOrderService.ReasonNoAccept, StringComparison.Ordinal);
+
+    /// <summary>
     /// Публикует событие <c>agv-charging-completed</c>, если робот заряжается и пересек
     /// <c>Routing:Charging:TargetLimit</c>. Защёлку «событие уже отправлено» держит вызывающий:
     /// сервис публикует событие при каждом вызове, когда условие выполнено.
