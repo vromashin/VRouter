@@ -166,6 +166,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(logger);
 
         _kafka = options;
+        RobotBusyWait = TimeSpan.FromSeconds(Math.Max(1, options.Value.RobotBusyWaitSeconds));
         this.orders = orders;
         this.agvs = agvs;
         _orderRepository = orderRepository;
@@ -283,9 +284,10 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>
     /// Сколько ждать освобождения робота перед публикацией заказа: <c>driving=false</c> и нет
-    /// действий в <c>PENDING</c>/<c>RUNNING</c>. Не дождались — задача возвращается в очередь (О-15).
+    /// действий в <c>PENDING</c>/<c>RUNNING</c>. Значение из <c>Routing:Kafka:RobotBusyWaitSeconds</c>,
+    /// в тестах подменяется короче. Не дождались — задача возвращается в очередь (О-15).
     /// </summary>
-    internal TimeSpan RobotBusyWait { get; init; } = TimeSpan.FromSeconds(5);
+    internal TimeSpan RobotBusyWait { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Шаг опроса состояния робота перед публикацией заказа. <c>null</c> — берется из
