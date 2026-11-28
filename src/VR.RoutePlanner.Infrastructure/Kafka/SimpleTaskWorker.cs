@@ -38,8 +38,11 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Предел паузы перед повторной выдачей задачи тому же роботу (О-15).</summary>
     private static readonly TimeSpan MaxAcceptanceRetryDelay = TimeSpan.FromMinutes(5);
 
-    /// <summary>Мгновенное действие, снимающее с робота устаревший заказ.</summary>
-    private const string CancelOrderAction = "cancelOrder";
+    /// <summary>Статус действия, при котором робот считается занятым: действие исполняется.</summary>
+    private const string ActionStateRunning = "RUNNING";
+
+    /// <summary>Статус действия, при котором робот считается занятым: действие ждет исполнения.</summary>
+    private const string ActionStatePending = "PENDING";
 
     /// <summary>Статусы заказа, в которых задача считается исполняемой (О-7).</summary>
     private static readonly string[] ActiveOrderStatuses =
@@ -272,16 +275,16 @@ public sealed class SimpleTaskWorker : BackgroundService
     internal TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// Сколько ждать очистки <c>orderId</c> в состоянии робота перед публикацией заказа.
-    /// <c>null</c> — берется из <c>Routing:Kafka:OrderAcceptTimeoutSeconds</c>.
+    /// Сколько ждать освобождения робота перед публикацией заказа: <c>driving=false</c> и нет
+    /// действий в <c>PENDING</c>/<c>RUNNING</c>. Не дождались — задача возвращается в очередь (О-15).
     /// </summary>
-    internal TimeSpan? OrderClearTimeout { get; init; }
+    internal TimeSpan RobotBusyWait { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Шаг опроса состояния при ожидании очистки <c>orderId</c>. <c>null</c> — берется из
+    /// Шаг опроса состояния робота перед публикацией заказа. <c>null</c> — берется из
     /// <c>Routing:Charging:PollSeconds</c>.
     /// </summary>
-    internal TimeSpan? OrderClearPollInterval { get; init; }
+    internal TimeSpan? StatePollInterval { get; init; }
 
     /// <summary>
     /// Подтверждение офсетов Kafka: создается вместе с консьюмером, в тестах подменяется
@@ -1342,14 +1345,28 @@ public sealed class SimpleTaskWorker : BackgroundService
                 task.Actions[0].Location,
                 serialNumber);
 
-            // Робот держит orderId прошлого заказа в state и отклоняет новый заказ (NO_ACCEPT):
-            // перед публикацией ждем очистки состояния. Ожидание идет в фоновом исполнении,
-            // диспетчер продолжает выдавать задачи другим роботам. Не дождались — задача
-            // возвращается в очередь по О-15, заказ роботу не публикуется.
-            if (!await WaitOrderClearedAsync(task, serialNumber, ct).ConfigureAwait(false))
+            // Робот хранит orderId последнего выполненного заказа постоянно (штатное поведение
+            // VDA5050), поэтому очистки orderId перед публикацией не ждем и cancelOrder не шлем.
+            // Проверяется только занятость: driving и действия в PENDING/RUNNING. Ожидание идет
+            // в фоновом исполнении, диспетчер продолжает выдавать задачи другим роботам.
+            var readiness = await WaitRobotReadyAsync(task, serialNumber, ct).ConfigureAwait(false);
+
+            // Идемпотентность: робот уже держит публикуемый orderId — заказ выдан, второго не шлем.
+            if (string.Equals(readiness.RobotOrderId, TaskOrderId(task.TaskId), StringComparison.Ordinal))
             {
-                await TryRequeueNotAcceptedAsync(task, serialNumber, null, enqueuedAt, ct, RobotTaskQueue.CodeOrderNotCleared)
-                    .ConfigureAwait(false);
+                logger.LogInformation(
+                    "Задача {TaskId}: робот {Serial} уже держит orderId {OrderId}, повторная публикация не выполняется",
+                    task.TaskId,
+                    serialNumber,
+                    readiness.RobotOrderId);
+                return;
+            }
+
+            // Робот занят дольше срока ожидания: заказ не публикуется, задача возвращается
+            // в очередь по О-15 с прежней причиной отказа принятия.
+            if (!readiness.Idle)
+            {
+                await TryRequeueNotAcceptedAsync(task, serialNumber, null, enqueuedAt, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -1853,164 +1870,84 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Ждет очистки <c>orderId</c> в состоянии робота перед публикацией нового заказа: пока робот
-    /// держит идентификатор прошлого заказа, новый заказ получает <c>NO_ACCEPT</c>. Пустое поле
-    /// и совпадение с публикуемым заказом публикации не мешают, отсутствие свежих данных
-    /// тоже: ждать нечего — робот о заказе не сообщал.
+    /// Проверяет, что робот свободен для нового заказа: <c>driving=false</c> и нет действий
+    /// в состояниях <c>PENDING</c>/<c>RUNNING</c>. Пустое либо чужое значение <c>orderId</c>
+    /// публикации не мешает: робот хранит идентификатор последнего заказа постоянно.
     /// </summary>
     /// <remarks>
-    /// Если за <see cref="OrderClearTimeout"/> состояние не очистилось, роботу уходит
-    /// <c>cancelOrder</c> для устаревшего идентификатора и ожидание повторяется столько же.
+    /// Отсутствие свежего <c>state</c> ожиданием не считается: о занятости робот не сообщал.
     /// Ожидание идет в фоновом исполнении задачи, цикл выдачи задач не блокируется.
     /// </remarks>
     /// <param name="task">Задача WMS.</param>
     /// <param name="serialNumber">Робот, которому предназначен заказ.</param>
     /// <param name="ct">Токен отмены.</param>
-    /// <returns><c>true</c>, если публиковать заказ можно; <c>false</c> — состояние не очистилось.</returns>
-    private async Task<bool> WaitOrderClearedAsync(WmsTask task, string serialNumber, CancellationToken ct)
+    /// <returns>Готовность робота и <c>orderId</c> из его последнего состояния.</returns>
+    private async Task<RobotReadiness> WaitRobotReadyAsync(WmsTask task, string serialNumber, CancellationToken ct)
     {
-        var desired = TaskOrderId(task.TaskId);
-        var timeout = OrderClearTimeoutValue;
-
-        var first = await PollOrderClearedAsync(serialNumber, desired, timeout, ct).ConfigureAwait(false);
-        if (first.Cleared)
-        {
-            LogOrderCleared(task.TaskId, serialNumber, first, timeout, cancelled: false);
-            return true;
-        }
-
-        logger.LogWarning(
-            "Задача {TaskId}: робот {Serial} держит orderId {Stale}, ожидание очистки {Wait:F1} с истекло, "
-            + "роботу отправляется {Action}",
-            task.TaskId,
-            serialNumber,
-            first.StaleOrderId,
-            first.WaitedSeconds,
-            CancelOrderAction);
-
-        try
-        {
-            await orders
-                .SendInstantActionAsync(serialNumber, CancelOrderAction, Guid.NewGuid().ToString("N"), ct)
-                .ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            // Отправить cancelOrder не удалось: робот остался с прежним заказом, публиковать новый нельзя.
-            logger.LogWarning(
-                exception,
-                "Задача {TaskId}: робот {Serial} не очистил orderId {Stale}, {Action} не отправлен, задача возвращается в очередь",
-                task.TaskId,
-                serialNumber,
-                first.StaleOrderId,
-                CancelOrderAction);
-            return false;
-        }
-
-        var second = await PollOrderClearedAsync(serialNumber, desired, timeout, ct).ConfigureAwait(false);
-        if (second.Cleared)
-        {
-            LogOrderCleared(task.TaskId, serialNumber, second, timeout, cancelled: true);
-            return true;
-        }
-
-        logger.LogWarning(
-            "Задача {TaskId}: робот {Serial} держит orderId {Stale} после {Action} и {Wait:F1} с ожидания, "
-            + "заказ {OrderId} не опубликован, причина {Reason}",
-            task.TaskId,
-            serialNumber,
-            second.StaleOrderId,
-            CancelOrderAction,
-            second.WaitedSeconds,
-            desired,
-            RobotTaskQueue.CodeOrderNotCleared);
-        return false;
-    }
-
-    /// <summary>
-    /// Опрашивает состояние робота до очистки <c>orderId</c> либо до истечения срока.
-    /// </summary>
-    /// <param name="serialNumber">Серийный номер робота.</param>
-    /// <param name="desired">Идентификатор публикуемого заказа: совпадение публикации не мешает.</param>
-    /// <param name="timeout">Сколько опрашивать.</param>
-    /// <param name="ct">Токен отмены.</param>
-    /// <returns>Итог опроса: очищено ли состояние, чужой <c>orderId</c> и сколько ждали.</returns>
-    private async Task<OrderClearState> PollOrderClearedAsync(
-        string serialNumber,
-        string desired,
-        TimeSpan timeout,
-        CancellationToken ct)
-    {
-        var poll = OrderClearPollValue;
+        var poll = StatePollValue;
         var startedAt = DateTimeOffset.UtcNow;
         while (true)
         {
-            var current = await orders.GetRobotOrderIdAsync(serialNumber, ct).ConfigureAwait(false);
+            var snapshot = await orders.GetRobotStateAsync(serialNumber, ct).ConfigureAwait(false);
             var waited = DateTimeOffset.UtcNow - startedAt;
-            if (current is null || string.Equals(current, desired, StringComparison.Ordinal))
+            if (snapshot is null || IsRobotIdle(snapshot))
             {
-                return new OrderClearState(true, current, waited.TotalSeconds);
+                if (waited > TimeSpan.Zero)
+                {
+                    logger.LogInformation(
+                        "Задача {TaskId}: робот {Serial} свободен, ожидание занятости {Wait:F1} с",
+                        task.TaskId,
+                        serialNumber,
+                        waited.TotalSeconds);
+                }
+
+                return new RobotReadiness(true, snapshot?.OrderId, waited.TotalSeconds);
             }
 
-            if (waited >= timeout)
+            if (waited >= RobotBusyWait)
             {
-                return new OrderClearState(false, current, waited.TotalSeconds);
+                logger.LogWarning(
+                    "Задача {TaskId}: робот {Serial} занят (driving={Driving}, действий {Actions}) дольше {Wait:F1} с, "
+                    + "заказ {OrderId} не опубликован, задача возвращается в очередь",
+                    task.TaskId,
+                    serialNumber,
+                    snapshot.Driving,
+                    ActiveActionCount(snapshot),
+                    waited.TotalSeconds,
+                    TaskOrderId(task.TaskId));
+                return new RobotReadiness(false, snapshot.OrderId, waited.TotalSeconds);
             }
 
-            var left = timeout - waited;
+            var left = RobotBusyWait - waited;
             await Task.Delay(left < poll ? left : poll, ct).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Пишет в журнал, что робот свободен на уровне протокола и заказ можно публиковать.</summary>
-    /// <param name="taskId">Задача WMS.</param>
-    /// <param name="serialNumber">Робот.</param>
-    /// <param name="state">Итог опроса состояния.</param>
-    /// <param name="timeout">Срок ожидания.</param>
-    /// <param name="cancelled">Ожидание шло после <c>cancelOrder</c>.</param>
-    private void LogOrderCleared(string taskId, string serialNumber, OrderClearState state, TimeSpan timeout, bool cancelled)
-    {
-        if (state.StaleOrderId is not null && !cancelled)
-        {
-            // Публикуется тот же заказ, что уже стоит в состоянии робота: ждать не пришлось.
-            logger.LogInformation(
-                "Задача {TaskId}: робот {Serial} уже держит orderId {OrderId}, заказ публикуется без ожидания",
-                taskId,
-                serialNumber,
-                state.StaleOrderId);
-            return;
-        }
+    /// <summary>Робот свободен: не движется и не исполняет незавершенных действий.</summary>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <returns><c>true</c>, если публиковать заказ можно.</returns>
+    private static bool IsRobotIdle(RobotSnapshot snapshot) =>
+        !snapshot.Driving && ActiveActionCount(snapshot) == 0;
 
-        if (cancelled)
-        {
-            logger.LogInformation(
-                "Задача {TaskId}: робот {Serial} освободился после {Action}, ожидание очистки {Wait:F1} с из {Timeout:F0} с",
-                taskId,
-                serialNumber,
-                CancelOrderAction,
-                state.WaitedSeconds,
-                timeout.TotalSeconds);
-            return;
-        }
+    /// <summary>Сколько действий робота в состоянии <c>PENDING</c> или <c>RUNNING</c>.</summary>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <returns>Число активных действий.</returns>
+    private static int ActiveActionCount(RobotSnapshot snapshot) =>
+        snapshot.ActionStates?.Count(action => IsActiveAction(action.ActionStatus)) ?? 0;
 
-        logger.LogInformation(
-            "Задача {TaskId}: робот {Serial} свободен, ожидание очистки orderId {Wait:F1} с из {Timeout:F0} с",
-            taskId,
-            serialNumber,
-            state.WaitedSeconds,
-            timeout.TotalSeconds);
-    }
+    /// <summary>Действие еще исполняется либо ждет исполнения.</summary>
+    /// <param name="status">Статус действия из <c>state.actionStates</c>.</param>
+    /// <returns><c>true</c> для <c>PENDING</c> и <c>RUNNING</c>.</returns>
+    private static bool IsActiveAction(string? status) =>
+        string.Equals(status, ActionStatePending, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateRunning, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Срок ожидания очистки состояния робота.</summary>
-    private TimeSpan OrderClearTimeoutValue =>
-        OrderClearTimeout ?? TimeSpan.FromSeconds(Math.Max(_kafka.Value.OrderAcceptTimeoutSeconds, 0));
-
-    /// <summary>Шаг опроса состояния робота при ожидании очистки.</summary>
-    private TimeSpan OrderClearPollValue
+    /// <summary>Шаг опроса состояния робота перед публикацией заказа.</summary>
+    private TimeSpan StatePollValue
     {
         get
         {
-            if (OrderClearPollInterval is { } interval && interval > TimeSpan.Zero)
+            if (StatePollInterval is { } interval && interval > TimeSpan.Zero)
             {
                 return interval;
             }
@@ -2088,9 +2025,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="Completion">Задача фона, по ней идет ожидание при остановке.</param>
     private sealed record RunningExecution(string SerialNumber, Task Completion);
 
-    /// <summary>Итог опроса состояния робота при ожидании очистки <c>orderId</c>.</summary>
-    /// <param name="Cleared">Состояние очищено либо занято публикуемым заказом.</param>
-    /// <param name="StaleOrderId">Устаревший <c>orderId</c> робота либо <c>null</c>.</param>
+    /// <summary>Итог проверки готовности робота к публикации заказа.</summary>
+    /// <param name="Idle">Робот свободен: не движется и не исполняет активных действий.</param>
+    /// <param name="RobotOrderId"><c>orderId</c> из последнего состояния робота либо <c>null</c>.</param>
     /// <param name="WaitedSeconds">Сколько длился опрос.</param>
-    private sealed record OrderClearState(bool Cleared, string? StaleOrderId, double WaitedSeconds);
+    private sealed record RobotReadiness(bool Idle, string? RobotOrderId, double WaitedSeconds);
 }

@@ -257,7 +257,8 @@ internal sealed class WorkerStand
             PollInterval = TimeSpan.FromMilliseconds(5),
             BusyDelay = TimeSpan.FromMilliseconds(5),
             IdleDelay = TimeSpan.FromMilliseconds(5),
-            OrderClearPollInterval = TimeSpan.FromMilliseconds(5),
+            StatePollInterval = TimeSpan.FromMilliseconds(5),
+            RobotBusyWait = TimeSpan.FromMilliseconds(500),
             Committer = Committer,
         };
     }

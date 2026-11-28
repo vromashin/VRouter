@@ -48,12 +48,6 @@ public sealed class RobotTaskQueue
     /// </summary>
     public const string CodeChargingNotStopped = "CHARGING_NOT_STOPPED";
 
-    /// <summary>
-    /// Код возврата задачи в очередь: робот не очистил <c>orderId</c> прошлого заказа в состоянии,
-    /// поэтому новый заказ не опубликован (О-15).
-    /// </summary>
-    public const string CodeOrderNotCleared = "ORDER_NOT_CLEARED";
-
     private readonly object _gate = new();
     private readonly Dictionary<string, RobotTaskQueueItem> _items = new(StringComparer.Ordinal);
     private readonly IOptions<TaskQueueOptions> _options;
