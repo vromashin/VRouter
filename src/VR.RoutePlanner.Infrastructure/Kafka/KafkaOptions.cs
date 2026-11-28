@@ -28,4 +28,10 @@ public sealed class KafkaOptions
     /// <see cref="GroupId"/>, чтобы отмена не делила партиции с чтением задач WMS.
     /// </summary>
     public string CancellationGroupId { get; set; } = "vrp-fleet-cancel";
+
+    /// <summary>
+    /// Предельный возраст сообщения <c>state</c> робота, секунды: заряд и узел для выдачи задачи
+    /// берутся из свежего состояния. Более старое состояние заменяется строкой <c>Agvs</c> (О-14).
+    /// </summary>
+    public int StateFreshSeconds { get; set; } = 20;
 }

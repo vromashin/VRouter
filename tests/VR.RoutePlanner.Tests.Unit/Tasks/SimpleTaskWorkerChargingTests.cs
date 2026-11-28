@@ -137,7 +137,106 @@ public sealed class SimpleTaskWorkerChargingTests
         Assert.Equal(1, stand.Queue.Count);
     }
 
-    /// <summary>Ставит робота стенда в заданный узел с зарядом.</summary>
+    /// <summary>
+    /// Свежее состояние переопределяет строку <c>Agvs</c>: строка еще показывает прежний заряд,
+    /// а робот уже разряжен, и задачу он не получает (О-14).
+    /// </summary>
+    [Fact]
+    public async Task Dispatch_FreshStateBelowLowerLimit_OverridesParkingRow()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var row = SetRobot(stand, WorkerStand.ParkingNodeId, battery: 90);
+        stand.States.Snapshots[row.SerialNumber!] = State(stand, row, WorkerStand.ParkingNodeId, 15);
+
+        await stand.Worker.EnqueueTaskAsync(Payload("T-F1"), cts.Token);
+
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        Assert.Equal(1, stand.Queue.Count);
+        Assert.Empty(stand.Orders.Snapshot());
+    }
+
+    /// <summary>
+    /// Свежее состояние переопределяет строку <c>Agvs</c> и в обратную сторону: строка еще
+    /// показывает разряд, а робот уже заряжен, и задачу он получает (О-14).
+    /// </summary>
+    [Fact]
+    public async Task Dispatch_FreshStateAboveLowerLimit_OverridesParkingRow()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var row = SetRobot(stand, WorkerStand.ParkingNodeId, battery: 5);
+        stand.States.Snapshots[row.SerialNumber!] = State(stand, row, WorkerStand.ParkingNodeId, 90);
+
+        await stand.Worker.EnqueueTaskAsync(Payload("T-F2"), cts.Token);
+
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+        Assert.Equal(row.SerialNumber, Assert.Single(stand.Orders.Snapshot()).AgvSerialNumber);
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
+    /// <summary>
+    /// Устаревшее состояние заменяется строкой <c>Agvs</c> с предупреждением в журнале, и это
+    /// предупреждение пишется один раз на робота, а не на каждый проход диспетчера (О-14).
+    /// </summary>
+    [Fact]
+    public async Task Dispatch_StaleState_FallsBackToAgvsRowWithSingleWarning()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var row = SetRobot(stand, WorkerStand.ParkingNodeId, battery: 10);
+
+        // Состояние получено больше Routing:Kafka:StateFreshSeconds назад: решает строка Agvs,
+        // где заряд 10 и парковка, а не устаревшие 90.
+        stand.States.Snapshots[row.SerialNumber!] = State(stand, row, WorkerStand.ParkingNodeId, 90)
+            with { ReceivedAt = stand.Time.Now - TimeSpan.FromMinutes(1) };
+
+        await stand.Worker.EnqueueTaskAsync(Payload("T-S1"), cts.Token);
+
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        Assert.Equal(1, stand.Queue.Count);
+        Assert.Empty(stand.Orders.Snapshot());
+        Assert.Single(stand.Log.Warnings, message =>
+            message.Contains("состояние устарело", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Пороги О-14 считаются по свежему состоянию: парковка 15 и 90, станция 60 и 85,
+    /// обычный узел с низким зарядом.
+    /// </summary>
+    [Theory]
+    [InlineData(WorkerStand.ParkingNodeId, 15, false)]
+    [InlineData(WorkerStand.ParkingNodeId, 90, true)]
+    [InlineData(WorkerStand.ChargingNodeId, 60, false)]
+    [InlineData(WorkerStand.ChargingNodeId, 85, true)]
+    [InlineData("wa500", 5, true)]
+    public async Task Dispatch_ChargePolicy_IsBuiltOnFreshState(string nodeId, double battery, bool expected)
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var row = Assert.Single(stand.Agvs.Rows);
+
+        // Строка Agvs намеренно противоречит состоянию: решение принимается по состоянию.
+        row.LastNodeId = nodeId;
+        row.BatteryCharge = expected ? 0 : 100;
+        stand.States.Snapshots[row.SerialNumber!] = State(stand, row, nodeId, battery);
+
+        await stand.Worker.EnqueueTaskAsync(Payload($"T-TH-{nodeId}-{battery:F0}"), cts.Token);
+
+        Assert.Equal(expected, await stand.Worker.DispatchOnceAsync(cts.Token));
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
+    /// <summary>
+    /// Ставит робота стенда в заданный узел с зарядом: свежее состояние робота (О-14) и строка
+    /// <c>Agvs</c> получают одинаковые значения.
+    /// </summary>
     private static LegacyAgvRecord SetRobot(
         WorkerStand stand,
         string nodeId,
@@ -148,7 +247,30 @@ public sealed class SimpleTaskWorkerChargingTests
         row.LastNodeId = nodeId;
         row.BatteryCharge = battery;
         row.IsCharging = charging;
+        stand.States.Snapshots[row.SerialNumber!] = State(stand, row, nodeId, battery, charging);
         return row;
+    }
+
+    /// <summary>
+    /// Свежее состояние робота стенда в узле с зарядом. Позиция берется из узла: стартовый узел
+    /// заказа определяется по <c>lastNodeId</c>, только если робот стоит рядом с ним.
+    /// </summary>
+    private static RobotSnapshot State(
+        WorkerStand stand,
+        LegacyAgvRecord row,
+        string nodeId,
+        double battery,
+        bool charging = false)
+    {
+        var node = stand.Graph.Nodes.Values.First(candidate => candidate.NodeId == nodeId);
+        return stand.Snapshot(row.SerialNumber!) with
+        {
+            LastNodeId = nodeId,
+            PositionX = node.X,
+            PositionY = node.Y,
+            BatteryCharge = battery,
+            Charging = charging,
+        };
     }
 
     /// <summary>Сообщение задачи WMS с одним действием подбора.</summary>

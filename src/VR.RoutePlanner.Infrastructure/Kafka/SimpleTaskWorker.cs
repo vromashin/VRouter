@@ -94,6 +94,13 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Попытки задачи WMS по <c>TaskId</c>: от них растет пауза перед повтором (О-15).</summary>
     private readonly ConcurrentDictionary<string, int> _taskAttempts = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Роботы, о устаревшем состоянии которых предупреждение уже написано: иначе журнал получал
+    /// бы строку на каждый проход диспетчера. Робот убирается из набора, когда состояние снова
+    /// становится свежим.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _staleStateWarned = new(StringComparer.Ordinal);
+
     /// <summary>Запущенные исполнения: задача → робот и задача фона. По ним идет ожидание при остановке.</summary>
     private readonly Dictionary<string, RunningExecution> _running = new(StringComparer.Ordinal);
 
@@ -878,16 +885,30 @@ public sealed class SimpleTaskWorker : BackgroundService
             }
 
             // О-14: парковка с зарядом ниже LowerLimit ждет автозарядку, станция выдает задачу
-            // только с зарядом не ниже TargetLimit. Узел берется из LastNodeId по графу карты.
-            var nodeType = RobotChargePolicy.NodeTypeOf(graph, row.LastNodeId);
-            if (!RobotChargePolicy.CanReceiveTask(nodeType, row.BatteryCharge, options.LowerLimit, options.TargetLimit))
+            // только с зарядом не ниже TargetLimit. Заряд и узел берутся из свежего state робота:
+            // строка Agvs обновляется с задержкой, и по ней решение принималось по старым данным.
+            var state = await orders.GetRobotStateAsync(row.SerialNumber, ct).ConfigureAwait(false);
+            var fresh = IsStateFresh(state);
+            if (fresh)
+            {
+                _staleStateWarned.TryRemove(row.SerialNumber, out _);
+            }
+            else
+            {
+                WarnStaleStateOnce(row, state);
+            }
+
+            var lastNodeId = fresh ? state!.LastNodeId : row.LastNodeId;
+            var batteryCharge = fresh ? state!.BatteryCharge : row.BatteryCharge;
+            var nodeType = RobotChargePolicy.NodeTypeOf(graph, lastNodeId);
+            if (!RobotChargePolicy.CanReceiveTask(nodeType, batteryCharge, options.LowerLimit, options.TargetLimit))
             {
                 logger.LogDebug(
                     "Робот {Serial}: узел {Node} ({Type}), заряд {Charge:F1}% — задача не выдается (О-14)",
                     row.SerialNumber,
-                    row.LastNodeId,
+                    lastNodeId,
                     nodeType,
-                    row.BatteryCharge);
+                    batteryCharge);
                 continue;
             }
 
@@ -918,6 +939,40 @@ public sealed class SimpleTaskWorker : BackgroundService
         // Порядок кандидатов не зависит от порядка строк таблицы: выбор воспроизводим.
         candidates.Sort((left, right) => string.CompareOrdinal(left.SerialNumber, right.SerialNumber));
         return candidates;
+    }
+
+    /// <summary>
+    /// Свежесть состояния робота: не старше <c>Routing:Kafka:StateFreshSeconds</c>. Устаревшее
+    /// состояние для выдачи задачи не годится, вместо него используется строка <c>Agvs</c>.
+    /// </summary>
+    /// <param name="state">Последнее полученное состояние робота либо <c>null</c>.</param>
+    /// <returns><c>true</c>, если решение О-14 можно строить на состоянии.</returns>
+    private bool IsStateFresh(RobotSnapshot? state) =>
+        state is not null && _time.GetUtcNow() - state.ReceivedAt <= StateFreshLimit;
+
+    /// <summary>Предел возраста состояния робота: <c>Routing:Kafka:StateFreshSeconds</c>.</summary>
+    private TimeSpan StateFreshLimit => TimeSpan.FromSeconds(Math.Max(0, _kafka.Value.StateFreshSeconds));
+
+    /// <summary>
+    /// Предупреждение о работе по строке <c>Agvs</c> из-за устаревшего состояния: одно на робота,
+    /// а не на каждый проход диспетчера.
+    /// </summary>
+    /// <param name="row">Строка <c>Agvs</c>, из которой берутся заряд и узел.</param>
+    /// <param name="state">Устаревшее состояние робота либо <c>null</c>, если состояния нет.</param>
+    private void WarnStaleStateOnce(LegacyAgvRecord row, RobotSnapshot? state)
+    {
+        if (!_staleStateWarned.TryAdd(row.SerialNumber!, 0))
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            "Робот {Serial}: состояние устарело (получено {Receipt}), заряд {Charge:F1}% и узел {Node} "
+            + "берутся из строки Agvs",
+            row.SerialNumber,
+            state?.ReceivedAt,
+            row.BatteryCharge,
+            row.LastNodeId);
     }
 
     /// <summary>

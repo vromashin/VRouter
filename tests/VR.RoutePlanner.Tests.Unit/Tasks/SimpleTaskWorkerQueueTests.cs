@@ -207,10 +207,19 @@ internal sealed class WorkerStand
         ParkingNode = OrderFixtures.Node(ParkingNodeId, 14, 0, RelocationNodeTypes.Parking);
         var toPick = OrderFixtures.Edge(Start, Pick, "801-wa500-wa501");
         var toDrop = OrderFixtures.Edge(Pick, Drop, "801-wa501-wa502");
-        Graph = OrderFixtures.Graph([Start, Pick, Drop, ChargingNode, ParkingNode], [toPick, toDrop]);
+
+        // Выезд с парковки и со станции на узел подбора: робот в этих узлах тоже получает задачи,
+        // и маршрут к первому действию должен существовать (О-14).
+        var fromParking = OrderFixtures.Edge(ParkingNode, Pick, "801-pk1-wa501");
+        var fromCharging = OrderFixtures.Edge(ChargingNode, Pick, "801-ch1-wa501");
+        Graph = OrderFixtures.Graph(
+            [Start, Pick, Drop, ChargingNode, ParkingNode],
+            [toPick, toDrop, fromParking, fromCharging]);
 
         Planner.Routes[(Start.Id, Pick.Id)] = OrderFixtures.Route([(toPick.EdgeId, RouteEdgeDirection.Forward)]);
         Planner.Routes[(Pick.Id, Drop.Id)] = OrderFixtures.Route([(toDrop.EdgeId, RouteEdgeDirection.Forward)]);
+        Planner.Routes[(ParkingNode.Id, Pick.Id)] = OrderFixtures.Route([(fromParking.EdgeId, RouteEdgeDirection.Forward)]);
+        Planner.Routes[(ChargingNode.Id, Pick.Id)] = OrderFixtures.Route([(fromCharging.EdgeId, RouteEdgeDirection.Forward)]);
 
         var created = RobotOrderServiceTests.CreateWithTraffic(
             order: new OrderOptions { ReleasedNodes = 0 },
