@@ -1,0 +1,10 @@
+18:27:37 старт, очередь: 0
+18:27:37 робот до: Pager usage is off. 89.90314483642578 | wa186
+18:27:40 захват запущен
+18:27:40 публикую задачу WMS
+Produced to partition 0 at offset 226 with timestamp 1795966060638.
+18:29:31 после задачи, очередь: 0
+18:29:31 запрашиваю парковку
+{"success":true,"orderId":"ORD_00260","orderUpdateId":0,"sequenceId":0,"agvSerialNumber":"98001","actionId":null,"message":"Заказ pa1 принят","queued":false,"taskKey":null}
+18:31:11 через 100 с после запроса парковки, очередь: 0
+18:31:12 захват остановлен

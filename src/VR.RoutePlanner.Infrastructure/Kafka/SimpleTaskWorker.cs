@@ -1980,11 +1980,25 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
     }
 
-    /// <summary>Робот свободен: не движется и не исполняет незавершенных действий.</summary>
+    /// <summary>
+    /// Робот свободен: не движется, не исполняет незавершенных действий и не держит ошибок
+    /// о незакрытых действиях. Робот выставляет <c>AGV have not FINISHED Actions</c> еще
+    /// несколько секунд после того, как действия в состоянии помечены <c>FINISHED</c>,
+    /// и до снятия этой ошибки новый заказ отклоняет.
+    /// </summary>
     /// <param name="snapshot">Последнее состояние робота.</param>
     /// <returns><c>true</c>, если публиковать заказ можно.</returns>
     private static bool IsRobotIdle(RobotSnapshot snapshot) =>
-        !snapshot.Driving && ActiveActionCount(snapshot) == 0;
+        !snapshot.Driving
+        && ActiveActionCount(snapshot) == 0
+        && !HasUnfinishedActionsError(snapshot);
+
+    /// <summary>Ошибка робота о незакрытых действиях предыдущего заказа.</summary>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <returns><c>true</c>, если робот еще не закрыл действия.</returns>
+    private static bool HasUnfinishedActionsError(RobotSnapshot snapshot) =>
+        snapshot.Errors.Any(error =>
+            error.Contains("not FINISHED", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Сколько действий робота в состоянии <c>PENDING</c> или <c>RUNNING</c>.</summary>
     /// <param name="snapshot">Последнее состояние робота.</param>

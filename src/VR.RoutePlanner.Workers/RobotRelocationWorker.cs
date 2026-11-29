@@ -680,7 +680,17 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
     /// <returns><c>true</c>, если робот готов принять заказ.</returns>
     private static bool IsReady(RobotSnapshot? snapshot) =>
-        snapshot is null || (!snapshot.Driving && !HasActiveActions(snapshot));
+        snapshot is null
+        || (!snapshot.Driving && !HasActiveActions(snapshot) && !HasUnfinishedActionsError(snapshot));
+
+    /// <summary>
+    /// Робот еще не закрыл действия предыдущего заказа: в состоянии висит ошибка
+    /// <c>AGV have not FINISHED Actions</c>, и новый заказ он отклонит.
+    /// </summary>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <returns><c>true</c>, если ошибка присутствует.</returns>
+    private static bool HasUnfinishedActionsError(RobotSnapshot snapshot) =>
+        snapshot.Errors.Any(error => error.Contains("not FINISHED", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Есть ли у робота действия в статусах <c>PENDING</c> или <c>RUNNING</c>.</summary>
     /// <param name="snapshot">Состояние робота.</param>
