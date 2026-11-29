@@ -528,6 +528,103 @@ public sealed class RobotRelocationWorkerTests
             message => message.Contains("NO_ACCEPT", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task TickAsync_FailedNoAcceptRow_DeletedWithoutMemory()
+    {
+        // Свежий воркер после рестарта ничего не помнит о прежних переездах: строка Failed
+        // с причиной NO_ACCEPT все равно удаляется, потому что выбирается из хранилища.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.Repository.Orders["ORD_00252"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00252",
+            RobotOrderStatuses.Failed,
+            "ch1",
+            failureReason: RobotOrderService.ReasonNoAccept,
+            createdAt: harness.Time.Now.AddMinutes(-5));
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.DoesNotContain("ORD_00252", harness.Repository.Orders.Keys);
+        Assert.Contains("ORD_00252", harness.Repository.Deleted);
+    }
+
+    [Fact]
+    public async Task TickAsync_SentRow_NotDeleted()
+    {
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.Repository.Orders["ORD_00253"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00253",
+            RobotOrderStatuses.Sent,
+            "ch1",
+            createdAt: harness.Time.Now.AddMinutes(-5));
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Contains("ORD_00253", harness.Repository.Orders.Keys);
+        Assert.DoesNotContain("ORD_00253", harness.Repository.Deleted);
+    }
+
+    [Fact]
+    public async Task RememberRelocation_ReplacesEntryAndDropsPreviousRow()
+    {
+        // Второй переезд робота не теряет первый: строка непринятого заказа удаляется при замене.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.Repository.Orders["ORD_00254"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00254",
+            RobotOrderStatuses.Failed,
+            "ch1",
+            failureReason: RobotOrderService.ReasonNoAccept,
+            createdAt: harness.Time.Now.AddMinutes(-5));
+        var worker = CreateWorker(harness);
+
+        await worker.RememberRelocationAsync(RelocationFixtures.Serial, "ORD_00254", "CHARGING", Ct);
+        await worker.RememberRelocationAsync(RelocationFixtures.Serial, "ORD_00255", "CHARGING", Ct);
+
+        Assert.DoesNotContain("ORD_00254", harness.Repository.Orders.Keys);
+        Assert.Contains("ORD_00254", harness.Repository.Deleted);
+    }
+
+    [Fact]
+    public async Task TickAsync_Sweep_RespectsWindowAndLimit()
+    {
+        // Выборка ограничена окном 24 часа и лимитом строк за тик: старая строка не удаляется,
+        // за один тик убирается не больше лимита.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.Repository.Orders["ORD_00001"] = RelocationFixtures.Order(
+            RelocationFixtures.Serial,
+            "ORD_00001",
+            RobotOrderStatuses.Failed,
+            "ch1",
+            failureReason: RobotOrderService.ReasonNoAccept,
+            createdAt: harness.Time.Now - TimeSpan.FromHours(48));
+
+        for (var index = 2; index <= 4; index++)
+        {
+            var orderId = $"ORD_0000{index}";
+            harness.Repository.Orders[orderId] = RelocationFixtures.Order(
+                RelocationFixtures.Serial,
+                orderId,
+                RobotOrderStatuses.Failed,
+                "ch1",
+                failureReason: RobotOrderService.ReasonNoAccept,
+                createdAt: harness.Time.Now.AddMinutes(-5));
+        }
+
+        var worker = CreateWorker(harness, sweepLimit: 2);
+
+        await worker.TickAsync(Ct);
+
+        Assert.Equal(2, harness.Repository.Deleted.Count);
+        Assert.Contains("ORD_00001", harness.Repository.Orders.Keys);
+
+        await worker.TickAsync(Ct);
+
+        Assert.Equal(3, harness.Repository.Deleted.Count);
+        Assert.Contains("ORD_00001", harness.Repository.Orders.Keys);
+    }
+
     /// <summary>Помечает единственный заказ стенда как не принятый роботом.</summary>
     private static void MarkNotAccepted(RelocationFixtures.Harness harness)
     {
@@ -542,7 +639,8 @@ public sealed class RobotRelocationWorkerTests
     private static RobotRelocationWorker CreateWorker(
         RelocationFixtures.Harness harness,
         ChargingOptions? options = null,
-        RecordingLogger<RobotRelocationWorker>? log = null)
+        RecordingLogger<RobotRelocationWorker>? log = null,
+        int sweepLimit = 50)
     {
         ILogger<RobotRelocationWorker> logger = log is null
             ? NullLogger<RobotRelocationWorker>.Instance
@@ -561,6 +659,7 @@ public sealed class RobotRelocationWorkerTests
             // Ожидание готовности в тестах короткое: проверяется сам факт ожидания.
             RobotReadyWait = TimeSpan.FromMilliseconds(300),
             ReadyPollInterval = TimeSpan.FromMilliseconds(20),
+            RelocationOrderSweepLimit = sweepLimit,
         };
     }
 }

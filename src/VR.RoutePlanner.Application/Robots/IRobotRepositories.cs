@@ -74,4 +74,19 @@ public interface IRobotOrderRepository
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Активный заказ либо <c>null</c>.</returns>
     Task<RobotOrder?> GetActiveForRobotAsync(string agvSerialNumber, CancellationToken ct);
+
+    /// <summary>
+    /// Читает строки заказов автопереездов (<c>OrderId</c> начинается с <c>ORD_</c>), которые
+    /// робот не принял: причина <c>NO_ACCEPT</c> либо статус <c>Rejected</c>. Выборка ограничена
+    /// окном по <c>CreatedAt</c> и лимитом строк: уборка мусора не должна грузить базу.
+    /// Узлы не читаются, они нужны только для удаления.
+    /// </summary>
+    /// <param name="since">Начало окна: строки, созданные раньше, не выбираются.</param>
+    /// <param name="limit">Максимум строк за вызов.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Заказы без узлов, от старых к новым, либо пустой список.</returns>
+    Task<IReadOnlyList<RobotOrder>> GetNotAcceptedRelocationAsync(
+        DateTimeOffset since,
+        int limit,
+        CancellationToken ct);
 }

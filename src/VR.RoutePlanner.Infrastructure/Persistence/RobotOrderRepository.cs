@@ -183,6 +183,49 @@ public sealed class RobotOrderRepository : IRobotOrderRepository
             : await ReadAsync(context, item => item.OrderId == orderId, ct).ConfigureAwait(false);
     }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<RobotOrder>> GetNotAcceptedRelocationAsync(
+        DateTimeOffset since,
+        int limit,
+        CancellationToken ct)
+    {
+        if (limit <= 0)
+        {
+            return Array.Empty<RobotOrder>();
+        }
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var rows = await context.RobotOrders
+            .AsNoTracking()
+            .Where(row => row.OrderId.StartsWith("ORD_")
+                && row.CreatedAt >= since
+                && (row.FailureReason == RobotOrderService.ReasonNoAccept
+                    || row.Status == RobotOrderStatuses.Rejected))
+            .OrderBy(row => row.CreatedAt)
+            .ThenBy(row => row.OrderId)
+            .Take(limit)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        return rows
+            .Select(row => new RobotOrder(
+                row.OrderId,
+                row.AgvSerialNumber,
+                row.OrderUpdateId,
+                row.Status,
+                row.PlanJson,
+                row.ReleasedNodeCount,
+                row.TargetNodeId,
+                row.ApproachNodeId,
+                row.CreatedAt,
+                row.SentAt,
+                row.AcceptedAt,
+                row.CompletedAt,
+                row.FailureReason,
+                Array.Empty<RobotOrderNode>()))
+            .ToList();
+    }
+
     private static async Task<RobotOrder?> ReadAsync(
         RoutePlannerDbContext context,
         System.Linq.Expressions.Expression<Func<RobotOrderRecord, bool>> filter,

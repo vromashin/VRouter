@@ -439,6 +439,49 @@ public sealed class RobotRelocationService
         || string.Equals(order.FailureReason, RobotOrderService.ReasonNoAccept, StringComparison.Ordinal);
 
     /// <summary>
+    /// Убирает из базы строки заказов автопереездов, которые робот не принял, не опираясь на память
+    /// процесса: выборка ограничена окном <paramref name="since"/> и лимитом <paramref name="limit"/>.
+    /// Нужен потому, что запись робота в памяти перезаписывается следующим переездом, и прежний
+    /// неудачный заказ иначе остался бы в базе со статусом <c>Failed</c> навсегда
+    /// (стенд: <c>ORD_00252</c>–<c>ORD_00255</c>).
+    /// </summary>
+    /// <param name="since">Начало окна: строки старше не выбираются.</param>
+    /// <param name="limit">Максимум строк за вызов.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Сколько строк удалено.</returns>
+    public async Task<int> DropNotAcceptedRowsAsync(DateTimeOffset since, int limit, CancellationToken ct)
+    {
+        if (limit <= 0)
+        {
+            return 0;
+        }
+
+        var rows = await _orders.GetNotAcceptedRelocationAsync(since, limit, ct).ConfigureAwait(false);
+        var dropped = 0;
+        foreach (var order in rows)
+        {
+            try
+            {
+                // Проверка состояния повторяется в DropNotAcceptedAsync: между выборкой и
+                // удалением робот мог принять заказ, и трогать такую строку нельзя.
+                if (await DropNotAcceptedAsync(order.OrderId, ct).ConfigureAwait(false))
+                {
+                    dropped++;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogError(
+                    exception,
+                    "Заказ {OrderId}: строка непринятого автопереезда не удалена",
+                    order.OrderId);
+            }
+        }
+
+        return dropped;
+    }
+
+    /// <summary>
     /// Публикует событие <c>agv-charging-completed</c>, если робот заряжается и пересек
     /// <c>Routing:Charging:TargetLimit</c>. Защёлку «событие уже отправлено» держит вызывающий:
     /// сервис публикует событие при каждом вызове, когда условие выполнено.

@@ -68,6 +68,15 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly Dictionary<string, RelocationOrder> _relocationOrders = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Окно выборки мусорных строк заказов автопереездов: созданные за последние сутки.
+    /// Память процесса не авторитетна, поэтому старые строки ищутся в базе.
+    /// </summary>
+    internal TimeSpan RelocationOrderSweepWindow { get; init; } = TimeSpan.FromHours(24);
+
+    /// <summary>Сколько мусорных строк заказов автопереездов удаляется за один тик.</summary>
+    internal int RelocationOrderSweepLimit { get; init; } = 50;
+
+    /// <summary>
     /// Сколько планировщик ждет освобождения робота, занятого диспетчером задач.
     /// Не дождался — переезд не создается, повтор на следующем тике.
     /// </summary>
@@ -488,7 +497,7 @@ public sealed class RobotRelocationWorker : BackgroundService
             _attemptsStopped.Remove(serial);
             if (!string.IsNullOrWhiteSpace(result.OrderId))
             {
-                _relocationOrders[serial] = new RelocationOrder(result.OrderId!, nodeType);
+                await RememberRelocationAsync(serial, result.OrderId!, nodeType, ct).ConfigureAwait(false);
             }
 
             return result;
@@ -549,17 +558,15 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// Убирает строки заказов автопереездов, которые робот не принял (<c>NO_ACCEPT</c>):
     /// сервис удаляет строку, здесь ставится пауза и растет счетчик попыток. <c>Failed</c>
     /// наружу не публикуется, переезд повторяется на следующем разрешенном тике.
+    /// Очистка не опирается на память процесса: сначала обрабатываются заказы, запомненные
+    /// этим процессом (по ним считается пауза), затем из базы выбираются все прочие строки
+    /// в окне <see cref="RelocationOrderSweepWindow"/>.
     /// </summary>
     /// <param name="now">Текущее время тика.</param>
     /// <param name="options">Параметры автопереездов.</param>
     /// <param name="ct">Токен отмены.</param>
     private async Task DropNotAcceptedAsync(DateTimeOffset now, ChargingOptions options, CancellationToken ct)
     {
-        if (_relocationOrders.Count == 0)
-        {
-            return;
-        }
-
         foreach (var (serial, order) in _relocationOrders.ToList())
         {
             bool dropped;
@@ -585,6 +592,49 @@ public sealed class RobotRelocationWorker : BackgroundService
             _relocationOrders.Remove(serial);
             RecordFailure(serial, order.NodeType, OrderNotAcceptedReason, now, options);
         }
+
+        // Строки, которые процесс уже не помнит: запись робота перезаписана следующим переездом.
+        // Каждую такую строку сервис удаляет и пишет одной строкой в журнал.
+        await _relocation
+            .DropNotAcceptedRowsAsync(
+                now - RelocationOrderSweepWindow,
+                RelocationOrderSweepLimit,
+                ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Запоминает заказ переезда робота, не теряя прежний: прежняя запись сначала обрабатывается
+    /// (строка непринятого заказа удаляется), затем заменяется новой. Иначе неудачная строка
+    /// осталась бы в базе до выборки по окну.
+    /// </summary>
+    /// <param name="serial">Серийный номер робота.</param>
+    /// <param name="orderId">Идентификатор нового заказа.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="ct">Токен отмены.</param>
+    internal async Task RememberRelocationAsync(
+        string serial,
+        string orderId,
+        string nodeType,
+        CancellationToken ct)
+    {
+        if (_relocationOrders.Remove(serial, out var previous))
+        {
+            try
+            {
+                await _relocation.DropNotAcceptedAsync(previous.OrderId, ct).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogError(
+                    exception,
+                    "Робот {Serial}: строка прежнего заказа переезда {OrderId} не проверена",
+                    serial,
+                    previous.OrderId);
+            }
+        }
+
+        _relocationOrders[serial] = new RelocationOrder(orderId, nodeType);
     }
 
     /// <summary>

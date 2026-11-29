@@ -120,7 +120,9 @@ internal static class RelocationFixtures
         string serial,
         string orderId,
         string status,
-        string? targetNodeId) =>
+        string? targetNodeId,
+        string? failureReason = null,
+        DateTimeOffset? createdAt = null) =>
         new(
             orderId,
             serial,
@@ -130,11 +132,11 @@ internal static class RelocationFixtures
             0,
             targetNodeId,
             null,
-            new DateTimeOffset(2026, 11, 27, 10, 0, 0, TimeSpan.Zero),
+            createdAt ?? new DateTimeOffset(2026, 11, 27, 10, 0, 0, TimeSpan.Zero),
             null,
             null,
             null,
-            null,
+            failureReason,
             []);
 
     /// <summary>Все зависимости сервиса автопереезда и тестовые подстановки.</summary>

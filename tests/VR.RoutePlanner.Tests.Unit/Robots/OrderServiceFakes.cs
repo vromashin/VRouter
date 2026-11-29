@@ -127,6 +127,27 @@ internal sealed class FakeOrderRepository : IRobotOrderRepository
                 .FirstOrDefault());
         }
     }
+
+    public Task<IReadOnlyList<RobotOrder>> GetNotAcceptedRelocationAsync(
+        DateTimeOffset since,
+        int limit,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return Task.FromResult<IReadOnlyList<RobotOrder>>(
+                Orders.Values
+                    .Where(order => order.OrderId.StartsWith("ORD_", StringComparison.Ordinal)
+                        && order.CreatedAt >= since
+                        && (string.Equals(order.FailureReason, RobotOrderService.ReasonNoAccept, StringComparison.Ordinal)
+                            || string.Equals(order.Status, RobotOrderStatuses.Rejected, StringComparison.Ordinal)))
+                    .OrderBy(order => order.CreatedAt)
+                    .ThenBy(order => order.OrderId, StringComparer.Ordinal)
+                    .Take(Math.Max(limit, 0))
+                    .ToList());
+        }
+    }
 }
 
 internal sealed class FakeStateReader : IRobotStateReader
