@@ -6,6 +6,9 @@
 #  - С1 ждёт фактического разбора очереди, а не фиксированные три минуты;
 #  - С7 считает NO_ACCEPT только по автопереездам (ORD_), отказы задач это нормальная работа О-15;
 #  - добавлена проверка отсутствия повторов NO_ACCEPT при старте задачи (после фикса ожидания очистки orderId).
+# Проверки условий шага пишут отдельную строку "<сценарий> условие не выполнено|FAIL|причина":
+# сценарий при этом пропускается, правило не проверяется, и «правило не работает» не смешивается
+# с «условия для проверки не созданы».
 S="sudo -S -p '' "
 API=5231
 SIM=http://127.0.0.1:5020
@@ -74,6 +77,33 @@ wait_node() {
   return 1
 }
 
+# Статусы заказов задач (OrderId вида TSK:), созданных после метки времени.
+task_order_state() {
+  local since="$1"
+  cat > /tmp/torder.sql <<SQL
+\pset tuples_only on
+\pset pager off
+select coalesce(string_agg(distinct "Status", ','), '') from "vrt_RobotOrder"
+where "OrderId" like 'TSK:%' and "CreatedAt" > '$since';
+SQL
+  echo valex024771 | $S -u postgres psql -d rms -f /tmp/torder.sql 2>/dev/null | tr -d ' \n'
+}
+
+# Ждём перехода заказа задачи в Executing: до limit секунд, шаг step.
+wait_task_executing() {
+  local since="$1" limit="${2:-180}" step="${3:-5}" waited=0 state=""
+  while [ "$waited" -lt "$limit" ]; do
+    state=$(task_order_state "$since")
+    case ",$state," in
+      *,Executing,*) echo "  заказ задачи в Executing (ждали $waited с)"; return 0 ;;
+    esac
+    sleep "$step"
+    waited=$((waited + step))
+  done
+  echo "  ВНИМАНИЕ: заказ задачи не перешёл в Executing за $limit с, статусы: ${state:-нет строк}"
+  return 1
+}
+
 queue_dump() { local dir="$1"; mkdir -p "$dir"; queue_json > "$dir/queue.json"; }
 
 log_dump() {
@@ -105,18 +135,27 @@ reset_robot() {
   sleep 18
 }
 
+# Отводят робота на узел и возвращают неуспех, если он туда не доехал:
+# сценарии заряда обязаны пропускать проверку правила, а не получать ложный FAIL.
+# Очередь перед отводом ждёт вызывающий сценарий (wait_idle), иначе переезд не начнётся.
 park_robot() {
   curl -s -m 20 -X POST "http://127.0.0.1:$API/api/Order/move-to-parking/98001" \
     -H 'Content-Type: application/json' -d '{}' > /dev/null 2>&1
-  wait_node pa1 240
+  if ! wait_node pa1 240; then
+    return 1
+  fi
+  return 0
 }
 
 charge_robot() {
   curl -s -m 20 -X POST "http://127.0.0.1:$API/api/Order/move-to-charge/98001" \
     -H 'Content-Type: application/json' -d '{}' > /dev/null 2>&1
-  wait_node ch1 240
+  if ! wait_node ch1 240; then
+    return 1
+  fi
   curl -s -m 10 -X POST "$SIM/charge?value=60&mapId=801&serial=98001" > /dev/null
   sleep 4
+  return 0
 }
 
 task() {
@@ -215,14 +254,16 @@ PY
 say "С3. Операторский запрос при занятом роботе"
 wait_idle 600
 S3=$(now_stamp)
-task s3.wms 0 false wo-3-19 wo-2-7
-sleep 6
 mkdir -p "$ST/s3"
-curl -s -m 20 -X POST "http://127.0.0.1:$API/api/Order/move-to-parking/98001" \
-  -H 'Content-Type: application/json' -d '{}' > "$ST/s3/operator.json" 2>/dev/null
-sleep 5
-queue_dump "$ST/s3"
-python3 - "$ST/s3" "$RES" <<'PY'
+if task s3.wms 0 false wo-3-19 wo-2-7; then
+  # Фиксированный sleep заменён ожиданием заказа: пока задача ждёт робота,
+  # робот свободен и оператор выполняется мгновенно (queued=False) — это ложный FAIL.
+  if wait_task_executing "$S3" 180 5; then
+    curl -s -m 20 -X POST "http://127.0.0.1:$API/api/Order/move-to-parking/98001" \
+      -H 'Content-Type: application/json' -d '{}' > "$ST/s3/operator.json" 2>/dev/null
+    sleep 5
+    queue_dump "$ST/s3"
+    python3 - "$ST/s3" "$RES" <<'PY'
 import json, os, sys
 folder, results = sys.argv[1], sys.argv[2]
 path = folder + '/operator.json'
@@ -232,6 +273,11 @@ message = str(answer.get('message', ''))[:70]
 verdict = 'PASS' if queued is True else 'FAIL'
 open(results, 'a', encoding='utf-8').write('С3 оператор при занятом роботе|%s|queued=%s %s\n' % (verdict, queued, message))
 PY
+  else
+    queue_dump "$ST/s3"
+    ok "С3 условие не выполнено" FAIL "заказ задачи не перешёл в Executing"
+  fi
+fi
 
 say "С4а. Парковка, заряд 90: задача выдаётся"
 wait_idle 600
@@ -251,17 +297,17 @@ PY
 
 say "С4б. Парковка, заряд 15: не берёт, едет заряжаться"
 wait_idle 600
-park_robot
-S4B=$(now_stamp)
-battery 15
-sleep 10
-task s4b.park15 0 false wo-2-3 wo-3-19
-sleep 90
-mkdir -p "$ST/s4b"
-queue_dump "$ST/s4b"
-db_dump "$ST/s4b" "$S4B"
-log_dump "$ST/s4b" "$S4B"
-python3 - "$ST/s4b" "$RES" <<'PY'
+if park_robot; then
+  S4B=$(now_stamp)
+  battery 15
+  sleep 10
+  task s4b.park15 0 false wo-2-3 wo-3-19
+  sleep 90
+  mkdir -p "$ST/s4b"
+  queue_dump "$ST/s4b"
+  db_dump "$ST/s4b" "$S4B"
+  log_dump "$ST/s4b" "$S4B"
+  python3 - "$ST/s4b" "$RES" <<'PY'
 import json, sys
 folder, results = sys.argv[1], sys.argv[2]
 try:
@@ -276,21 +322,24 @@ waiting = queue.get('count', 0) >= 1
 verdict = 'PASS' if (relocation and waiting and task_orders == 0) else 'FAIL'
 open(results, 'a', encoding='utf-8').write('С4б парковка 15: ждёт, едет на ch1|%s|на ch1=%s очередь=%d заказов задачи=%d\n' % (verdict, relocation, queue.get('count', 0), task_orders))
 PY
+else
+  ok "С4б условие не выполнено" FAIL "робот не на узле pa1"
+fi
 
 say "С4в. Зарядка, заряд 60: не берёт"
 # Задача из С4б висит в очереди до 80 процентов, поэтому сначала доводим заряд и разбираем очередь,
 # иначе шаг будет ждать впустую.
 battery 85
 wait_idle 600
-charge_robot
-S4C=$(now_stamp)
-task s4c.chg60 0 false wo-2-3 wo-1-6
-sleep 60
-mkdir -p "$ST/s4c"
-queue_dump "$ST/s4c"
-db_dump "$ST/s4c" "$S4C"
-log_dump "$ST/s4c" "$S4C"
-python3 - "$ST/s4c" "$RES" <<'PY'
+if charge_robot; then
+  S4C=$(now_stamp)
+  task s4c.chg60 0 false wo-2-3 wo-1-6
+  sleep 60
+  mkdir -p "$ST/s4c"
+  queue_dump "$ST/s4c"
+  db_dump "$ST/s4c" "$S4C"
+  log_dump "$ST/s4c" "$S4C"
+  python3 - "$ST/s4c" "$RES" <<'PY'
 import json, sys
 folder, results = sys.argv[1], sys.argv[2]
 try:
@@ -304,25 +353,39 @@ on_charger = 'ch1' in db
 verdict = 'PASS' if (waiting and on_charger) else 'FAIL'
 open(results, 'a', encoding='utf-8').write('С4в зарядка 60: ждёт|%s|очередь=%d на ch1=%s\n' % (verdict, queue.get('count', 0), on_charger))
 PY
+else
+  ok "С4в условие не выполнено" FAIL "робот не на узле ch1"
+fi
 
 say "С4г. Зарядка, заряд 85: выдаёт после stopCharging"
-S4D=$(now_stamp)
-battery 85
-sleep 60
-mkdir -p "$ST/s4d"
-queue_dump "$ST/s4d"
-db_dump "$ST/s4d" "$S4D"
-log_dump "$ST/s4d" "$S4D"
-python3 - "$ST/s4d" "$RES" <<'PY'
+# Сценарий продолжает предыдущий: задача s4c.chg60 висит в очереди на станции.
+# Если робот ушёл со станции, stopCharging в журнале не появится и вердикт был бы смешан
+# с условием шага, поэтому узел проверяется до подъёма заряда.
+if [ "$(robot_node)" != "ch1" ]; then
+  ok "С4г условие не выполнено" FAIL "робот не на узле ch1"
+else
+  S4D=$(now_stamp)
+  battery 85
+  sleep 60
+  mkdir -p "$ST/s4d"
+  queue_dump "$ST/s4d"
+  db_dump "$ST/s4d" "$S4D"
+  log_dump "$ST/s4d" "$S4D"
+  python3 - "$ST/s4d" "$RES" <<'PY'
 import sys
 folder, results = sys.argv[1], sys.argv[2]
 db = open(folder + '/db.txt', encoding='utf-8', errors='replace').read()
 log = open(folder + '/worker.log', encoding='utf-8', errors='replace').read().replace('\r', '')
-order_created = 'TSK:' in db
-stopped = 'stopCharging' in log
+# Заказ задачи: строка TSK, созданная после метки шага (db.txt собран с CreatedAt > S4D).
+order_created = any(line.startswith(' TSK:') for line in db.splitlines())
+# worker.log собран journalctl --since метки шага, поэтому найденная здесь строка
+# stopCharging заведомо появилась после метки, а не взята из прошлых шагов.
+stopped_count = log.count('stopCharging')
+stopped = stopped_count > 0
 verdict = 'PASS' if (order_created and stopped) else 'FAIL'
-open(results, 'a', encoding='utf-8').write('С4г зарядка 85: выдаёт после stopCharging|%s|заказ=%s stopCharging=%s\n' % (verdict, order_created, stopped))
+open(results, 'a', encoding='utf-8').write('С4г зарядка 85: выдаёт после stopCharging|%s|заказ=%s stopCharging=%s (%d)\n' % (verdict, order_created, stopped, stopped_count))
 PY
+fi
 
 say "С5. Непринятие заказа"
 wait_idle 600
