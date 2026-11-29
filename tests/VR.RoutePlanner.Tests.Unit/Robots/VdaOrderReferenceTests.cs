@@ -237,9 +237,28 @@ public sealed class VdaOrderReferenceTests
 
         // Робот дошел до дубля узла (sequenceId 2) и закончил действие: заказ закрыт.
         // Версию робот сообщает ту, что получил последней (продление могло ее поднять).
-        var version = created.Orders.Orders[order.OrderId].OrderUpdateId;
+        // Действия текущего плана (план мог быть продлен) обязаны быть в actionStates с FINISHED:
+        // без них заказ не закрывается.
+        var stored = created.Orders.Orders[order.OrderId];
+        var planActionIds = new List<string>();
+        foreach (var node in JsonNode.Parse(stored.PlanJson!)!["nodes"]!.AsArray())
+        {
+            if (node?["actions"]?.AsArray() is not { } actions)
+            {
+                continue;
+            }
+
+            planActionIds.AddRange(actions.Select(action => action!["actionId"]!.GetValue<string>()));
+        }
+
+        var version = stored.OrderUpdateId;
         var completed = await created.Service.ApplyStateAsync(
-            OrderTestData.Snapshot(order.OrderId, orderUpdateId: version, lastNodeId: slot.NodeId, lastNodeSequenceId: 2),
+            OrderTestData.Snapshot(order.OrderId, orderUpdateId: version, lastNodeId: slot.NodeId, lastNodeSequenceId: 2) with
+            {
+                ActionStates = planActionIds
+                    .Select(actionId => new RobotActionState(actionId, "pick", "FINISHED"))
+                    .ToList(),
+            },
             CancellationToken.None);
         Assert.Equal(RobotOrderStatuses.Completed, completed!.Status);
     }

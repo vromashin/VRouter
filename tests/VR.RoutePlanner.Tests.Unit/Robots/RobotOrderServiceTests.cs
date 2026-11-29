@@ -384,6 +384,77 @@ public sealed class RobotOrderStateMachineTests
     }
 
     [Fact]
+    public async Task Row6_Executing_PlanActionMissingFromState_DoesNotComplete()
+    {
+        var (service, orders, _, _) = RobotOrderServiceTests.Create();
+
+        // План заказа содержит drop на узле выгрузки, но действие еще не появилось в
+        // actionStates (робот только остановился): заказ не закрывается.
+        var order = OrderTestData.Order(
+            status: RobotOrderStatuses.Executing,
+            planJson: OrderTestData.PlanWithAction("act-drop"));
+        orders.Orders[order.OrderId] = order;
+
+        var state = OrderTestData.Snapshot(order.OrderId, lastNodeId: "wa4") with
+        {
+            ActionStates = [new RobotActionState("act-pick", "pick", "FINISHED")],
+        };
+
+        var stillExecuting = await service.ApplyStateAsync(state, CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Executing, stillExecuting!.Status);
+        Assert.Null(stillExecuting.CompletedAt);
+    }
+
+    [Fact]
+    public async Task Row6_Executing_PlanActionInitializingOrWaiting_DoesNotComplete()
+    {
+        var order = OrderTestData.Order(
+            status: RobotOrderStatuses.Executing,
+            planJson: OrderTestData.PlanWithAction("act-drop"));
+
+        foreach (var activeStatus in new[] { "INITIALIZING", "WAITING" })
+        {
+            var (service, orders, _, _) = RobotOrderServiceTests.Create();
+            orders.Orders[order.OrderId] = order;
+
+            var state = OrderTestData.Snapshot(order.OrderId, lastNodeId: "wa4") with
+            {
+                ActionStates = [new RobotActionState("act-drop", "drop", activeStatus)],
+            };
+
+            var stillExecuting = await service.ApplyStateAsync(state, CancellationToken.None);
+
+            Assert.Equal(RobotOrderStatuses.Executing, stillExecuting!.Status);
+            Assert.Null(stillExecuting.CompletedAt);
+        }
+    }
+
+    [Fact]
+    public async Task Row6_Executing_AllPlanActionsFinished_Completed()
+    {
+        var (service, orders, time, _) = RobotOrderServiceTests.Create();
+        var order = OrderTestData.Order(
+            status: RobotOrderStatuses.Executing,
+            planJson: OrderTestData.PlanWithAction("act-drop"));
+        orders.Orders[order.OrderId] = order;
+
+        var state = OrderTestData.Snapshot(order.OrderId, lastNodeId: "wa4") with
+        {
+            ActionStates =
+            [
+                new RobotActionState("act-pick", "pick", "FINISHED"),
+                new RobotActionState("act-drop", "drop", "FINISHED"),
+            ],
+        };
+
+        var completed = await service.ApplyStateAsync(state, CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Completed, completed!.Status);
+        Assert.Equal(time.Now, completed.CompletedAt);
+    }
+
+    [Fact]
     public async Task Row7_EmptyOrderId_AtTarget_ClosesOrder()
     {
         var (service, orders, time, _) = RobotOrderServiceTests.Create();

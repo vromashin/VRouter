@@ -30,6 +30,12 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <summary>Статус действия, при котором робот не готов принять новый заказ: действие ждет исполнения.</summary>
     private const string ActionStatePending = "PENDING";
 
+    /// <summary>Статус действия, при котором робот не готов принять новый заказ: действие в очереди узла.</summary>
+    private const string ActionStateWaiting = "WAITING";
+
+    /// <summary>Статус действия, при котором робот не готов принять новый заказ: действие готовится к запуску.</summary>
+    private const string ActionStateInitializing = "INITIALIZING";
+
     /// <summary>Причина отказа: робот не принял заказ переезда (<c>NO_ACCEPT</c>).</summary>
     private const string OrderNotAcceptedReason = "NO_ACCEPT";
 
@@ -676,23 +682,19 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <summary>
     /// Робот готов принять заказ: не едет и не исполняет действий. Отсутствие состояния
     /// ожиданием не считается: ждать нечего, решение принимает сервис переезда.
+    /// Ошибка <c>AGV have not FINISHED Actions</c> не проверяется: симулятор оставляет ее
+    /// в <c>state.errors</c> навсегда, и ожидание стало бы вечной блокировкой.
     /// </summary>
     /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
     /// <returns><c>true</c>, если робот готов принять заказ.</returns>
     private static bool IsReady(RobotSnapshot? snapshot) =>
         snapshot is null
-        || (!snapshot.Driving && !HasActiveActions(snapshot) && !HasUnfinishedActionsError(snapshot));
+        || (!snapshot.Driving && !HasActiveActions(snapshot));
 
     /// <summary>
-    /// Робот еще не закрыл действия предыдущего заказа: в состоянии висит ошибка
-    /// <c>AGV have not FINISHED Actions</c>, и новый заказ он отклонит.
+    /// Есть ли у робота действия в статусах <c>PENDING</c>, <c>WAITING</c>,
+    /// <c>INITIALIZING</c> или <c>RUNNING</c>.
     /// </summary>
-    /// <param name="snapshot">Последнее состояние робота.</param>
-    /// <returns><c>true</c>, если ошибка присутствует.</returns>
-    private static bool HasUnfinishedActionsError(RobotSnapshot snapshot) =>
-        snapshot.Errors.Any(error => error.Contains("not FINISHED", StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>Есть ли у робота действия в статусах <c>PENDING</c> или <c>RUNNING</c>.</summary>
     /// <param name="snapshot">Состояние робота.</param>
     /// <returns><c>true</c>, если робот еще исполняет действия.</returns>
     private static bool HasActiveActions(RobotSnapshot snapshot) =>
@@ -700,9 +702,11 @@ public sealed class RobotRelocationWorker : BackgroundService
 
     /// <summary>Действие еще исполняется либо ждет исполнения.</summary>
     /// <param name="status">Статус действия из <c>state.actionStates</c>.</param>
-    /// <returns><c>true</c> для <c>PENDING</c> и <c>RUNNING</c>.</returns>
+    /// <returns><c>true</c> для <c>PENDING</c>, <c>WAITING</c>, <c>INITIALIZING</c> и <c>RUNNING</c>.</returns>
     private static bool IsActiveAction(string? status) =>
         string.Equals(status, ActionStatePending, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateWaiting, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateInitializing, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateRunning, StringComparison.OrdinalIgnoreCase);
 
     private async Task PublishChargingCompletedAsync(

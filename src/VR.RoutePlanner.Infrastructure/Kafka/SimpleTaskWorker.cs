@@ -44,6 +44,12 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Статус действия, при котором робот считается занятым: действие ждет исполнения.</summary>
     private const string ActionStatePending = "PENDING";
 
+    /// <summary>Статус действия, при котором робот считается занятым: действие в очереди узла.</summary>
+    private const string ActionStateWaiting = "WAITING";
+
+    /// <summary>Статус действия, при котором робот считается занятым: действие готовится к запуску.</summary>
+    private const string ActionStateInitializing = "INITIALIZING";
+
     /// <summary>Статусы заказа, в которых задача считается исполняемой (О-7).</summary>
     private static readonly string[] ActiveOrderStatuses =
     [
@@ -1981,26 +1987,18 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
-    /// Робот свободен: не движется, не исполняет незавершенных действий и не держит ошибок
-    /// о незакрытых действиях. Робот выставляет <c>AGV have not FINISHED Actions</c> еще
-    /// несколько секунд после того, как действия в состоянии помечены <c>FINISHED</c>,
-    /// и до снятия этой ошибки новый заказ отклоняет.
+    /// Робот свободен: не движется и не исполняет незавершенных действий. Ошибку
+    /// <c>AGV have not FINISHED Actions</c> проверять нельзя: симулятор оставляет ее в
+    /// <c>state.errors</c> навсегда (с привязкой к отклоненному заказу) и сам не снимает,
+    /// из-за чего ожидание превратилось бы в вечную блокировку.
     /// </summary>
     /// <param name="snapshot">Последнее состояние робота.</param>
     /// <returns><c>true</c>, если публиковать заказ можно.</returns>
     private static bool IsRobotIdle(RobotSnapshot snapshot) =>
         !snapshot.Driving
-        && ActiveActionCount(snapshot) == 0
-        && !HasUnfinishedActionsError(snapshot);
+        && ActiveActionCount(snapshot) == 0;
 
-    /// <summary>Ошибка робота о незакрытых действиях предыдущего заказа.</summary>
-    /// <param name="snapshot">Последнее состояние робота.</param>
-    /// <returns><c>true</c>, если робот еще не закрыл действия.</returns>
-    private static bool HasUnfinishedActionsError(RobotSnapshot snapshot) =>
-        snapshot.Errors.Any(error =>
-            error.Contains("not FINISHED", StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>Сколько действий робота в состоянии <c>PENDING</c> или <c>RUNNING</c>.</summary>
+    /// <summary>Сколько действий робота в состоянии <c>PENDING</c>, <c>WAITING</c>, <c>INITIALIZING</c> или <c>RUNNING</c>.</summary>
     /// <param name="snapshot">Последнее состояние робота.</param>
     /// <returns>Число активных действий.</returns>
     private static int ActiveActionCount(RobotSnapshot snapshot) =>
@@ -2008,9 +2006,11 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>Действие еще исполняется либо ждет исполнения.</summary>
     /// <param name="status">Статус действия из <c>state.actionStates</c>.</param>
-    /// <returns><c>true</c> для <c>PENDING</c> и <c>RUNNING</c>.</returns>
+    /// <returns><c>true</c> для <c>PENDING</c>, <c>WAITING</c>, <c>INITIALIZING</c> и <c>RUNNING</c>.</returns>
     private static bool IsActiveAction(string? status) =>
         string.Equals(status, ActionStatePending, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateWaiting, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, ActionStateInitializing, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateRunning, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Шаг опроса состояния робота перед публикацией заказа.</summary>

@@ -459,6 +459,23 @@ public sealed class RobotRelocationWorkerTests
     }
 
     [Fact]
+    public async Task TickAsync_RobotHasInitializingAction_DoesNotCreateOrder()
+    {
+        // Действие в статусе INITIALIZING: робот уже начал drop, новый заказ не принимается.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 10,
+            actions: [("A-3", "drop", "INITIALIZING")]);
+        var log = new RecordingLogger<RobotRelocationWorker>();
+
+        await CreateWorker(harness, log: log).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Contains(log.Entries, entry => entry.Message.Contains("не готов", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task TickAsync_RobotBecameReadyDuringWait_CreatesOrder()
     {
         // Состояние обновилось, пока планировщик ждал готовности: заказ создается в том же тике.

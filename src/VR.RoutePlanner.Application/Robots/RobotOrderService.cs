@@ -784,6 +784,7 @@ public sealed class RobotOrderService
         if (status == RobotOrderStatuses.Executing
             && !snapshot.Driving
             && !HasRunningAction(snapshot)
+            && ArePlanActionsFinished(order, snapshot)
             && reachedLast
             && reachedTarget)
         {
@@ -1632,12 +1633,59 @@ public sealed class RobotOrderService
             && string.Equals(action.ActionStatus, "FINISHED", StringComparison.OrdinalIgnoreCase)) == true;
 
     /// <summary>
-    /// Робот выполняет действие: заказ не закрывается, пока действие в <c>RUNNING</c>/<c>WAITING</c>.
+    /// Робот выполняет действие: заказ не закрывается, пока действие в
+    /// <c>WAITING</c>/<c>INITIALIZING</c>/<c>RUNNING</c>.
     /// </summary>
     private static bool HasRunningAction(RobotSnapshot snapshot) =>
         snapshot.ActionStates?.Any(action =>
             string.Equals(action.ActionStatus, "RUNNING", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(action.ActionStatus, "WAITING", StringComparison.OrdinalIgnoreCase)) == true;
+            || string.Equals(action.ActionStatus, "WAITING", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(action.ActionStatus, "INITIALIZING", StringComparison.OrdinalIgnoreCase)) == true;
+
+    /// <summary>
+    /// Все действия плана заказа дошли до <c>FINISHED</c>. Действие появляется в
+    /// <c>actionStates</c> через несколько десятков миллисекунд после остановки робота,
+    /// поэтому его отсутствие означает «еще не началось», а не «выполнено»: заказ не закрывается.
+    /// В журнал пишется, каких <c>actionId</c> не хватает и в каком они статусе.
+    /// </summary>
+    private bool ArePlanActionsFinished(RobotOrder order, RobotSnapshot snapshot)
+    {
+        var planActionIds = PlanActionIds(order.PlanJson).ToList();
+        if (planActionIds.Count == 0)
+        {
+            return true;
+        }
+
+        var statuses = new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach (var action in snapshot.ActionStates ?? [])
+        {
+            statuses[action.ActionId] = action.ActionStatus;
+        }
+
+        List<string>? unfinished = null;
+        foreach (var actionId in planActionIds)
+        {
+            if (statuses.TryGetValue(actionId, out var actionStatus)
+                && string.Equals(actionStatus, "FINISHED", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            unfinished ??= [];
+            unfinished.Add($"{actionId}={(actionStatus ?? "нет в actionStates")}");
+        }
+
+        if (unfinished is null)
+        {
+            return true;
+        }
+
+        _logger.LogInformation(
+            "Заказ {OrderId}: ожидание завершения действий плана — {Actions}",
+            order.OrderId,
+            string.Join(", ", unfinished));
+        return false;
+    }
 
     /// <summary>
     /// Запоминает прогресс заказа для <c>PROGRESS_TIMEOUT</c>: таймаут считается от последнего

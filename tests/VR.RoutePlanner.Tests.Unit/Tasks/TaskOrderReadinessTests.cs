@@ -105,6 +105,60 @@ public sealed class TaskOrderReadinessTests
     }
 
     [Fact]
+    public async Task Execute_WaitingOrInitializingAction_WaitsForFinishThenPublishes()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        // Действие уже объявлено, но еще не исполняется: WAITING и INITIALIZING тоже занятость.
+        var reads = 0;
+        stand.States.Provider = serialNumber =>
+        {
+            var status = Interlocked.Increment(ref reads) switch
+            {
+                1 => "WAITING",
+                2 => "INITIALIZING",
+                _ => "FINISHED",
+            };
+            return stand.Snapshot(serialNumber) with
+            {
+                ActionStates = [new RobotActionState("act-1", "drop", status)],
+            };
+        };
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(TaskId), OrderTestData.Serial, cts.Token);
+
+        var order = await WaitOrderAsync(stand, TaskOrderId);
+        Assert.Single(stand.Publisher.Orders);
+
+        stand.States.Provider = null;
+        await CompleteAndWaitAsync(stand, order, running, cts.Token);
+    }
+
+    [Fact]
+    public async Task Execute_UnfinishedActionsErrorInState_DoesNotBlockPublication()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        // Запись «AGV have not FINISHED Actions» остается в state.errors навсегда (симулятор
+        // не снимает ее до приема нового заказа): на готовность она не влияет.
+        stand.States.Provider = serialNumber => stand.Snapshot(serialNumber) with
+        {
+            Errors = ["WARNING|AGV have not FINISHED Actions"],
+        };
+
+        var running = stand.Worker.ExecuteAsync(TaskMessage(TaskId), OrderTestData.Serial, cts.Token);
+
+        var order = await WaitOrderAsync(stand, TaskOrderId);
+        Assert.Equal(TaskOrderId, order.OrderId);
+        Assert.Single(stand.Publisher.Orders);
+
+        stand.States.Provider = null;
+        await CompleteAndWaitAsync(stand, order, running, cts.Token);
+    }
+
+    [Fact]
     public async Task Execute_SameOrderIdAlreadyHeld_DoesNotPublishTwice()
     {
         var stand = new WorkerStand();

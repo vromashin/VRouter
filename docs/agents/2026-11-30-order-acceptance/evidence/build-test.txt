@@ -1,0 +1,34 @@
+# Проверка правки по разбору приема/отклонения VDA-заказа
+
+Дата: 2026-11-30. Ветка ai/task-queue, база 49a18b9.
+
+## dotnet build VR.RoutePlanner.sln -c Release
+
+    Сборка успешно завершена.
+        Предупреждений: 0
+        Ошибок: 0
+
+## powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+
+    Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 3 ms. - VR.RoutePlanner.Tests.Load.dll (net9.0)
+    Пройден!   : не пройдено     0, пройдено    13, пропущено     0, всего    13, длительность 72 ms. - VR.RoutePlanner.Tests.Contracts.dll (net9.0)
+    Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 3 ms. - VR.RoutePlanner.Tests.Simulation.dll (net9.0)
+    Пройден!   : не пройдено     0, пройдено   576, пропущено     0, всего   576, длительность 3 s. - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+    Пройден!   : не пройдено     0, пройдено    44, пропущено     0, всего    44, длительность 28 s. - VR.RoutePlanner.Tests.Integration.dll (net9.0)
+
+## Промежуточный прогон, который вскрыл затронутый тест
+
+Первый прогон после правки: 1 падение,
+`VdaOrderReferenceTests.CreateOrder_RobotAlreadyAtWorkingTarget_PublishesStationaryOrder`,
+Expected "Completed", Actual "Executing". Тест подавал состояние без `actionStates`, то есть
+проверял ровно то поведение, которое правка убирает. Тест обновлен: действия текущего плана
+(план к этому шагу уже продлен, идентификаторы новые) передаются в `actionStates` со `FINISHED`.
+
+## Новые тесты
+
+- `RobotOrderStateMachineTests.Row6_Executing_PlanActionMissingFromState_DoesNotComplete`
+- `RobotOrderStateMachineTests.Row6_Executing_PlanActionInitializingOrWaiting_DoesNotComplete`
+- `RobotOrderStateMachineTests.Row6_Executing_AllPlanActionsFinished_Completed`
+- `TaskOrderReadinessTests.Execute_WaitingOrInitializingAction_WaitsForFinishThenPublishes`
+- `TaskOrderReadinessTests.Execute_UnfinishedActionsErrorInState_DoesNotBlockPublication`
+- `RobotRelocationWorkerTests.TickAsync_RobotHasInitializingAction_DoesNotCreateOrder`

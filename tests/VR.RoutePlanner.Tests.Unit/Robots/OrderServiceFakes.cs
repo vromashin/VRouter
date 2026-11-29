@@ -499,4 +499,43 @@ internal static class OrderTestData
 
     public static RobotOrderNode Node(string orderId, int sequence, string nodeId, bool released = true, bool reached = false) =>
         new(orderId, sequence, nodeId, released, reached, 0);
+
+    /// <summary>
+    /// План из двух узлов, на последнем (<c>wa4</c>) действие <paramref name="actionId"/>:
+    /// по нему проверяется закрытие заказа только после <c>FINISHED</c>.
+    /// </summary>
+    public static string PlanWithAction(string actionId) =>
+        JsonSerializer.Serialize(new
+        {
+            headerId = 1,
+            version = "2.1.0",
+            manufacturer = "Tuskrobots",
+            serialNumber = Serial,
+            orderId = "ORD_04331",
+            orderUpdateId = 0,
+            nodes = new object[]
+            {
+                new
+                {
+                    nodeId = "wa0",
+                    sequenceId = 0,
+                    released = true,
+                    actions = Array.Empty<object>(),
+                },
+                new
+                {
+                    nodeId = "wa4",
+                    sequenceId = 4,
+                    released = true,
+                    actions = new object[]
+                    {
+                        new { actionId, actionType = "drop", blockingType = "HARD" },
+                    },
+                },
+            },
+            edges = new object[]
+            {
+                new { edgeId = "801-e0", sequenceId = 1, released = true },
+            },
+        });
 }
