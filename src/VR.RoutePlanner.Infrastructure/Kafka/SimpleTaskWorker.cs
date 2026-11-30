@@ -1575,18 +1575,31 @@ public sealed class SimpleTaskWorker : BackgroundService
 
         try
         {
-            var actionId = await orders
-                .SendInstantActionAsync(
+            // Симулятор держит stopCharging в состоянии WAITING и новый заказ при этом
+            // отклоняет, поэтому повторно команду не шлем: она уже отправлена ранее.
+            var state = await orders.GetRobotStateAsync(serialNumber, ct).ConfigureAwait(false);
+            if (state is not null && HasPendingStopCharging(state))
+            {
+                logger.LogInformation(
+                    "Задача {TaskId}: робот {Serial} уже имеет незавершенный stopCharging, повторно не отправляем",
+                    task.TaskId,
+                    serialNumber);
+            }
+            else
+            {
+                var actionId = await orders
+                    .SendInstantActionAsync(
+                        serialNumber,
+                        ChargingNodeAction.StopActionType,
+                        Guid.NewGuid().ToString("N"),
+                        ct)
+                    .ConfigureAwait(false);
+                logger.LogInformation(
+                    "Задача {TaskId}: робот {Serial} на зарядке, отправлен stopCharging {ActionId}",
+                    task.TaskId,
                     serialNumber,
-                    ChargingNodeAction.StopActionType,
-                    Guid.NewGuid().ToString("N"),
-                    ct)
-                .ConfigureAwait(false);
-            logger.LogInformation(
-                "Задача {TaskId}: робот {Serial} на зарядке, отправлен stopCharging {ActionId}",
-                task.TaskId,
-                serialNumber,
-                actionId);
+                    actionId);
+            }
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -2031,6 +2044,18 @@ public sealed class SimpleTaskWorker : BackgroundService
         || string.Equals(status, ActionStateWaiting, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateInitializing, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateRunning, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// У робота уже есть незавершенное действие <c>stopCharging</c>. Симулятор оставляет его
+    /// в статусе <c>WAITING</c> и до завершения отклоняет новые заказы, поэтому повторная
+    /// отправка только копит незавершенные действия.
+    /// </summary>
+    /// <param name="snapshot">Состояние робота.</param>
+    /// <returns><c>true</c>, если незавершенное действие есть.</returns>
+    private static bool HasPendingStopCharging(RobotSnapshot snapshot) =>
+        snapshot.ActionStates?.Any(action =>
+            string.Equals(action.ActionType, ChargingNodeAction.StopActionType, StringComparison.OrdinalIgnoreCase)
+            && IsActiveStatus(action.ActionStatus)) ?? false;
 
     /// <summary>Шаг опроса состояния робота перед публикацией заказа.</summary>
     private TimeSpan StatePollValue
