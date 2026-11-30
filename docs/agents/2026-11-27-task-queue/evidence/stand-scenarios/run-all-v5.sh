@@ -90,7 +90,8 @@ robot_node() {
 \pset pager off
 select "LastNodeId" from "Agvs" where "SerialNumber" = '98001';
 SQL
-  echo valex024771 | $S -u postgres psql -d rms -f /tmp/node.sql 2>/dev/null | tr -d ' \n'
+  echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/node.sql 2>/dev/null \
+    | grep -v 'Pager usage' | tr -d ' \n'
 }
 
 # Состояние робота одной строкой: "CurrentOrderId|Driving" (Driving: true/false).
@@ -100,7 +101,8 @@ robot_state() {
 \pset pager off
 select coalesce("CurrentOrderId", ''), "Driving"::text from "Agvs" where "SerialNumber" = '98001';
 SQL
-  echo valex024771 | $S -u postgres psql -d rms -f /tmp/rstate.sql 2>/dev/null | tr -d ' \n'
+  echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/rstate.sql 2>/dev/null \
+    | grep -v 'Pager usage' | tr -d ' \n'
 }
 
 robot_battery() {
@@ -109,7 +111,8 @@ robot_battery() {
 \pset pager off
 select "BatteryCharge" from "Agvs" where "SerialNumber" = '98001';
 SQL
-  echo valex024771 | $S -u postgres psql -d rms -f /tmp/rbatt.sql 2>/dev/null | tr -d ' \n'
+  echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/rbatt.sql 2>/dev/null \
+    | grep -v 'Pager usage' | tr -d ' \n'
 }
 
 # Ожидание факта: команда-предикат должна вернуть 0. Предел и шаг обязательны,
@@ -169,7 +172,7 @@ select count(*) from "vrt_RobotOrder"
 where left("OrderId", 4) = 'ORD_' and "TargetNodeId" = '$node'
   and "Status" in ('Sent', 'Accepted', 'Executing');
 SQL
-  count=$(echo valex024771 | $S -u postgres psql -d rms -f /tmp/reloc.sql 2>/dev/null | tr -d ' \n')
+  count=$(echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/reloc.sql 2>/dev/null | grep -v 'Pager usage' | tr -d ' \n')
   [ "${count:-0}" -ge 1 ] 2>/dev/null
 }
 
@@ -182,7 +185,7 @@ task_order_count() {
 select count(*) from "vrt_RobotOrder"
 where "OrderId" like 'TSK:%' and "CreatedAt" > '$since';
 SQL
-  count=$(echo valex024771 | $S -u postgres psql -d rms -f /tmp/tcount.sql 2>/dev/null | tr -d ' \n')
+  count=$(echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/tcount.sql 2>/dev/null | grep -v 'Pager usage' | tr -d ' \n')
   echo "${count:-0}"
 }
 
@@ -195,7 +198,7 @@ task_order_failed_count() {
 select count(*) from "vrt_RobotOrder"
 where "OrderId" like 'TSK:%' and "CreatedAt" > '$since' and "Status" = 'Failed';
 SQL
-  count=$(echo valex024771 | $S -u postgres psql -d rms -f /tmp/tfailed.sql 2>/dev/null | tr -d ' \n')
+  count=$(echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/tfailed.sql 2>/dev/null | grep -v 'Pager usage' | tr -d ' \n')
   echo "${count:-0}"
 }
 
@@ -208,7 +211,7 @@ task_order_epoch() {
 select coalesce(extract(epoch from min("CreatedAt"))::bigint, 0) from "vrt_RobotOrder"
 where "OrderId" like 'TSK:%' and "CreatedAt" > '$since';
 SQL
-  value=$(echo valex024771 | $S -u postgres psql -d rms -f /tmp/tepoch.sql 2>/dev/null | tr -d ' \n')
+  value=$(echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/tepoch.sql 2>/dev/null | grep -v 'Pager usage' | tr -d ' \n')
   echo "${value:-0}"
 }
 
@@ -418,7 +421,26 @@ s3_busy() {
     *) return 1 ;;
   esac
   [ "$drv" = "true" ] && return 0
+  # Заказ задачи уже выдан и активен (Sent/Accepted/Executing) — робот занят,
+  # даже если в момент опроса не движется (например, выполняет действие на узле).
+  local status
+  status=$(order_status "$cur")
+  case "$status" in
+    Sent|Accepted|Executing) return 0 ;;
+  esac
   [ "$(task_in_queue "${S3_ID:-}")" = "no" ]
+}
+
+# Статус заказа по его orderId (пусто, если заказа нет).
+order_status() {
+  local id="$1"
+  [ -z "$id" ] && { echo ''; return; }
+  cat > /tmp/ostat.sql <<SQL
+\pset pager off
+select "Status" from "vrt_RobotOrder" where "OrderId" = '$id';
+SQL
+  echo valex024771 | $S -u postgres psql -tA -P pager=off -d rms -f /tmp/ostat.sql 2>/dev/null \
+    | grep -v 'Pager usage' | tr -d ' \n'
 }
 
 # С4б: задача ждёт в очереди и заказа TSK нет, либо робот уже переезжает на ch1.
