@@ -664,7 +664,7 @@ if charge_robot "$ST/s4c"; then
   S4C=$(now_stamp)
   task s4c.chg60 0 false wo-2-3 wo-1-6
   # Вместо sleep 60 ждём факт: задача в очереди, заказа TSK нет. Предел 90 с, шаг 5 с.
-  wait_until 90 5 "задача ждёт на ch1 без заказа TSK" s4c_reached
+  wait_until 35 5 "задача ждёт на ch1 без заказа TSK" s4c_reached
   mkdir -p "$ST/s4c"
   queue_dump "$ST/s4c"
   db_dump "$ST/s4c" "$S4C"
@@ -700,7 +700,7 @@ if wait_node ch1 240; then
   S4D=$(now_stamp)
   battery 85
   # Ждём оба факта: заказ TSK за шаг и строку stopCharging после метки шага. Предел 120 с, шаг 5 с.
-  wait_until 120 5 "заказ TSK и stopCharging после метки шага" s4d_reached
+  wait_until 60 5 "заказ TSK и stopCharging после метки шага" s4d_reached
   STOP_EPOCH=$(log_first_epoch "$S4D" stopCharging)
   ORDER_EPOCH=$(task_order_epoch "$S4D")
   mkdir -p "$ST/s4d"
