@@ -698,12 +698,30 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="snapshot">Состояние робота.</param>
     /// <returns><c>true</c>, если робот еще исполняет действия.</returns>
     private static bool HasActiveActions(RobotSnapshot snapshot) =>
-        snapshot.ActionStates?.Any(action => IsActiveAction(action.ActionStatus)) ?? false;
+        snapshot.ActionStates?.Any(IsActiveAction) ?? false;
 
-    /// <summary>Действие еще исполняется либо ждет исполнения.</summary>
+    /// <summary>
+    /// Действие держит робота. Служебные действия сервиса (зарядка, позиционирование, отмена)
+    /// занятостью не считаются: симулятор держит их активными после завершения команды.
+    /// </summary>
+    /// <param name="action">Действие из <c>state.actionStates</c>.</param>
+    /// <returns><c>true</c>, если действие занято и не служебное.</returns>
+    private static bool IsActiveAction(RobotActionState action) =>
+        !IsServiceAction(action.ActionType) && IsActiveStatus(action.ActionStatus);
+
+    /// <summary>Служебное действие сервиса, а не работа с грузом или движение.</summary>
+    /// <param name="type">Тип действия из <c>state.actionStates</c>.</param>
+    /// <returns><c>true</c> для зарядки, позиционирования и отмены.</returns>
+    private static bool IsServiceAction(string? type) =>
+        string.Equals(type, "startCharging", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(type, "stopCharging", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(type, "initPosition", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(type, "cancelOrder", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Статус действия означает, что оно еще не завершено.</summary>
     /// <param name="status">Статус действия из <c>state.actionStates</c>.</param>
     /// <returns><c>true</c> для <c>PENDING</c>, <c>WAITING</c>, <c>INITIALIZING</c> и <c>RUNNING</c>.</returns>
-    private static bool IsActiveAction(string? status) =>
+    private static bool IsActiveStatus(string? status) =>
         string.Equals(status, ActionStatePending, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateWaiting, StringComparison.OrdinalIgnoreCase)
         || string.Equals(status, ActionStateInitializing, StringComparison.OrdinalIgnoreCase)
