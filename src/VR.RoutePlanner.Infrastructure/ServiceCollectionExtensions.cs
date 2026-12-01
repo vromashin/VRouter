@@ -141,6 +141,13 @@ public static class ServiceCollectionExtensions
             new EdgeCostCalculator(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Cost),
             provider.GetRequiredService<IOptions<ReservationOptions>>().Value));
         services.TryAddSingleton<SegmentRoutePlanner>();
+
+        // Этап 4 шаг 3: участки маршрута, их хранилище и планирование заказа с безопасными
+        // интервалами. SegmentOrderPlanner - единственное место, где маршрут A* превращается
+        // в времена ресурсов для окон резервов и для vrt_RouteSegment.
+        services.TryAddSingleton<IRouteSegmentRepository, RouteSegmentRepository>();
+        services.TryAddSingleton<SegmentManager>();
+        services.TryAddSingleton<SegmentOrderPlanner>();
         services.AddSingleton<MqttRobotStateReader>();
         services.AddSingleton<IRobotVisualizationReader>(
             provider => provider.GetRequiredService<MqttRobotStateReader>());

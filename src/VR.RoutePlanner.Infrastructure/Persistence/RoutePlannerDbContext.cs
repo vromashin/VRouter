@@ -55,6 +55,9 @@ public sealed class RoutePlannerDbContext : DbContext
     /// <summary>История переходов статусов резервов.</summary>
     public DbSet<ReservationHistoryRecord> ReservationHistory => Set<ReservationHistoryRecord>();
 
+    /// <summary>Участки маршрута в выдаче движения участками.</summary>
+    public DbSet<RouteSegmentRecord> RouteSegments => Set<RouteSegmentRecord>();
+
     /// <summary>Строки карт склада (только чтение).</summary>
     public DbSet<RmsMapRecord> Maps => Set<RmsMapRecord>();
 
@@ -163,10 +166,33 @@ public sealed class RoutePlannerDbContext : DbContext
                 .HasDatabaseName("IX_vrt_Reservation_EndTime");
         });
 
+        modelBuilder.Entity<RouteSegmentRecord>(builder =>
+        {
+            builder.ToTable("vrt_RouteSegment", "public");
+            builder.HasKey(record => record.Id);
+            builder.Property(record => record.OrderId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.RobotId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.IdempotencyKey).HasMaxLength(128).IsRequired();
+            builder.Property(record => record.Status).HasColumnType("smallint");
+            builder.Property(record => record.PlannedAt).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.StartedAt).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.CompletedAt).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.CreatedAt).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.UpdatedAt).HasColumnType("timestamp with time zone");
+
+            // Имена индексов совпадают с миграцией этапа 4: их сверяет ModelSchemaTests.
+            builder.HasIndex(record => record.IdempotencyKey)
+                .IsUnique()
+                .HasDatabaseName("UQ_vrt_RouteSegment_IdempotencyKey");
+            builder.HasIndex(record => new { record.RobotId, record.Status })
+                .HasDatabaseName("IX_vrt_RouteSegment_Robot_Status");
+            builder.HasIndex(record => new { record.OrderId, record.Sequence })
+                .HasDatabaseName("IX_vrt_RouteSegment_Order_Sequence");
+        });
+
         modelBuilder.Entity<ReservationHistoryRecord>(builder =>
         {
-            builder.ToTable("vrt_ReservationHistory", "public");
-            builder.HasKey(record => record.Id);
+            builder.ToTable("vrt_ReservationHistory", "public");            builder.HasKey(record => record.Id);
             builder.Property(record => record.ReservationId).HasColumnType("uuid");
             builder.Property(record => record.RobotId).HasMaxLength(64).IsRequired();
             builder.Property(record => record.ResourceId).HasColumnType("uuid");

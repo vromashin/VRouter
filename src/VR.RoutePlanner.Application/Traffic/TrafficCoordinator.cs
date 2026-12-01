@@ -71,7 +71,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     public async Task<TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
-        CancellationToken ct)
+        CancellationToken ct,
+        RouteTimeline? timeline = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -81,7 +82,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             return TrafficReservationResult.NoResource(snapshot.MapId);
         }
 
-        var windows = BuildWindows(value.Horizon, value.Map, snapshot, _time.GetUtcNow());
+        var windows = BuildWindows(value.Horizon, value.Map, snapshot, _time.GetUtcNow(), timeline);
         if (windows.Count == 0)
         {
             return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -182,12 +183,14 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="map">Разрешение ресурсов карты: версия карты для расчета.</param>
     /// <param name="snapshot">Снимок робота: ключ расчета и заказ.</param>
     /// <param name="now">Текущий момент: начало горизонта.</param>
+    /// <param name="timeline">Времена ресурсов, посчитанные при выдаче заказа; <c>null</c> - взять из кэша.</param>
     /// <returns>Окна в порядке вставки.</returns>
     private IReadOnlyList<ReservationWindow> BuildWindows(
         TrafficHorizon horizon,
         ITrafficResourceMap map,
         RobotSnapshot snapshot,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        RouteTimeline? timeline)
     {
         ArgumentNullException.ThrowIfNull(horizon);
         ArgumentNullException.ThrowIfNull(map);
@@ -198,18 +201,43 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             return [];
         }
 
-        if (_segments.Value.Enabled
-            && _timelineCache.TryGet(snapshot.SerialNumber, out var cached)
-            && cached.MapVersionId == map.MapVersionId
-            && string.Equals(cached.OrderId, OrderId(snapshot), StringComparison.Ordinal))
+        if (!_segments.Value.Enabled)
         {
-            var timed = BuildTimedWindows(horizon, cached.Timeline, now);
-            if (timed.Count > 0)
+            return HorizonWindows(horizon, now);
+        }
+
+        // Приоритет у расчета, переданного вызывающим: при выдаче заказа в state еще старый
+        // orderId, поэтому ключ заказа в кэше с ним не совпадает.
+        var timed = timeline ?? CachedTimeline(snapshot, map);
+        if (timed is not null)
+        {
+            var windows = BuildTimedWindows(horizon, timed, now);
+            if (windows.Count > 0)
             {
-                return timed;
+                return windows;
             }
         }
 
+        return HorizonWindows(horizon, now);
+    }
+
+    /// <summary>Расчет времен робота из кэша, если он относится к этой карте и этому заказу.</summary>
+    /// <param name="snapshot">Снимок робота: ключ расчета и заказ.</param>
+    /// <param name="map">Разрешение ресурсов карты.</param>
+    /// <returns>Времена ресурсов либо <c>null</c>, если расчета нет.</returns>
+    private RouteTimeline? CachedTimeline(RobotSnapshot snapshot, ITrafficResourceMap map) =>
+        _timelineCache.TryGet(snapshot.SerialNumber, out var cached)
+            && cached.MapVersionId == map.MapVersionId
+            && string.Equals(cached.OrderId, OrderId(snapshot), StringComparison.Ordinal)
+            ? cached.Timeline
+            : null;
+
+    /// <summary>Окна всего горизонта одним интервалом: прежний путь без расчета времен.</summary>
+    /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
+    /// <param name="now">Текущий момент: начало горизонта.</param>
+    /// <returns>Окна в порядке вставки.</returns>
+    private IReadOnlyList<ReservationWindow> HorizonWindows(TrafficHorizon horizon, DateTimeOffset now)
+    {
         var seconds = _options.Value.ReservationHorizonSeconds;
         var departure = now.AddSeconds(seconds > 0 ? seconds : 1);
         var sources = horizon.Entries

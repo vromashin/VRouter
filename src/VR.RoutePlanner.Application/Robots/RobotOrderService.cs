@@ -75,6 +75,11 @@ public sealed class RobotOrderService
     private readonly IRobotOrderRepository _orders;
     private readonly IRobotStateReader _states;
     private readonly ITrafficCoordinator _traffic;
+
+    /// <summary>
+    /// Планирование с безопасными интервалами: <c>null</c>, если этап 4 выключен или не подключен.
+    /// </summary>
+    private readonly SegmentOrderPlanner? _segments;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotOrderService> _logger;
@@ -114,6 +119,10 @@ public sealed class RobotOrderService
     /// <param name="simulatorReset">
     /// Не используется: сброс симулятора убран из потока заказа. Оставлен для совместимости вызовов.
     /// </param>
+    /// <param name="segments">
+    /// Планирование с безопасными интервалами (этап 4); <c>null</c> — только прежний путь.
+    /// Подключается, когда <c>Routing:Segments:Enabled</c>.
+    /// </param>
     public RobotOrderService(
         IPathPlanner planner,
         IVdaOrderComposer composer,
@@ -127,7 +136,8 @@ public sealed class RobotOrderService
         TimeProvider time,
         ILogger<RobotOrderService> logger,
         ITrafficCoordinator traffic,
-        ISimulatorResetService? simulatorReset = null)
+        ISimulatorResetService? simulatorReset = null,
+        SegmentOrderPlanner? segments = null)
     {
         _ = simulatorReset;
         ArgumentNullException.ThrowIfNull(planner);
@@ -155,6 +165,7 @@ public sealed class RobotOrderService
         _options = options;
         _time = time;
         _logger = logger;
+        _segments = segments;
     }
 
     /// <summary>
@@ -408,10 +419,29 @@ public sealed class RobotOrderService
                 SliceNodeCount = chunk.NodeCount,
             });
 
+        // Этап 4: времена ресурсов маршрута и сверка их окон с активными резервами. При
+        // Routing:Segments:Enabled окна резервов берутся по каждому ресурсу, а не одним
+        // интервалом на весь горизонт. Blocked: заказ не публикуется, причина и ресурс в журнал,
+        // диспетчер задач обрабатывает этот конфликт как CAPACITY_BLOCKED.
+        var segmentPlan = await PlanSegmentsAsync(
+                mapId,
+                serialNumber,
+                orderId,
+                plan.Route,
+                graph,
+                hasLoad,
+                now,
+                ct)
+            .ConfigureAwait(false);
+
         // Трафик влияет только на выдачу заказа: горизонт нового плана резервируется атомарно,
         // при занятом коридоре заказ не публикуется и не сохраняется (409 TRAFFIC_BLOCKED).
         var traffic = await _traffic
-            .TryReserveForOrderAsync(TrafficSnapshot(serialNumber, mapId, snapshot, now), planJson, ct)
+            .TryReserveForOrderAsync(
+                TrafficSnapshot(serialNumber, mapId, snapshot, now),
+                planJson,
+                ct,
+                segmentPlan.Timeline)
             .ConfigureAwait(false);
 
         if (!traffic.Accepted && traffic.ReasonCode == TrafficReservationResult.ReasonBlocked)
@@ -459,6 +489,76 @@ public sealed class RobotOrderService
             plan.Route.TotalLengthMeters);
 
         return order;
+    }
+
+    /// <summary>
+    /// Планирует заказ с безопасными интервалами: времена ресурсов маршрута и сверка их окон
+    /// с активными резервами. При выключенном <c>Routing:Segments:Enabled</c> или отсутствии
+    /// планировщика возвращается пропуск расчета, и окна резервов считаются прежним путем.
+    /// </summary>
+    /// <param name="mapId">Карта из сообщения робота.</param>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="orderId">Идентификатор создаваемого заказа.</param>
+    /// <param name="route">Маршрут планера A*.</param>
+    /// <param name="graph">Граф карты: коды узлов и ребер.</param>
+    /// <param name="hasLoad">Робот везет груз.</param>
+    /// <param name="start">Время старта движения, UTC.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Времена ресурсов либо отказ <c>Blocked</c>.</returns>
+    /// <exception cref="OrderRejectedException">Маршрут заблокирован чужим резервом.</exception>
+    private async Task<SegmentOrderPlanningResult> PlanSegmentsAsync(
+        string mapId,
+        string serialNumber,
+        string orderId,
+        PlannedRoute route,
+        WarehouseGraph graph,
+        bool hasLoad,
+        DateTimeOffset start,
+        CancellationToken ct)
+    {
+        if (_segments is null || !_options.Value.Segments.Enabled)
+        {
+            return SegmentOrderPlanningResult.Skipped();
+        }
+
+        var planned = await _segments
+            .PlanAsync(
+                new SegmentOrderPlanningRequest(
+                    serialNumber,
+                    mapId,
+                    orderId,
+                    start,
+                    hasLoad,
+                    route,
+                    graph),
+                ct)
+            .ConfigureAwait(false);
+
+        if (planned.IsBlocked)
+        {
+            _logger.LogWarning(
+                "Заказ {OrderId} робота {Serial}: заказ не выдан, ресурс {Resource} занят роботом {Owner}",
+                orderId,
+                serialNumber,
+                planned.BlockedResourceCode,
+                planned.BlockedByRobotId);
+
+            throw new OrderRejectedException(
+                TrafficReservationResult.ReasonBlocked,
+                $"Коридор занят роботом {planned.BlockedByRobotId}: ресурс {planned.BlockedResourceCode}.");
+        }
+
+        if (planned.HasTimeline)
+        {
+            _logger.LogInformation(
+                "Заказ {OrderId} робота {Serial}: времена ресурсов посчитаны ({Resources} шт., до {Finish:O})",
+                orderId,
+                serialNumber,
+                planned.Timeline!.Entries.Count,
+                planned.Timeline.Finish);
+        }
+
+        return planned;
     }
 
     /// <summary>

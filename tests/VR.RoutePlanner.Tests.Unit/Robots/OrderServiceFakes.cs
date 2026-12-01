@@ -349,6 +349,9 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
 {
     public List<(string Serial, string? PlanJson)> Reservations { get; } = [];
 
+    /// <summary>Времена ресурсов, переданные при выдаче заказа (этап 4, шаг 3).</summary>
+    public List<Application.Traffic.RouteTimeline?> Timelines { get; } = [];
+
     public List<(string Serial, string? PlanJson)> States { get; } = [];
 
     public List<string> Releases { get; } = [];
@@ -371,9 +374,11 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
     public Task<Application.Traffic.TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
-        CancellationToken ct)
+        CancellationToken ct,
+        Application.Traffic.RouteTimeline? timeline = null)
     {
         Reservations.Add((snapshot.SerialNumber, planJson));
+        Timelines.Add(timeline);
 
         if (Blocked.TryGetValue(snapshot.SerialNumber, out var blocked))
         {

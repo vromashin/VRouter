@@ -57,6 +57,12 @@ public sealed class TaskQueueRegistrationTests
                 [$"ConnectionStrings:{ServiceCollectionExtensions.ConnectionStringName}"] =
                     "Host=127.0.0.1;Port=1;Database=rms_none;Username=none;Password=none",
                 ["Routing:TaskQueue:MaxQueueLength"] = "200",
+                // Граф заказов этапа 4 резолвит SegmentOrderPlanner, а тот читает параметры Routing:
+                // без валидного профиля IOptions<RoutePlannerOptions>.Value падает на проверке.
+                ["Routing:DefaultAgvProfile"] = "test-profile",
+                ["Routing:AgvProfiles:test-profile:WidthMeters"] = "0.5",
+                ["Routing:AgvProfiles:test-profile:LengthMeters"] = "1.0",
+                ["Routing:AgvProfiles:test-profile:HeightMeters"] = "0.3",
             })
             .Build();
 

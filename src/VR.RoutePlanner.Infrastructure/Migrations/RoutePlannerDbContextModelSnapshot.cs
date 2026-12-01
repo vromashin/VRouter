@@ -555,6 +555,69 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                     b.ToTable("vrt_TrafficResourceNode", "public");
                 });
 
+            modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.RouteSegmentRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("FirstNodeSequenceId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("IdempotencyKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("LastNodeSequenceId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OrderId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("PlannedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RobotId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int>("Sequence")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short>("Status")
+                        .HasColumnType("smallint");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("IdempotencyKey")
+                        .IsUnique()
+                        .HasDatabaseName("UQ_vrt_RouteSegment_IdempotencyKey");
+
+                    b.HasIndex("OrderId", "Sequence")
+                        .HasDatabaseName("IX_vrt_RouteSegment_Order_Sequence");
+
+                    b.HasIndex("RobotId", "Status")
+                        .HasDatabaseName("IX_vrt_RouteSegment_Robot_Status");
+
+                    b.ToTable("vrt_RouteSegment", "public");
+                });
+
             modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.TrafficResourceRecord", b =>
                 {
                     b.Property<Guid>("Id")
