@@ -141,8 +141,77 @@ public sealed class TrafficCoordinatorTests
         Assert.Empty(engine.Rows);
     }
 
+    [Fact]
+    public async Task TryReserveForOrder_WhenSegmentsDisabled_KeepsSingleWindowPerResource()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var cache = new SegmentTimelineCache();
+        var (legacy, legacyEngine, _) = Create(map);
+        await legacy.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        var resources = Assert.Single(legacyEngine.Requests).Windows
+            .Select(window => window.ResourceId)
+            .ToList();
+        cache.Store(TimedEntry(resources));
+
+        var (coordinator, engine, _) = Create(map, new SegmentOptions { Enabled = false }, cache);
+        var result = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+
+        // Выключатель снят: расчет времени не используется, окно прежнее - одно на весь горизонт.
+        Assert.All(request.Windows, window =>
+        {
+            Assert.Equal(Start.AddSeconds(-2), window.StartTime);
+            Assert.Equal(Start.AddSeconds(32), window.EndTime);
+        });
+    }
+
+    [Fact]
+    public async Task TryReserveForOrder_WhenSegmentsEnabled_UsesTimedWindowsPerResource()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var cache = new SegmentTimelineCache();
+        var (legacy, legacyEngine, _) = Create(map);
+        await legacy.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        var resources = Assert.Single(legacyEngine.Requests).Windows
+            .Select(window => window.ResourceId)
+            .ToList();
+        var entry = TimedEntry(resources);
+        cache.Store(entry);
+
+        var (coordinator, engine, _) = Create(map, new SegmentOptions { Enabled = true }, cache);
+        var result = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+
+        // Выключатель включен: окна берутся по ресурсам из расчета, а не одним интервалом.
+        Assert.Equal(resources.Count, request.Windows.Count);
+        foreach (var timed in entry.Timeline.Entries)
+        {
+            var window = request.Windows.Single(item => item.ResourceId == timed.ResourceId);
+            Assert.Equal(timed.WindowStart, window.StartTime);
+            Assert.Equal(timed.WindowEnd, window.EndTime);
+        }
+    }
+
     private static (TrafficCoordinator Coordinator, FakeReservationEngine Engine, TestTimeProvider Time)
-        Create(ITrafficResourceMap? map)
+        Create(ITrafficResourceMap? map, SegmentOptions? segments = null, ISegmentTimelineCache? cache = null)
     {
         var options = new FixedOptions<RoutePlannerOptions>(TrafficFixtures.Options());
         var engine = new FakeReservationEngine();
@@ -152,10 +221,39 @@ public sealed class TrafficCoordinatorTests
             engine,
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
+            new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),
+            cache ?? new SegmentTimelineCache(),
             time,
             NullLogger<TrafficCoordinator>.Instance);
 
         return (coordinator, engine, time);
+    }
+
+    /// <summary>
+    /// Расчет с временами по ресурсам: окна начинаются через 5 секунд после старта теста
+    /// и идут по секунде на ресурс, чтобы отличаться от окна горизонта.
+    /// </summary>
+    private static SegmentTimelineEntry TimedEntry(IReadOnlyList<Guid> resources)
+    {
+        var start = Start.AddSeconds(5);
+        var entries = resources
+            .Select((resourceId, index) => new RouteResourceTime(
+                resourceId,
+                $"r{index}",
+                IsNode: true,
+                start.AddSeconds(index),
+                start.AddSeconds(index + 1),
+                start.AddSeconds(index),
+                start.AddSeconds(index + 1),
+                WaitPoint: null))
+            .ToList();
+
+        return new SegmentTimelineEntry(
+            "98001",
+            "ORD_04331",
+            TrafficFixtures.MapVersionId,
+            new RouteTimeline(entries, start, start.AddSeconds(resources.Count), resources.Count),
+            Start);
     }
 
     private static FakeTrafficResourceMap Map(int nodeCount, int edgeCount)

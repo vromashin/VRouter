@@ -55,6 +55,7 @@ internal sealed class FakeReservationEngine : IReservationEngine
             _rows.Add(new Row(
                 request.RobotId,
                 request.OrderId,
+                request.MapVersionId,
                 window.ResourceId,
                 window.StartTime,
                 window.EndTime));
@@ -62,6 +63,27 @@ internal sealed class FakeReservationEngine : IReservationEngine
 
         Accepted.Add(true);
         return Task.FromResult(ReservationResult.Reserved());
+    }
+
+    public Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(ActiveReservationQuery query, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var resources = new HashSet<Guid>(query.ResourceIds);
+
+        var found = _rows
+            .Where(row => row.MapVersionId == query.MapVersionId
+                && resources.Contains(row.ResourceId)
+                && query.Overlaps(row.StartTime, row.EndTime))
+            .Select(row => new ActiveReservation(
+                row.ResourceId,
+                row.RobotId,
+                ReservationStatus.Reserved,
+                row.StartTime,
+                row.EndTime))
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<ActiveReservation>>(found);
     }
 
     public Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct)
@@ -92,6 +114,7 @@ internal sealed class FakeReservationEngine : IReservationEngine
     private sealed record Row(
         string RobotId,
         string OrderId,
+        Guid MapVersionId,
         Guid ResourceId,
         DateTimeOffset StartTime,
         DateTimeOffset EndTime);

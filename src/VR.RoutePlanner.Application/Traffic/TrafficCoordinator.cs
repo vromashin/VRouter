@@ -22,6 +22,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private readonly IReservationEngine _engine;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly IOptions<ReservationOptions> _reservation;
+    private readonly IOptions<SegmentOptions> _segments;
+    private readonly ISegmentTimelineCache _timelineCache;
     private readonly TimeProvider _time;
     private readonly ILogger<TrafficCoordinator> _logger;
 
@@ -32,6 +34,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="engine">Движок резервов на PostgreSQL.</param>
     /// <param name="options">Параметры <c>Routing</c>.</param>
     /// <param name="reservation">Параметры <c>Routing:Reservation</c>.</param>
+    /// <param name="segments">Параметры <c>Routing:Segments</c>: выключатель посчитанных окон.</param>
+    /// <param name="timelineCache">Посчитанные времена маршрута по роботу.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
     public TrafficCoordinator(
@@ -39,6 +43,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         IReservationEngine engine,
         IOptions<RoutePlannerOptions> options,
         IOptions<ReservationOptions> reservation,
+        IOptions<SegmentOptions> segments,
+        ISegmentTimelineCache timelineCache,
         TimeProvider time,
         ILogger<TrafficCoordinator> logger)
     {
@@ -46,6 +52,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(reservation);
+        ArgumentNullException.ThrowIfNull(segments);
+        ArgumentNullException.ThrowIfNull(timelineCache);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -53,6 +61,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         _engine = engine;
         _options = options;
         _reservation = reservation;
+        _segments = segments;
+        _timelineCache = timelineCache;
         _time = time;
         _logger = logger;
     }
@@ -71,7 +81,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             return TrafficReservationResult.NoResource(snapshot.MapId);
         }
 
-        var windows = BuildWindows(value.Horizon, _time.GetUtcNow());
+        var windows = BuildWindows(value.Horizon, value.Map, snapshot, _time.GetUtcNow());
         if (windows.Count == 0)
         {
             return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -163,17 +173,41 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// прибытия на ресурс нет: окно считается по существующему горизонту - весь горизонт от
     /// текущего момента, длиной <c>Routing:ReservationHorizonSeconds</c>, плюс запас
     /// <c>Routing:Reservation:HeadwaySeconds</c> до и после окна.
+    ///
+    /// При включенном <c>Routing:Segments:Enabled</c> и наличии расчета
+    /// (<see cref="SegmentRoutePlanner"/> и <see cref="ISegmentTimelineCache"/>) окна берутся
+    /// по каждому ресурсу из <see cref="RouteTimeline"/>, а не одним интервалом на весь горизонт.
     /// </summary>
     /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
+    /// <param name="map">Разрешение ресурсов карты: версия карты для расчета.</param>
+    /// <param name="snapshot">Снимок робота: ключ расчета и заказ.</param>
     /// <param name="now">Текущий момент: начало горизонта.</param>
     /// <returns>Окна в порядке вставки.</returns>
-    private IReadOnlyList<ReservationWindow> BuildWindows(TrafficHorizon horizon, DateTimeOffset now)
+    private IReadOnlyList<ReservationWindow> BuildWindows(
+        TrafficHorizon horizon,
+        ITrafficResourceMap map,
+        RobotSnapshot snapshot,
+        DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(horizon);
+        ArgumentNullException.ThrowIfNull(map);
+        ArgumentNullException.ThrowIfNull(snapshot);
 
         if (horizon.Entries.Count == 0)
         {
             return [];
+        }
+
+        if (_segments.Value.Enabled
+            && _timelineCache.TryGet(snapshot.SerialNumber, out var cached)
+            && cached.MapVersionId == map.MapVersionId
+            && string.Equals(cached.OrderId, OrderId(snapshot), StringComparison.Ordinal))
+        {
+            var timed = BuildTimedWindows(horizon, cached.Timeline, now);
+            if (timed.Count > 0)
+            {
+                return timed;
+            }
         }
 
         var seconds = _options.Value.ReservationHorizonSeconds;
@@ -182,6 +216,32 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             .Select(entry => new ReservationWindowSource(entry.ResourceId, now, departure));
 
         return ReservationWindows.Build(sources, _reservation.Value.HeadwaySeconds);
+    }
+
+    /// <summary>
+    /// Окна по посчитанным временам: по одному интервалу на ресурс, только для ресурсов горизонта
+    /// и только те, что ещё не закончились.
+    /// </summary>
+    /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
+    /// <param name="timeline">Времена ресурсов маршрута.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <returns>Окна в порядке вставки; пустой список, если ресурсы расчета кончились.</returns>
+    private static IReadOnlyList<ReservationWindow> BuildTimedWindows(
+        TrafficHorizon horizon,
+        RouteTimeline timeline,
+        DateTimeOffset now)
+    {
+        var resources = new HashSet<Guid>(horizon.Entries.Select(entry => entry.ResourceId));
+
+        var windows = timeline.Entries
+            .Where(entry => entry.ResourceId != Guid.Empty
+                && resources.Contains(entry.ResourceId)
+                && entry.WindowEnd > now
+                && entry.WindowEnd > entry.WindowStart)
+            .Select(entry => new ReservationWindow(entry.ResourceId, entry.WindowStart, entry.WindowEnd))
+            .ToList();
+
+        return ReservationWindows.Sort(windows);
     }
 
     /// <summary>

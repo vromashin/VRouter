@@ -134,6 +134,55 @@ public sealed class ReservationEngine : IReservationEngine
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(
+        ActiveReservationQuery query,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        if (!query.HasResources)
+        {
+            return [];
+        }
+
+        var ids = query.ResourceIds.ToList();
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        // Отбор по карте, ресурсам и статусу идет в SQL; сравнение времени - в памяти,
+        // как в SweepExpiredAsync: SQLite не транслирует сравнение DateTimeOffset.
+        var rows = await context.Reservations
+            .AsNoTracking()
+            .Where(row => row.MapVersionId == query.MapVersionId
+                && ids.Contains(row.ResourceId)
+                && (row.Status == (short)ReservationStatus.Reserved
+                    || row.Status == (short)ReservationStatus.Occupied))
+            .Select(row => new
+            {
+                row.ResourceId,
+                row.RobotId,
+                row.Status,
+                row.StartTime,
+                row.EndTime,
+            })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        return rows
+            .Where(row => query.Overlaps(row.StartTime, row.EndTime))
+            .Select(row => new ActiveReservation(
+                row.ResourceId,
+                row.RobotId,
+                (ReservationStatus)row.Status,
+                row.StartTime,
+                row.EndTime))
+            .OrderBy(reservation => reservation.ResourceId)
+            .ThenBy(reservation => reservation.StartTime)
+            .ThenBy(reservation => reservation.RobotId, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public async Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);

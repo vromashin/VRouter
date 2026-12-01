@@ -8,9 +8,14 @@ namespace VR.RoutePlanner.Application.Planning;
 /// <param name="FromNodeId">Внутренний ключ узла старта.</param>
 /// <param name="ToNodeId">Внутренний ключ узла цели.</param>
 /// <param name="HasLoad">Робот перевозит груз: скорость умножается на <c>LoadSpeedFactor</c>.</param>
+/// <param name="ExcludedResourceIds">
+/// Ресурсы трафика, которых в маршруте быть не должно: обход занятых ресурсов этапа 4.
+/// <c>null</c> или пустой набор означает поиск без запретов.
+/// </param>
 public sealed record RoutePlanRequest(
     string MapId,
     string Profile,
     Guid FromNodeId,
     Guid ToNodeId,
-    bool HasLoad);
+    bool HasLoad,
+    IReadOnlySet<Guid>? ExcludedResourceIds = null);

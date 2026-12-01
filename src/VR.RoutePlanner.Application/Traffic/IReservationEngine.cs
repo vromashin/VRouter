@@ -15,6 +15,15 @@ public interface IReservationEngine
     Task<ReservationResult> TryReserveAsync(ReservationRequest request, CancellationToken ct);
 
     /// <summary>
+    /// Читает активные резервы (<c>RESERVED</c>, <c>OCCUPIED</c>) по версии карты, набору ресурсов
+    /// и интервалу времени: вход безопасных интервалов этапа 4.
+    /// </summary>
+    /// <param name="query">Версия карты, ресурсы и интервал интереса.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Активные резервы, пересекающиеся с интервалом; пустой список, если их нет.</returns>
+    Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(ActiveReservationQuery query, CancellationToken ct);
+
+    /// <summary>
     /// Переводит резервы робота в <c>OCCUPIED</c> по пройденному узлу и освобождает пройденные.
     /// </summary>
     /// <param name="robotId">Серийный номер робота.</param>

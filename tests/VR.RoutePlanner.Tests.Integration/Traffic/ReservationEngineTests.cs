@@ -226,6 +226,92 @@ public sealed class ReservationEngineTests
              VALUES ({id}, {robotId}, {"TSK:RAW"}, {Guid.Empty}, {resourceId}, {start}, {end}, {status}, {start}, {start})
              """);
 
+    [SkippableFact]
+    public async Task GetActiveAsync_ReturnsOnlyActiveReservationsOfMapAndInterval()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var map = Guid.NewGuid();
+        var otherMap = Guid.NewGuid();
+        var resource = Guid.NewGuid();
+        var otherResource = Guid.NewGuid();
+        var foreignResource = Guid.NewGuid();
+        var releasedResource = Guid.NewGuid();
+        var lateResource = Guid.NewGuid();
+        var robot = UniqueRobot("G");
+        var occupiedRobot = UniqueRobot("O");
+        var foreignMapRobot = UniqueRobot("M");
+        var releasedRobot = UniqueRobot("L");
+        var lateRobot = UniqueRobot("T");
+        var start = DateTimeOffset.UtcNow.AddMinutes(30);
+
+        try
+        {
+            var engine = CreateEngine(connection);
+            var reserved = await engine.TryReserveAsync(
+                new ReservationRequest(robot, "TSK:G", map, [new ReservationWindow(resource, start, start + Window)]),
+                CancellationToken.None);
+            Assert.True(reserved.Accepted);
+
+            // Второй активный статус на нужной карте.
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), occupiedRobot, map, otherResource, start, start + Window, status: 2);
+
+            // Резерв другой карты, освобожденный резерв и резерв вне интервала в выборку не входят.
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), foreignMapRobot, otherMap, foreignResource, start, start + Window, status: 1);
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), releasedRobot, map, releasedResource, start, start + Window, status: 3);
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), lateRobot, map, lateResource, start.AddHours(4), start.AddHours(4) + Window, status: 1);
+
+            var query = ActiveReservationQuery.ForResources(
+                map,
+                [resource, otherResource, foreignResource, releasedResource, lateResource],
+                start.AddMinutes(-1),
+                start.AddHours(1));
+
+            var active = await engine.GetActiveAsync(query, CancellationToken.None);
+
+            Assert.Equal(2, active.Count);
+            Assert.All(active, reservation => Assert.True(reservation.IsActive));
+            Assert.Contains(active, reservation => reservation.ResourceId == resource
+                && reservation.Status == ReservationStatus.Reserved
+                && reservation.RobotId == robot);
+            Assert.Contains(active, reservation => reservation.ResourceId == otherResource
+                && reservation.Status == ReservationStatus.Occupied
+                && reservation.RobotId == occupiedRobot);
+
+            // Пустой набор ресурсов не читает таблицу и возвращает пустую выборку.
+            var empty = await engine.GetActiveAsync(
+                ActiveReservationQuery.ForResources(map, [], start, start.AddHours(1)),
+                CancellationToken.None);
+            Assert.Empty(empty);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot, occupiedRobot, foreignMapRobot, releasedRobot, lateRobot);
+        }
+    }
+
+    private static Task<int> InsertRawWithMapAsync(
+        RoutePlannerDbContext context,
+        Guid id,
+        string robotId,
+        Guid mapVersionId,
+        Guid resourceId,
+        DateTimeOffset start,
+        DateTimeOffset end,
+        short status) =>
+        context.Database.ExecuteSqlAsync(
+            $"""
+             INSERT INTO public."vrt_Reservation"
+                 ("Id", "RobotId", "OrderId", "MapVersionId", "ResourceId", "StartTime", "EndTime", "Status", "CreatedAt", "UpdatedAt")
+             VALUES ({id}, {robotId}, {"TSK:RAW"}, {mapVersionId}, {resourceId}, {start}, {end}, {status}, {start}, {start})
+             """);
+
     private static async Task CleanupAsync(RoutePlannerDbContext context, params string[] robotIds)
     {
         foreach (var robotId in robotIds)

@@ -129,6 +129,18 @@ public static class ServiceCollectionExtensions
         // работает только через него, резервов в памяти процесса больше нет.
         services.TryAddSingleton<IReservationEngine, ReservationEngine>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
+
+        // Этап 4: безопасные интервалы. Параметры Routing:Segments уже внутри RoutePlannerOptions,
+        // поэтому отдельная секция не биндится, а берется из проверенных параметров Routing.
+        services.AddSingleton<IOptions<SegmentOptions>>(provider =>
+            Options.Create(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Segments));
+        services.TryAddSingleton<ISegmentTimelineCache, SegmentTimelineCache>();
+        services.TryAddSingleton<ResourceWindowPlanner>(provider =>
+            new ResourceWindowPlanner(provider.GetRequiredService<IOptions<SegmentOptions>>().Value));
+        services.TryAddSingleton<RouteTimelineCalculator>(provider => new RouteTimelineCalculator(
+            new EdgeCostCalculator(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Cost),
+            provider.GetRequiredService<IOptions<ReservationOptions>>().Value));
+        services.TryAddSingleton<SegmentRoutePlanner>();
         services.AddSingleton<MqttRobotStateReader>();
         services.AddSingleton<IRobotVisualizationReader>(
             provider => provider.GetRequiredService<MqttRobotStateReader>());
