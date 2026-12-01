@@ -84,6 +84,7 @@ internal sealed class RouteSearch
                     continue;
                 }
 
+                var isReversal = incoming is not null && incoming.Edge.Id == traversal.Edge.Id;
                 var turnDegrees = incoming is null
                     ? 0
                     : EdgeGeometry.TurnDegrees(
@@ -92,7 +93,18 @@ internal sealed class RouteSearch
                         traversal.Edge,
                         traversal.Direction);
 
-                if (incoming is not null
+                if (isReversal)
+                {
+                    // Разворот на том же ребре: геометрия дает ноль, потому что ребро одно и то же,
+                    // физически это разворот на 180 градусов, поэтому цена поворота максимальная.
+                    // Флаг RotationAllowed на таком маневре не проверяем: иначе тупики карты
+                    // становятся недостижимыми, а данные о разрешении поворота неполные.
+                    turnDegrees = EdgeGeometry.StraightAngleDegrees;
+                }
+
+                if (_costs.RespectRotationAllowed
+                    && !isReversal
+                    && incoming is not null
                     && turnDegrees > EdgeGeometry.RightAngleDegrees
                     && (incoming.Edge.RotationAllowed == false || traversal.Edge.RotationAllowed == false))
                 {
@@ -100,7 +112,13 @@ internal sealed class RouteSearch
                 }
 
                 var next = new SearchState(traversal.ToNodeId, traversal.Edge.Id);
-                var candidate = known + traversal.BaseCost + _costs.TurnCost(turnDegrees);
+
+                var candidate = known
+                    + traversal.BaseCost
+                    + _costs.TurnCost(turnDegrees)
+                    + (traversal.Direction == RouteEdgeDirection.Backward
+                        ? _costs.BackwardPenaltySeconds
+                        : 0);
                 if (best.TryGetValue(next, out var stored) && stored <= candidate)
                 {
                     continue;
@@ -113,6 +131,31 @@ internal sealed class RouteSearch
         }
 
         return null;
+    }
+
+    private static bool HasVisited(
+        SearchState state,
+        Guid candidate,
+        Dictionary<SearchState, (SearchState Previous, EdgeTraversal Traversal)> cameFrom,
+        Guid startNodeId)
+    {
+        var current = state;
+        while (true)
+        {
+            if (current.NodeId == candidate)
+            {
+                return true;
+            }
+
+            if (!cameFrom.TryGetValue(current, out var entry))
+            {
+                break;
+            }
+
+            current = entry.Previous;
+        }
+
+        return candidate == startNodeId;
     }
 
     private static SearchOutcome Reconstruct(

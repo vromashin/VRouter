@@ -11,7 +11,11 @@ public sealed class RoutePlannerOptions
     /// <summary>Имя секции конфигурации.</summary>
     public const string SectionName = "Routing";
 
-    /// <summary>Количество базовых узлов маршрута. Заполняется этапом 2.</summary>
+    /// <summary>
+    /// Количество базовых узлов маршрута. Не используется: нарезку заказа задает
+    /// <c>Routing:Order:ReleasedNodes</c> (см. <see cref="Robots.OrderChunkPlanner"/>).
+    /// </summary>
+    [System.Obsolete("Не участвует в нарезке заказа: используйте Routing:Order:ReleasedNodes.")]
     public int BaseNodesCount { get; set; } = 40;
 
     /// <summary>Горизонт резервирования в секундах. Заполняется этапом 3.</summary>
@@ -41,6 +45,19 @@ public sealed class RoutePlannerOptions
     /// Отделяет «робот не влезает» (непроходимо) от «влезает, но тесно» (проходимо медленно).
     /// </summary>
     public double MinPhysicalClearanceMeters { get; set; } = 0.1;
+
+    /// <summary>
+    /// Учитывать ширину коридора при определении проходимости. Как в старом AGVControl
+    /// по умолчанию выключено: маршрут строится по любым ребрам, а ширина влияет только
+    /// на стоимость, скорость и класс коридора.
+    /// </summary>
+    public bool RequirePhysicalWidth { get; set; }
+
+    /// <summary>
+    /// Учитывать признак RotationAllowed у ребер. В карте он false у всех ребер,
+    /// старый AGVControl его не проверял, поэтому по умолчанию не учитываем.
+    /// </summary>
+    public bool RespectRotationAllowed { get; set; }
 
     /// <summary>
     /// Радиус поиска точки подхода, метры. Если у целевого узла нет проезжих ребер
@@ -83,6 +100,9 @@ public sealed class RoutePlannerOptions
 
     /// <summary>Параметры функции стоимости маршрута из секции <c>Routing:Cost</c>.</summary>
     public CostOptions Cost { get; set; } = new();
+
+    /// <summary>Параметры отправки заказов из секции <c>Routing:Order</c>.</summary>
+    public OrderOptions Order { get; set; } = new();
 
     /// <summary>
     /// Проверяет параметры на старте сервиса.
@@ -150,6 +170,12 @@ public sealed class RoutePlannerOptions
         if (costError is not null)
         {
             return costError;
+        }
+
+        var orderError = Order.Validate();
+        if (orderError is not null)
+        {
+            return orderError;
         }
 
         var values = new[] { thresholds.C1, thresholds.C2, thresholds.C3, thresholds.C4, thresholds.C5 };

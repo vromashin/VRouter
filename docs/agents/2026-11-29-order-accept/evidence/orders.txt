@@ -1,0 +1,7 @@
+could not change directory to "/home/vr": Permission denied
+Pager usage is off.
+            OrderId             |  Status   | TargetNodeId | FailureReason |           CreatedAt           |         CompletedAt          
+--------------------------------+-----------+--------------+---------------+-------------------------------+------------------------------
+ TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W | Completed | wo-2-7       |               | 2026-11-29 18:27:41.191492+03 | 2026-11-29 18:29:26.24334+03
+(1 row)
+

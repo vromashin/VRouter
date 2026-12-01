@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="VR.RoutePlanner.Tests.Unit" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\VR.RoutePlanner.Infrastructure\VR.RoutePlanner.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

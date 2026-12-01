@@ -5,12 +5,19 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Graph;
+using VR.RoutePlanner.Application.Legacy;
 using VR.RoutePlanner.Application.Planning;
+using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Startup;
+using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Infrastructure.Graph;
+using VR.RoutePlanner.Infrastructure.Kafka;
+using VR.RoutePlanner.Infrastructure.Legacy;
+using VR.RoutePlanner.Infrastructure.Mqtt;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Startup;
+using VR.RoutePlanner.Infrastructure.Traffic;
 
 namespace VR.RoutePlanner.Infrastructure;
 
@@ -51,6 +58,11 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IValidateOptions<RoutePlannerOptions>, RoutePlannerOptionsValidator>());
 
+        services.AddOptions<AgvMonitoringOptions>()
+            .Bind(configuration.GetSection(AgvMonitoringOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<AgvMonitoringOptions>, AgvMonitoringOptionsValidator>());
         services.AddOptions<DatabaseOptions>()
             .Bind(configuration.GetSection(DatabaseOptions.SectionName));
 
@@ -60,7 +72,36 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IValidateOptions<WarmupOptions>, WarmupOptionsValidator>());
 
+        services.AddOptions<MqttOptions>()
+            .Bind(configuration.GetSection(RoutePlannerOptions.SectionName).GetSection(MqttOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<MqttOptions>, MqttOptionsValidator>());
+
+        services.AddOptions<ChargingOptions>()
+            .Bind(configuration.GetSection(ChargingOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<ChargingOptions>, ChargingOptionsValidator>());
+
         services.AddMemoryCache();
+
+        // Очередь задач робота: одна на все источники (О-1). Регистрируется здесь, а не в Workers,
+        // чтобы снимок очереди (GET /api/tasks/queue) собирался в том же процессе, что и Api.
+        services.AddOptions<TaskQueueOptions>()
+            .Bind(configuration.GetSection(TaskQueueOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<TaskQueueOptions>, TaskQueueOptionsValidator>());
+        services.TryAddSingleton<RobotTaskQueue>();
+        services.TryAddSingleton<RobotTaskRegistry>();
+
+        // Офсеты задач WMS: один экземпляр на процесс, общий для читателя задач и обработчика
+        // отмены. Иначе офсет задачи, снятой из очереди отменой, не подтверждается никогда.
+        services.TryAddSingleton<TaskOffsetTracker>();
+
+        // Эксклюзивная работа с роботом: блокировка общая для диспетчера задач и автопереездов.
+        services.TryAddSingleton<IRobotOperationLock, RobotOperationLock>();
 
         services.AddDbContextFactory<RoutePlannerDbContext>((_, options) => options
             .UseNpgsql(connectionString, npgsql => npgsql
@@ -73,9 +114,41 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWaitEstimator, ZeroWaitEstimator>();
         services.AddSingleton<IPathPlanner, AStarPathPlanner>();
         services.AddSingleton<IResourceRepository, ResourceRepository>();
+
+        // Трафик: владельцем резервов объявлен только Workers, он перекрывает ITrafficCoordinator
+        // настоящим диспетчером. Api получает заглушку со своей пустой памятью (риск Р-2).
+        services.AddSingleton<ITrafficResourceLookup, TrafficResourceLookup>();
+        services.AddSingleton<TrafficReservationRegistry>();
+        services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
+        services.AddSingleton<MqttRobotStateReader>();
+        services.AddSingleton<IRobotVisualizationReader>(
+            provider => provider.GetRequiredService<MqttRobotStateReader>());
+        services.AddSingleton<IRobotStateReader, DatabaseRobotStateReader>();
+        services.AddSingleton<RobotSessionService>();
+        services.AddSingleton<IRobotOrderTransport, MqttOrderTransport>();
+        services.AddSingleton<IRobotOrderPublisher, VdaOrderPublisher>();
+        services.AddSingleton<IRobotOrderNumberSource, VrtRobotOrderNumberSource>();
+        services.AddSingleton<IRobotSessionRepository, RobotSessionRepository>();
+        services.AddSingleton<IRobotOrderRepository, RobotOrderRepository>();
+        services.AddSingleton<IVdaOrderComposer, VdaOrderComposer>();
+        services.AddSingleton<IHeaderIdSource, TimerHeaderIdSource>();
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<IRobotLastNodeResolver, RobotLastNodeResolver>();
+        services.AddSingleton<RobotOrderService>();
+        services.AddSingleton<IRobotEventPublisher, KafkaRobotEventPublisher>();
+        services.AddSingleton<ITaskEventPublisher, KafkaTaskEventPublisher>();
+        services.AddSingleton<RobotRelocationService>();
+        services.AddSingleton<OperatorTaskService>();
         services.AddSingleton<IMapRasterProvider, MapRasterProvider>();
         services.AddSingleton<TrafficResourceBuilder>();
         services.AddSingleton<ITrafficResourceBuilder>(provider => provider.GetRequiredService<TrafficResourceBuilder>());
+        services.AddDbContextFactory<LegacyReadDbContext>((_, options) => options.UseNpgsql(connectionString));
+        services.AddSingleton<ILegacyAgvRepository, LegacyAgvRepository>();
+        services.Configure<KafkaOptions>(configuration.GetSection(KafkaOptions.SectionName));
+        services.Configure<LegacyOptions>(configuration.GetSection(LegacyOptions.SectionName));
+        services.AddSingleton<ILegacyAgvStateWriter, LegacyAgvStateWriter>();
+        services.AddSingleton<ILegacyAgvVisualizationWriter, LegacyAgvVisualizationWriter>();
+        services.AddSingleton<RobotVisualizationWriter>();
         services.AddSingleton<IMapVersionRepository, MapVersionRepository>();
         services.AddSingleton<IWarmupLock, PostgresWarmupLock>();
         services.AddSingleton<IWarmupStateRepository, WarmupStateRepository>();

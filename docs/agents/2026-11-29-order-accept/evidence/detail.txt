@@ -1,0 +1,39 @@
+================================================================================
+заказ ORD_00260 update=0 timestamp=2026-11-29T15:29:31.612Z
+узлов 10, рёбер 9
+первый узел wo-2-7 seq=0 released=True
+   позиция x=11.029356002807617 y=29.054779052734375 theta=-3.1354310512542725 devXY=0.3 devTh=3.14
+первый ребро seq=1 wo-2-7 -> wa62 orient=3.141592653589793 rot=None degree=1 points=2 первый=(11.029356002807617, 29.054779052734375) последний=(11.39, 29.05)
+последний узел pa1 seq=18 released=True
+   позиция x=14.33 y=35.36 theta=None devXY=0.1 devTh=0.1
+последний ребро seq=17 wa186 -> pa1 orient=0 rot=None degree=1 points=2 первый=(12.64, 35.36) последний=(14.33, 35.36)
+================================================================================
+заказ TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W update=0 timestamp=2026-11-29T15:27:41.191Z
+узлов 7, рёбер 6
+первый узел pa1 seq=0 released=True
+   позиция x=14.232111930847168 y=35.360595703125 theta=-0.00600457051768899 devXY=0.3 devTh=3.14
+первый ребро seq=1 pa1 -> wa186 orient=3.141592653589793 rot=None degree=1 points=2 первый=(14.232111930847168, 35.360595703125) последний=(12.64, 35.36)
+последний узел wo-3-1 seq=12 released=True
+   позиция x=7.005000000000001 y=34.73 theta=None devXY=0.1 devTh=0.1
+последний ребро seq=11 wa104 -> wo-3-1 orient=0 rot=None degree=1 points=2 первый=(6.84, 34.73) последний=(7.005000000000001, 34.73)
+================================================================================
+заказ TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W update=1 timestamp=2026-11-29T15:27:41.235Z
+узлов 16, рёбер 15
+первый узел wo-3-1 seq=12 released=True
+   позиция x=7.005000000000001 y=34.73 theta=None devXY=0.3 devTh=3.14
+первый ребро seq=13 wo-3-1 -> wo-3-1 orient=None rot=False degree=None points=0 первый=None последний=None
+последний узел wo-2-7 seq=42 released=True
+   позиция x=11.185 y=29.05 theta=3.141592653589793 devXY=0.1 devTh=0.1
+   действие drop SOFT [('containerTypeId', 2), ('containerX', 9.71), ('containerY', 29.05), ('containerTheta', 3.141592653589793), ('onlyFork', True), ('autoReturnNode', True), ('noScan', False), ('adjustWithoutOA', True)]
+последний ребро seq=41 wa62 -> wo-2-7 orient=0 rot=None degree=1 points=2 первый=(11.39, 29.05) последний=(11.185, 29.05)
+
+================================================================================
+состояния робота перед отказом (последние пять до 18:30:02)
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.28 y=29.06 acts=[('drop', 'INITIALIZING'), ('pick', 'FINISHED')] errors=[]
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.03 y=29.05 acts=[('drop', 'RUNNING'), ('pick', 'FINISHED')] errors=[]
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.03 y=29.05 acts=[('drop', 'RUNNING'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.04 y=29.05 acts=[('drop', 'FINISHED'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.05 y=29.05 acts=[('drop', 'FINISHED'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.28 y=29.06 acts=[('drop', 'FINISHED'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.28 y=29.06 acts=[('drop', 'FINISHED'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
+orderId=TSK:TH5Y1VYMDN94Z5Y11DN34DBD1W upd=1 driving=False paused=False node=wo-2-7 seq=42 x=11.28 y=29.06 acts=[('drop', 'FINISHED'), ('pick', 'FINISHED')] errors=['AGV have not FINISHED Actions']
