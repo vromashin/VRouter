@@ -66,6 +66,25 @@ public sealed class TaskCancellationWorkerTests
     }
 
     [Fact]
+    public async Task Cancel_TwoEventsSameRunningTask_OneCancelOrderAndOneCancelled()
+    {
+        var stand = new WorkerStand();
+        var worker = CreateWorker(stand, out _);
+
+        const string OrderId = "ORD_04332";
+        stand.Orders.Orders[OrderId] = OrderTestData.Order(orderId: OrderId, status: RobotOrderStatuses.Executing);
+        Assert.True(stand.Registry.TryStart("T-TWICE", OrderTestData.Serial));
+        stand.Registry.SetOrderId("T-TWICE", OrderId);
+
+        // Два события отмены по одной задаче: повторная доставка Kafka или гонка обработчиков.
+        await worker.HandleEventAsync(Event("T-TWICE", "Cancelled"), Ct);
+        await worker.HandleEventAsync(Event("T-TWICE", "Cancelled"), Ct);
+
+        Assert.Single(stand.Publisher.Actions);
+        Assert.Single(stand.Events.Payloads);
+    }
+
+    [Fact]
     public async Task Cancel_UnknownTask_OnlyLogged()
     {
         var stand = new WorkerStand();

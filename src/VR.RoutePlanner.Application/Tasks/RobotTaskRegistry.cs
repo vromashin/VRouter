@@ -193,6 +193,22 @@ public sealed class RobotTaskRegistry
         }
     }
 
+    /// <summary>
+    /// Снимает пометку об отправленной отмене: команда роботу не ушла, поэтому повторное
+    /// событие отмены должно снова попробовать ее отправить.
+    /// </summary>
+    /// <param name="taskId">Идентификатор задачи WMS.</param>
+    public void ResetCancelRequest(string taskId)
+    {
+        lock (_gate)
+        {
+            if (_runs.TryGetValue(taskId, out var run) && run.CancelRequested)
+            {
+                _runs[taskId] = run with { CancelRequested = false };
+            }
+        }
+    }
+
     /// <summary>Отмена задачи уже отправлена роботу.</summary>
     /// <param name="taskId">Идентификатор задачи WMS.</param>
     /// <returns><c>true</c>, если отмена отправлена.</returns>

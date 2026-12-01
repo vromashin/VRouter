@@ -189,7 +189,9 @@ public sealed class TaskCancellationWorker : BackgroundService
         var run = _registry.Find(message.TaskId);
         if (run is not null && run.IsRunning)
         {
-            if (run.CancelRequested)
+            // Пометка ставится до отправки: два одновременных события отмены по одной задаче
+            // не должны дать два cancelOrder. При ошибке отправки пометка снимается.
+            if (!_registry.TryRequestCancel(message.TaskId))
             {
                 _logger.LogInformation(
                     "Задача {TaskId}: отмена уже отправлена роботу {Serial}, повтор игнорируется",
@@ -213,6 +215,7 @@ public sealed class TaskCancellationWorker : BackgroundService
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
+                _registry.ResetCancelRequest(message.TaskId);
                 _logger.LogError(
                     exception,
                     "Задача {TaskId}: {Action} роботу {Serial} не отправлен",
@@ -222,7 +225,6 @@ public sealed class TaskCancellationWorker : BackgroundService
                 return;
             }
 
-            _registry.TryRequestCancel(message.TaskId);
             await _events
                 .PublishAsync(
                     new
