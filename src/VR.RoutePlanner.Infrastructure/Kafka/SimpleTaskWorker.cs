@@ -1446,8 +1446,16 @@ public sealed class SimpleTaskWorker : BackgroundService
                 return;
             }
 
-            // Running публикуется один раз на задачу: при возврате в очередь и повторной выдаче
-            // повторный Running не шлется, иначе в tasks-events два начала подряд (стенд).
+            // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
+            // Диспетчер ставит запись в момент выдачи; повторный TryStart для той же задачи безвреден.
+            _registry.TryStart(task.TaskId, serialNumber);
+
+            order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
+
+            // Running публикуется один раз на задачу и только после того, как заказ создан:
+            // иначе при конфликте резерва событие уйдет с роботом, который задачу не получит.
+            // При возврате в очередь и повторной выдаче повторный Running не шлется, иначе
+            // в tasks-events два начала подряд.
             if (_registry.TryMarkRunningPublished(task.TaskId))
             {
                 await PublishAsync(new { TaskId = task.TaskId, Status = "Running", AgvId = await ResolveAgvIdAsync(serialNumber, ct).ConfigureAwait(false) }, ct)
@@ -1460,12 +1468,6 @@ public sealed class SimpleTaskWorker : BackgroundService
                     task.TaskId,
                     serialNumber);
             }
-
-            // Реестр диспетчера: кто ведет задачу, под каким заказом и что отмена уже запрошена (О-10).
-            // Диспетчер ставит запись в момент выдачи; повторный TryStart для той же задачи безвреден.
-            _registry.TryStart(task.TaskId, serialNumber);
-
-            order = await PublishLegsAsync(task, serialNumber, ct).ConfigureAwait(false);
 
             var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
             if (string.Equals(outcome, RobotOrderStatuses.Cancelled, StringComparison.Ordinal)
