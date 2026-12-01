@@ -42,6 +42,14 @@ public sealed class ChargingOptions
     /// <summary>Радиус, в котором узел считается занятым другим роботом, метры.</summary>
     public double OccupiedRadiusMeters { get; set; } = 0.75;
 
+    /// <summary>
+    /// Допуск прибытия, метры: если позиция робота ближе к узлу парковки или зарядки, робот
+    /// считается стоящим на нем, даже когда <c>lastNodeId</c> в <c>state</c> устарел. Нужен,
+    /// чтобы не создавать заказ в узел, где робот уже стоит: такой заказ закрывается сразу
+    /// и повторяется каждые <see cref="PollSeconds"/> секунд (стенд: <c>ORD_00300</c>-<c>ORD_00321</c>).
+    /// </summary>
+    public double ArrivalToleranceMeters { get; set; } = 1.0;
+
     /// <summary>Идентификатор зарядного устройства: параметр <c>chg_id</c> действия <c>startCharging</c>.</summary>
     public string ChargerId { get; set; } = "20373";
 
@@ -124,6 +132,12 @@ public sealed class ChargingOptions
         if (OccupiedRadiusMeters <= 0)
         {
             return $"Routing:Charging:OccupiedRadiusMeters должен быть больше нуля, получено {OccupiedRadiusMeters}.";
+        }
+
+        if (ArrivalToleranceMeters <= 0)
+        {
+            return "Routing:Charging:ArrivalToleranceMeters должен быть больше нуля, "
+                + $"получено {ArrivalToleranceMeters}.";
         }
 
         if (StopChargingTimeoutSeconds <= 0)

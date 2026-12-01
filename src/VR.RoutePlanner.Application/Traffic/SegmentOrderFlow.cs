@@ -249,4 +249,65 @@ public sealed class SegmentOrderFlow
 
         return released;
     }
+
+    /// <summary>
+    /// Закрывает участки завершенного заказа: начатый участок, дошедший до конца маршрута,
+    /// получает <c>COMPLETED</c>, невыданные участки освобождаются. <c>RELEASED</c> для
+    /// завершения заказа не используется: этот статус остается отмене до начала движения
+    /// и отмене заказа.
+    /// </summary>
+    /// <param name="orderId">Заказ.</param>
+    /// <param name="reason">Причина закрытия для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Сколько участков закрыто.</returns>
+    public async Task<int> CompleteAsync(string orderId, string reason, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
+
+        var segments = await _repository.GetByOrderAsync(orderId, ct).ConfigureAwait(false);
+        var closed = 0;
+
+        foreach (var segment in segments)
+        {
+            if (RouteSegmentTransitions.IsTerminal(segment.Status))
+            {
+                continue;
+            }
+
+            try
+            {
+                // IN_PROGRESS -> COMPLETED разрешен автоматом, IN_PROGRESS -> RELEASED нет:
+                // начатый участок завершается, а не освобождается.
+                if (segment.Status == RouteSegmentStatus.InProgress)
+                {
+                    await _manager.MarkCompletedAsync(segment, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _manager.ReleaseAsync(segment, reason, ct).ConfigureAwait(false);
+                }
+
+                closed++;
+            }
+            catch (InvalidOperationException error)
+            {
+                _logger?.LogWarning(
+                    "Участок {Id} заказа {OrderId}: закрытие не выполнено, причина: {Error}",
+                    segment.Id,
+                    orderId,
+                    error.Message);
+            }
+        }
+
+        if (closed > 0)
+        {
+            _logger?.LogInformation(
+                "Заказ {OrderId}: закрыто участков {Count}, причина: {Reason}",
+                orderId,
+                closed,
+                reason);
+        }
+
+        return closed;
+    }
 }

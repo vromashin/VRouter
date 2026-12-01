@@ -1046,7 +1046,18 @@ public sealed class RobotOrderService
         }
 
         _updates.TryRemove(updated.OrderId, out _);
-        await ReleaseSegmentsAsync(updated.OrderId, updated.Status, ct).ConfigureAwait(false);
+
+        // Завершение заказа закрывает участки: начатый получает COMPLETED, невыданные
+        // освобождаются. Отмена и провал идут прежним путем освобождения.
+        if (string.Equals(updated.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+        {
+            await CompleteSegmentsAsync(updated.OrderId, updated.Status, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            await ReleaseSegmentsAsync(updated.OrderId, updated.Status, ct).ConfigureAwait(false);
+        }
+
         await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
         return updated;
     }
@@ -1091,7 +1102,7 @@ public sealed class RobotOrderService
         };
 
         await _orders.SaveAsync(completed, ct).ConfigureAwait(false);
-        await ReleaseSegmentsAsync(completed.OrderId, RobotOrderStatuses.Completed, ct).ConfigureAwait(false);
+        await CompleteSegmentsAsync(completed.OrderId, RobotOrderStatuses.Completed, ct).ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
         _logger.LogInformation(
             "Заказ {OrderId} закрыт по lastNodeId {Node}: робот очистил orderId",
@@ -1237,6 +1248,8 @@ public sealed class RobotOrderService
     /// <summary>
     /// Выдает продолжение движения участком: когда робот прошел <c>Routing:Segments:ExtendAtPercent</c>
     /// текущего участка, публикуется <c>order update</c> с узлами и ребрами следующего участка.
+    /// Если начальный расчет не нарезал следующий участок, он создается здесь же: номер
+    /// на единицу больше, границы продолжают предыдущий участок, ключ выдачи свой.
     ///
     /// Ресурсы следующего участка резервируются до публикации. Если резерв не удался, продолжения
     /// нет: робот доезжает до последнего узла текущего участка и ждет там, а причина и ресурс
@@ -1294,8 +1307,21 @@ public sealed class RobotOrderService
         segments = await flow.TrackAsync(segments, reachedSequence, ct).ConfigureAwait(false);
 
         var next = RouteSegmentProgress.NextToIssue(segments);
-        var current = next is null ? null : RouteSegmentProgress.Previous(segments, next);
-        if (next is null || current is null)
+        if (next is null)
+        {
+            // Начальный расчет нарезал заказ не целиком: продолжение создается здесь же, иначе
+            // заказ упирается в последний участок и дальше не идет (стенд: одна строка 0..12).
+            next = await CreateContinuationAsync(order, segments, flow, ct).ConfigureAwait(false);
+            if (next is null)
+            {
+                return order;
+            }
+
+            segments = segments.Append(next).ToList();
+        }
+
+        var current = RouteSegmentProgress.Previous(segments, next);
+        if (current is null)
         {
             return order;
         }
@@ -1386,6 +1412,68 @@ public sealed class RobotOrderService
     }
 
     /// <summary>
+    /// Создает следующий участок заказа, когда начальный расчет не нарезал его заранее:
+    /// номер растет на единицу, границы продолжают последний участок до конца плана,
+    /// ключ выдачи свой (<c>OrderId:Sequence</c>) — повторное продление второй участок
+    /// с тем же номером не создает.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="segments">Участки заказа в порядке выдачи.</param>
+    /// <param name="flow">Участки заказа.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Новый участок в <c>PLANNED</c> либо <c>null</c>: план кончился или предел участков.</returns>
+    private async Task<RouteSegmentEntry?> CreateContinuationAsync(
+        RobotOrder order,
+        IReadOnlyList<RouteSegmentEntry> segments,
+        SegmentOrderFlow flow,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(order.PlanJson) || segments.Count == 0)
+        {
+            return null;
+        }
+
+        var last = segments.OrderBy(segment => segment.Sequence).Last();
+        var planSequences = PlanNodeSequences(order.PlanJson);
+        if (planSequences.Count == 0)
+        {
+            return null;
+        }
+
+        var planLastSequenceId = planSequences[^1];
+        var sequence = last.Sequence + 1;
+        if (last.LastNodeSequenceId >= planLastSequenceId
+            || sequence > _options.Value.Segments.MaxSegmentsPerOrder)
+        {
+            return null;
+        }
+
+        var draft = new RouteSegmentDraft(
+            order.OrderId,
+            order.AgvSerialNumber,
+            sequence,
+            last.LastNodeSequenceId,
+            planLastSequenceId,
+            $"{order.OrderId}:{sequence}");
+
+        var created = await flow.CreateAsync([draft], ct).ConfigureAwait(false);
+        if (created.Count == 0)
+        {
+            return null;
+        }
+
+        var segment = created[0];
+        _logger.LogInformation(
+            "Заказ {OrderId}: создан следующий участок {Sequence}, узлы {First}-{Last}",
+            order.OrderId,
+            segment.Sequence,
+            segment.FirstNodeSequenceId,
+            segment.LastNodeSequenceId);
+
+        return segment;
+    }
+
+    /// <summary>
     /// Освобождает участки заказа вместе с его резервами: при отмене, смене плеча и завершении.
     /// Резервы снимает диспетчер трафика по <c>OrderId</c>: отдельной связи участка и резерва нет.
     /// </summary>
@@ -1410,6 +1498,37 @@ public sealed class RobotOrderService
             // причина в журнале.
             _logger.LogWarning(
                 "Заказ {OrderId}: участки не освобождены ({Reason}), причина: {Error}",
+                orderId,
+                reason,
+                error.Message);
+        }
+    }
+
+    /// <summary>
+    /// Закрывает участки завершенного заказа: участок в движении получает <c>COMPLETED</c>,
+    /// невыданные освобождаются. Резервы снимает диспетчер трафика по тому же заказу.
+    /// </summary>
+    /// <param name="orderId">Заказ.</param>
+    /// <param name="reason">Причина закрытия для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Задача закрытия.</returns>
+    private async Task CompleteSegmentsAsync(string orderId, string reason, CancellationToken ct)
+    {
+        if (_segmentFlow is null || !_segmentFlow.IsEnabled || string.IsNullOrWhiteSpace(orderId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _segmentFlow.CompleteAsync(orderId, reason, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException error)
+        {
+            // Закрытие участков не должно ломать автомат статусов заказа: участок остается
+            // как есть, причина в журнале.
+            _logger.LogWarning(
+                "Заказ {OrderId}: участки не закрыты ({Reason}), причина: {Error}",
                 orderId,
                 reason,
                 error.Message);

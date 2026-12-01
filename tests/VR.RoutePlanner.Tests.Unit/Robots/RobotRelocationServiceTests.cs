@@ -216,6 +216,70 @@ public sealed class RobotRelocationServiceTests
     }
 
     [Fact]
+    public async Task MoveToParking_StaleLastNodeIdButPositionOnParkingNode_CreatesNoOrder()
+    {
+        // Стенд: робот физически в pa1, а lastNodeId остался wa104. Позиция в допуске
+        // прибытия значит, что робот уже припаркован: заказ не создается.
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 90,
+            lastNodeId: "wa100",
+            x: 10.2,
+            y: 0.3);
+
+        var result = await harness.Service.MoveToParkingAsync(RelocationFixtures.Serial, null, Ct);
+
+        Assert.True(result.Success);
+        Assert.Equal("pk1", result.TargetNodeId);
+        Assert.Null(result.OrderId);
+        Assert.Null(result.ActionId);
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Empty(harness.Publisher.Orders);
+    }
+
+    [Fact]
+    public async Task MoveToParking_StaleLastNodeIdAndPositionBeyondTolerance_CreatesOrder()
+    {
+        // Тот же устаревший lastNodeId, но робот дальше допуска от узла: переезд нужен.
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 90,
+            lastNodeId: "wa100",
+            x: 6,
+            y: 0);
+
+        var result = await harness.Service.MoveToParkingAsync(RelocationFixtures.Serial, null, Ct);
+
+        Assert.True(result.Success);
+        Assert.Equal("pk1", result.TargetNodeId);
+        Assert.NotNull(result.OrderId);
+        Assert.Equal("pk1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task MoveToCharge_StaleLastNodeIdButPositionOnChargingNode_SendsStartChargingWithoutOrder()
+    {
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] = RelocationFixtures.Snapshot(
+            RelocationFixtures.Serial,
+            battery: 15,
+            lastNodeId: "wa101",
+            x: 5.4,
+            y: 0.2);
+
+        var result = await harness.Service.MoveToChargeAsync(RelocationFixtures.Serial, null, Ct);
+
+        Assert.True(result.Success);
+        Assert.Equal("ch1", result.TargetNodeId);
+        Assert.NotNull(result.ActionId);
+        Assert.Null(result.OrderId);
+        Assert.Contains("\"actionType\":\"startCharging\"", Assert.Single(harness.Publisher.Actions).Payload);
+        Assert.Empty(harness.Repository.Orders);
+    }
+
+    [Fact]
     public async Task DropNotAccepted_NotAcceptedOrder_RowDeleted()
     {
         // Заказ переезда, который робот не принял (NO_ACCEPT), — мусор: строка удаляется,

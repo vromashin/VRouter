@@ -1,0 +1,141 @@
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Traffic;
+using VR.RoutePlanner.Tests.Unit.Planning;
+using VR.RoutePlanner.Tests.Unit.Robots;
+using Xunit;
+
+namespace VR.RoutePlanner.Tests.Unit.Traffic;
+
+/// <summary>
+/// Завершение заказа и участки: начатый участок закрывается как <c>COMPLETED</c>, а не
+/// <c>RELEASED</c> (стенд: задача WMS завершилась <c>Completed</c>, участок остался в статусе 3),
+/// невыданный участок освобождается, отмена заказа по-прежнему освобождает и отменяет.
+/// </summary>
+public sealed class SegmentOrderFlowCompletionTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 12, 2, 10, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public async Task Complete_StartedSegment_BecomesCompletedNotReleased()
+    {
+        var fixture = Create();
+        var started = await fixture.StartedSegmentAsync();
+
+        var closed = await fixture.Flow.CompleteAsync("ORD_00321", "Completed", CancellationToken.None);
+
+        Assert.Equal(1, closed);
+        Assert.Equal(RouteSegmentStatus.Completed, Assert.Single(fixture.Repository.Rows).Status);
+        Assert.DoesNotContain(
+            fixture.Repository.Rows,
+            row => row.Status == RouteSegmentStatus.Released);
+        Assert.Equal(Now, started.StartedAt);
+        Assert.NotNull(Assert.Single(fixture.Repository.Rows).CompletedAt);
+    }
+
+    [Fact]
+    public async Task Complete_UnissuedSegment_IsReleased()
+    {
+        var fixture = Create();
+        await fixture.StartedSegmentAsync();
+        var planned = await fixture.Flow.CreateAsync(
+            [new RouteSegmentDraft("ORD_00321", "98001", 2, 4, 8, "ORD_00321:2")],
+            CancellationToken.None);
+        Assert.Equal(RouteSegmentStatus.Planned, planned[0].Status);
+
+        var closed = await fixture.Flow.CompleteAsync("ORD_00321", "Completed", CancellationToken.None);
+
+        Assert.Equal(2, closed);
+        var statuses = fixture.Repository.Rows.OrderBy(row => row.Sequence).Select(row => row.Status).ToList();
+        Assert.Equal([RouteSegmentStatus.Completed, RouteSegmentStatus.Released], statuses);
+    }
+
+    [Fact]
+    public async Task Complete_TerminalSegment_IsNotTouched()
+    {
+        var fixture = Create();
+        await fixture.StartedSegmentAsync();
+        await fixture.Flow.CompleteAsync("ORD_00321", "Completed", CancellationToken.None);
+
+        var closed = await fixture.Flow.CompleteAsync("ORD_00321", "Completed", CancellationToken.None);
+
+        Assert.Equal(0, closed);
+        Assert.Equal(RouteSegmentStatus.Completed, Assert.Single(fixture.Repository.Rows).Status);
+    }
+
+    private static Fixture Create()
+    {
+        var repository = new InMemoryRouteSegmentRepository();
+        var flow = new SegmentOrderFlow(
+            new SegmentManager(repository, new TestTimeProvider(Now)),
+            repository,
+            new FixedOptions<SegmentOptions>(new SegmentOptions { Enabled = true }));
+        return new Fixture(Flow: flow, Repository: repository);
+    }
+
+    private sealed record Fixture(SegmentOrderFlow Flow, InMemoryRouteSegmentRepository Repository)
+    {
+        /// <summary>Первый участок в статусе <c>IN_PROGRESS</c>: робот начал движение.</summary>
+        public async Task<RouteSegmentEntry> StartedSegmentAsync()
+        {
+            var created = await Flow.CreateAsync(
+                [new RouteSegmentDraft("ORD_00321", "98001", 1, 0, 4, "ORD_00321:1")],
+                CancellationToken.None);
+            var reserved = await Flow.ReserveAsync(created[0], CancellationToken.None);
+
+            // Робот прошел первый узел участка: IN_PROGRESS (последний узел не пройден).
+            var tracked = await Flow.TrackAsync([reserved], reachedNodeSequenceId: 1, CancellationToken.None);
+            return tracked[0];
+        }
+    }
+
+    /// <summary>
+    /// Хранилище участков в памяти: уникальность ключа и смена статуса только из ожидаемого,
+    /// как в PostgreSQL-реализации.
+    /// </summary>
+    private sealed class InMemoryRouteSegmentRepository : IRouteSegmentRepository
+    {
+        public List<RouteSegmentEntry> Rows { get; } = [];
+
+        public Task<RouteSegmentEntry?> GetAsync(Guid id, CancellationToken ct) =>
+            Task.FromResult(Rows.FirstOrDefault(row => row.Id == id));
+
+        public Task<RouteSegmentEntry?> GetByKeyAsync(string idempotencyKey, CancellationToken ct) =>
+            Task.FromResult(Rows.FirstOrDefault(row =>
+                string.Equals(row.IdempotencyKey, idempotencyKey, StringComparison.Ordinal)));
+
+        public Task<RouteSegmentEntry?> AddAsync(RouteSegmentEntry segment, CancellationToken ct)
+        {
+            var existing = Rows.FirstOrDefault(row =>
+                string.Equals(row.IdempotencyKey, segment.IdempotencyKey, StringComparison.Ordinal));
+            if (existing is not null)
+            {
+                return Task.FromResult<RouteSegmentEntry?>(existing);
+            }
+
+            Rows.Add(segment);
+            return Task.FromResult<RouteSegmentEntry?>(null);
+        }
+
+        public Task<bool> TryChangeStatusAsync(
+            RouteSegmentEntry segment,
+            RouteSegmentStatus expectedStatus,
+            CancellationToken ct)
+        {
+            var index = Rows.FindIndex(row => row.Id == segment.Id && row.Status == expectedStatus);
+            if (index < 0)
+            {
+                return Task.FromResult(false);
+            }
+
+            Rows[index] = segment;
+            return Task.FromResult(true);
+        }
+
+        public Task<IReadOnlyList<RouteSegmentEntry>> GetByOrderAsync(string orderId, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<RouteSegmentEntry>>(Rows
+                .Where(row => string.Equals(row.OrderId, orderId, StringComparison.Ordinal))
+                .OrderBy(row => row.Sequence)
+                .ToList());
+    }
+}

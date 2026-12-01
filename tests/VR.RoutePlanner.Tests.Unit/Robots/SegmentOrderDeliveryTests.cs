@@ -109,6 +109,46 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Enabled_ContinuationWithoutPreplannedSegment_CreatesNextSegmentWithOwnKey()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        // Стенд: начальный расчет оставил в vrt_RouteSegment один участок, следующий не нарезан.
+        fixture.Store.Rows.RemoveAll(row => row.Status == RouteSegmentStatus.Planned);
+        var first = Assert.Single(fixture.Store.Rows);
+
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+
+        // Продление создает следующий участок: номер растет, границы свои, ключ выдачи свой.
+        var planLastSequenceId = JsonNode.Parse(order.PlanJson!)!["nodes"]!.AsArray()[^1]!["sequenceId"]!
+            .GetValue<int>();
+        var second = Assert.Single(fixture.Store.Rows, row => row.Sequence == 2);
+        Assert.Equal(first.LastNodeSequenceId, second.FirstNodeSequenceId);
+        Assert.Equal(planLastSequenceId, second.LastNodeSequenceId);
+        Assert.Equal($"{order.OrderId}:2", second.IdempotencyKey);
+        Assert.Equal(RouteSegmentStatus.Reserved, second.Status);
+        Assert.Equal(2, fixture.Store.Rows.Count);
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+
+        // Повторное продление по тому же достигнутому узлу второй участок не дублирует.
+        var updated = fixture.Orders.Orders[order.OrderId];
+        await fixture.Service.ApplyStateAsync(Reached(updated, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Store.Rows.Count);
+        Assert.Single(fixture.Store.Rows, row => row.Sequence == 2);
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+    }
+
+    [Fact]
     public async Task Enabled_NextSegmentReserveFails_NoContinuationAndRobotWaitsAtSegmentEnd()
     {
         var fixture = Create(enabled: true);
