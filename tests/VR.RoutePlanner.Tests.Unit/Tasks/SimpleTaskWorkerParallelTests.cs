@@ -183,6 +183,7 @@ public sealed class SimpleTaskWorkerParallelTests
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
             stand.Queue,
             stand.Registry,
+            stand.Offsets,
             stand.Service,
             stand.Agvs,
             stand.Events,

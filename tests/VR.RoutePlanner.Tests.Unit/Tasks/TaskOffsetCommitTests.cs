@@ -4,7 +4,10 @@ using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Kafka;
+using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
+using VR.RoutePlanner.Tests.Unit.Support;
+using VR.RoutePlanner.Workers;
 using Xunit;
 
 namespace VR.RoutePlanner.Tests.Unit.Tasks;
@@ -134,6 +137,123 @@ public sealed class TaskOffsetCommitTests
         Assert.Equal(11, committed.Offset.Value);
     }
 
+    /// <summary>
+    /// Отмена задачи, стоящей в очереди (О-10): она снимается, ее сообщение получило итог,
+    /// и граница подтверждения партиции проходит через ее офсет без итога исполнения.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_QueuedTask_CompletesOffset()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stand.Worker.EnqueueTaskAsync(Payload(TaskId), cts.Token, At(10));
+        Assert.Equal(1, stand.Queue.Count);
+
+        await Cancellation(stand).HandleEventAsync(Event(TaskId, "Cancelled"), cts.Token);
+
+        // Задача снята с очереди: итог получен, офсет готов к подтверждению.
+        Assert.Equal(0, stand.Queue.Count);
+        var pending = Assert.Single(stand.Offsets.Pending());
+        Assert.Equal(11, pending.Offset.Value);
+
+        stand.Worker.CommitPending();
+        var committed = Assert.Single(stand.Committer.Committed);
+        Assert.Equal(11, committed.Offset.Value);
+        Assert.Empty(stand.Offsets.Pending());
+    }
+
+    /// <summary>
+    /// Отмена исполняемой задачи офсет не подтверждает: <c>cancelOrder</c> уходит роботу,
+    /// а офсет закрывается только итогом исполнения, как и до правки.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_RunningTask_CompletesOffsetOnlyByOutcome()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stand.Worker.EnqueueTaskAsync(Payload(TaskId), cts.Token, At(10));
+
+        // Задача выдана роботу: из очереди снята, реестр считает ее исполняемой.
+        Assert.NotNull(stand.Queue.Remove(RobotTaskQueueItem.WmsKey(TaskId)));
+        Assert.True(stand.Registry.TryStart(TaskId, OrderTestData.Serial));
+
+        var running = stand.Worker.ExecuteAsync(Message(TaskId), OrderTestData.Serial, cts.Token);
+        var order = await WaitOrderAsync(stand);
+
+        await Cancellation(stand).HandleEventAsync(Event(TaskId, "Cancelled"), cts.Token);
+
+        // Исполняемая задача: cancelOrder отправлен, офсет еще не подтвержден.
+        Assert.Contains(stand.Publisher.Actions, action => action.Payload.Contains("cancelOrder", StringComparison.Ordinal));
+        Assert.Empty(stand.Offsets.Pending());
+        stand.Worker.CommitPending();
+        Assert.Equal(0, stand.Committer.Commits);
+
+        stand.Orders.Orders[order.OrderId] = order with
+        {
+            Status = RobotOrderStatuses.Cancelled,
+            CompletedAt = stand.Time.Now,
+        };
+        await running;
+        stand.Worker.CommitPending();
+
+        var committed = Assert.Single(stand.Committer.Committed);
+        Assert.Equal(11, committed.Offset.Value);
+    }
+
+    /// <summary>
+    /// Граница коммита не перескакивает через неподтвержденный ранний офсет: первая задача
+    /// снята из очереди отменой, вторая исполнена до конца (О-10, О-15).
+    /// </summary>
+    [Fact]
+    public async Task Cancel_FirstQueuedThenFinished_CommitsBothOffsets()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stand.Worker.EnqueueTaskAsync(Payload("T-FIRST"), cts.Token, At(10));
+        await stand.Worker.EnqueueTaskAsync(Payload("T-SECOND"), cts.Token, At(11));
+
+        await Cancellation(stand).HandleEventAsync(Event("T-FIRST", "Cancelled"), cts.Token);
+
+        // Первый офсет закрыт отменой из очереди: граница дошла ровно до второго.
+        var pending = Assert.Single(stand.Offsets.Pending());
+        Assert.Equal(11, pending.Offset.Value);
+
+        var running = stand.Worker.ExecuteAsync(Message("T-SECOND"), OrderTestData.Serial, cts.Token);
+        var order = await WaitOrderAsync(stand, "T-SECOND");
+        stand.Orders.Orders[order.OrderId] = order with
+        {
+            Status = RobotOrderStatuses.Completed,
+            CompletedAt = stand.Time.Now,
+        };
+        await running;
+
+        stand.Worker.CommitPending();
+        var committed = Assert.Single(stand.Committer.Committed);
+        Assert.Equal(12, committed.Offset.Value);
+        Assert.Empty(stand.Offsets.Pending());
+    }
+
+    /// <summary>
+    /// Отмена поздней задачи из очереди не сдвигает границу через неподтвержденную раннюю:
+    /// коммитить нечего, пока ранняя задача стоит в очереди.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_LaterQueuedTask_DoesNotJumpOverEarlierOffset()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await stand.Worker.EnqueueTaskAsync(Payload("T-EARLY"), cts.Token, At(10));
+        await stand.Worker.EnqueueTaskAsync(Payload("T-LATE"), cts.Token, At(11));
+
+        await Cancellation(stand).HandleEventAsync(Event("T-LATE", "Cancelled"), cts.Token);
+
+        // Поздний офсет закрыт, ранний еще нет: подтверждать нечего.
+        Assert.Equal(1, stand.Queue.Count);
+        Assert.Empty(stand.Offsets.Pending());
+        stand.Worker.CommitPending();
+        Assert.Equal(0, stand.Committer.Commits);
+    }
+
     [Fact]
     public async Task Shutdown_DoesNotCommitActiveTask()
     {
@@ -154,6 +274,25 @@ public sealed class TaskOffsetCommitTests
     }
 
     private static TopicPartitionOffset At(long offset) => new(Partition, new Offset(offset));
+
+    /// <summary>Обработчик отмены на том же стенде: трекер офсетов общий с читателем задач.</summary>
+    private static TaskCancellationWorker Cancellation(WorkerStand stand) => new(
+        new FixedOptions<KafkaOptions>(new KafkaOptions()),
+        stand.Queue,
+        stand.Registry,
+        stand.Offsets,
+        stand.Service,
+        stand.Agvs,
+        stand.Events,
+        stand.Time,
+        new RecordingLogger<TaskCancellationWorker>());
+
+    /// <summary>Событие задачи в том же виде, что публикует обработчик задач.</summary>
+    private static string Event(string taskId, string status) => JsonSerializer.Serialize(new
+    {
+        TaskId = taskId,
+        Status = status,
+    });
 
     private static WmsTask Message(string taskId) => new(
         taskId,
@@ -176,9 +315,12 @@ public sealed class TaskOffsetCommitTests
         },
     });
 
-    private static async Task<RobotOrder> WaitOrderAsync(WorkerStand stand)
+    private static async Task<RobotOrder> WaitOrderAsync(WorkerStand stand) =>
+        await WaitOrderAsync(stand, TaskId);
+
+    private static async Task<RobotOrder> WaitOrderAsync(WorkerStand stand, string taskId)
     {
-        var expected = SimpleTaskWorker.TaskOrderId(TaskId);
+        var expected = SimpleTaskWorker.TaskOrderId(taskId);
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (DateTime.UtcNow < deadline)
         {

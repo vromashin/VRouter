@@ -4,7 +4,10 @@ using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Infrastructure.Legacy;
+using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
+using VR.RoutePlanner.Tests.Unit.Support;
+using VR.RoutePlanner.Workers;
 using Xunit;
 
 namespace VR.RoutePlanner.Tests.Unit.Tasks;
@@ -228,6 +231,105 @@ public sealed class SimpleTaskWorkerChargingTests
         Assert.Single(stand.Log.Warnings, message =>
             message.Contains("состояние устарело", StringComparison.Ordinal));
     }
+
+    /// <summary>
+    /// Возврат из зарядки идет общим путем возврата в очередь: реестр задачу забывает (она снова
+    /// ожидает, а не исполняется), а ожидание в очереди продолжается с первой постановки (О-15).
+    /// </summary>
+    [Fact]
+    public async Task Execute_ChargingNotStopped_ForgetsRegistryAndKeepsWait()
+    {
+        var stand = ChargingStandWithStop();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        SetRobot(stand, WorkerStand.ChargingNodeId, battery: 90, charging: true);
+
+        var first = stand.Time.Now;
+        await stand.Worker.EnqueueTaskAsync(Payload("T-C5"), cts.Token);
+
+        // Выдача происходит позже первой постановки: без сохранения enqueuedAt ожидание обнулилось бы.
+        stand.Time.Now = first.AddSeconds(5);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+
+        await WaitAsync(() => stand.Queue.Count == 1);
+        Assert.Empty(stand.Orders.Snapshot());
+
+        // Реестр задачу не держит: отмена WMS уйдет в ветку «в очереди», а не «исполняется».
+        Assert.DoesNotContain(stand.Registry.Running(), run => run.TaskId == "T-C5");
+        Assert.False(stand.Registry.Contains("T-C5"));
+
+        var requeued = stand.Queue.Remove(RobotTaskQueueItem.WmsKey("T-C5"));
+        Assert.NotNull(requeued);
+        Assert.Equal(first, requeued.EnqueuedAt);
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
+    /// <summary>
+    /// Отмена WMS задачи, возвращенной из зарядки (О-10): заказа у робота нет, cancelOrder
+    /// не отправляется, задача снимается с очереди и повторно не выдается. Повторное событие
+    /// отмены ничего не публикует: задача уже снята.
+    /// </summary>
+    [Fact]
+    public async Task Cancel_ChargingRequeue_NoCancelOrderAndNoRedelivery()
+    {
+        var stand = ChargingStandWithStop();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        SetRobot(stand, WorkerStand.ChargingNodeId, battery: 90, charging: true);
+
+        await stand.Worker.EnqueueTaskAsync(Payload("T-C6"), cts.Token);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Queue.Count == 1);
+
+        var cancellation = Cancellation(stand);
+        var actionsBefore = stand.Publisher.Actions.Count;
+        await cancellation.HandleEventAsync(CancelEvent("T-C6"), cts.Token);
+
+        // Робот заказа не получал: cancelOrder не уходит, наружу ничего не публикуется.
+        Assert.Equal(actionsBefore, stand.Publisher.Actions.Count);
+        Assert.DoesNotContain(
+            stand.Publisher.Actions,
+            action => action.Payload.Contains("cancelOrder", StringComparison.Ordinal));
+        Assert.Empty(stand.Events.Payloads);
+        Assert.Equal(0, stand.Queue.Count);
+
+        // Повторная выдача не происходит, повтор события отмены ничего не меняет.
+        Assert.False(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await cancellation.HandleEventAsync(CancelEvent("T-C6"), cts.Token);
+        Assert.Empty(stand.Events.Payloads);
+        Assert.Equal(0, stand.Queue.Count);
+        Assert.Equal(actionsBefore, stand.Publisher.Actions.Count);
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
+    /// <summary>Стенд с включенной отправкой <c>stopCharging</c> и коротким таймаутом ожидания.</summary>
+    private static WorkerStand ChargingStandWithStop() => new(chargingOptions: new ChargingOptions
+    {
+        PollSeconds = 0.1,
+        StopChargingTimeoutSeconds = 0.2,
+        SendStopCharging = true,
+    });
+
+    /// <summary>Обработчик отмены на том же стенде: очередь, реестр и трекер офсетов общие.</summary>
+    private static TaskCancellationWorker Cancellation(WorkerStand stand) => new(
+        new FixedOptions<KafkaOptions>(new KafkaOptions()),
+        stand.Queue,
+        stand.Registry,
+        stand.Offsets,
+        stand.Service,
+        stand.Agvs,
+        stand.Events,
+        stand.Time,
+        new RecordingLogger<TaskCancellationWorker>());
+
+    /// <summary>Событие отмены задачи в том же виде, что публикует обработчик задач.</summary>
+    private static string CancelEvent(string taskId) => JsonSerializer.Serialize(new
+    {
+        TaskId = taskId,
+        Status = "Cancelled",
+    });
 
     /// <summary>
     /// Пороги О-14 считаются по свежему состоянию: парковка 15 и 90, станция 60 и 85,

@@ -96,6 +96,10 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<RobotTaskQueue>();
         services.TryAddSingleton<RobotTaskRegistry>();
 
+        // Офсеты задач WMS: один экземпляр на процесс, общий для читателя задач и обработчика
+        // отмены. Иначе офсет задачи, снятой из очереди отменой, не подтверждается никогда.
+        services.TryAddSingleton<TaskOffsetTracker>();
+
         // Эксклюзивная работа с роботом: блокировка общая для диспетчера задач и автопереездов.
         services.TryAddSingleton<IRobotOperationLock, RobotOperationLock>();
 

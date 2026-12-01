@@ -240,6 +240,9 @@ internal sealed class WorkerStand
         Events = new FakeTaskEventPublisher();
         Queue = new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(queueOptions ?? new TaskQueueOptions()), Time);
         Registry = new RobotTaskRegistry(Time);
+
+        // Офсеты задач общие: читатель задач и обработчик отмены делят один экземпляр.
+        Offsets = new TaskOffsetTracker();
         RobotLock = new RobotOperationLock();
         OperatorTasks = OperatorQueueFixtures.Service(
             OperatorQueueFixtures.Relocation(Graph, Orders, States, created.Service, Time),
@@ -260,6 +263,7 @@ internal sealed class WorkerStand
             Events,
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
             new FixedOptions<ChargingOptions>(Charging),
+            Offsets,
             Time,
             Log)
         {
@@ -311,6 +315,9 @@ internal sealed class WorkerStand
     public RobotTaskQueue Queue { get; }
 
     public RobotTaskRegistry Registry { get; }
+
+    /// <summary>Офсеты задач: общий экземпляр читателя задач и обработчика отмены.</summary>
+    public TaskOffsetTracker Offsets { get; }
 
     /// <summary>Блокировка робота: общая для диспетчера задач и автопереездов.</summary>
     public IRobotOperationLock RobotLock { get; }

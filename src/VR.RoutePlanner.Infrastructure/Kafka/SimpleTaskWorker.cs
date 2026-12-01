@@ -119,9 +119,10 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>
     /// Офсеты прочитанных задач и подтверждение по партиции. Автокоммит выключен: сообщение
     /// подтверждается только после того, как задача получила итог, иначе задача, стоявшая
-    /// в очереди в момент остановки воркера, теряется молча.
+    /// в очереди в момент остановки воркера, теряется молча. Экземпляр общий с обработчиком
+    /// отмены: задача, снятая из очереди отменой WMS, тоже получила итог.
     /// </summary>
-    private readonly TaskOffsetTracker _offsets = new();
+    private readonly TaskOffsetTracker _offsets;
 
     /// <summary>
     /// Создает обработчик задач WMS.
@@ -138,6 +139,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="events">Публикация событий задач в <c>tasks-events</c>.</param>
     /// <param name="orderOptions">Параметры <c>Routing</c>.</param>
     /// <param name="chargingOptions">Параметры <c>Routing:Charging</c>: пороги заряда и таймаут <c>stopCharging</c> (О-14).</param>
+    /// <param name="offsets">
+    /// Трекер офсетов прочитанных задач: тот же экземпляр получает обработчик отмены (О-10).
+    /// </param>
     /// <param name="time">Источник времени: ожидание в очереди и время постановки.</param>
     /// <param name="logger">Журнал.</param>
     public SimpleTaskWorker(
@@ -153,6 +157,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         ITaskEventPublisher events,
         IOptions<Application.Configuration.RoutePlannerOptions> orderOptions,
         IOptions<Application.Configuration.ChargingOptions> chargingOptions,
+        TaskOffsetTracker offsets,
         TimeProvider time,
         ILogger<SimpleTaskWorker> logger)
     {
@@ -168,6 +173,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(events);
         ArgumentNullException.ThrowIfNull(orderOptions);
         ArgumentNullException.ThrowIfNull(chargingOptions);
+        ArgumentNullException.ThrowIfNull(offsets);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -184,6 +190,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         _events = events;
         _orderOptions = orderOptions;
         _chargingOptions = chargingOptions;
+        _offsets = offsets;
         _time = time;
         this.logger = logger;
         _startedAt = time.GetUtcNow();
@@ -1396,7 +1403,7 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             // О-14: роботу на зарядке сначала отправляется stopCharging, заказ уходит только
             // после снятия признака заряда. Не снялся — задача возвращается в очередь без заказа.
-            if (!await ReleaseChargingAsync(task, serialNumber, ct).ConfigureAwait(false))
+            if (!await ReleaseChargingAsync(task, serialNumber, enqueuedAt, ct).ConfigureAwait(false))
             {
                 return;
             }
@@ -1559,9 +1566,14 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// </summary>
     /// <param name="task">Задача WMS.</param>
     /// <param name="serialNumber">Робот, выбранный диспетчером.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <returns><c>true</c>, если заказ можно создавать.</returns>
-    private async Task<bool> ReleaseChargingAsync(WmsTask task, string serialNumber, CancellationToken ct)
+    private async Task<bool> ReleaseChargingAsync(
+        WmsTask task,
+        string serialNumber,
+        DateTimeOffset? enqueuedAt,
+        CancellationToken ct)
     {
         var options = _chargingOptions.Value;
         var row = await FindAgvAsync(serialNumber, ct).ConfigureAwait(false);
@@ -1646,24 +1658,18 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
 
         // Задача возвращается в очередь целиком: заказа у робота нет, выдать ее сможет другой робот.
-        var item = RobotTaskQueueItem.Wms(
-            task.TaskId,
-            task.CreatedAt == DateTimeOffset.MinValue ? _time.GetUtcNow() : task.CreatedAt,
-            task.Priority,
-            task.IsHighestPriority,
-            task);
-        var requeued = _queue.Enqueue(item);
+        // Реестр и ожидание возвращает общий путь возврата: задача снова ожидает, а не исполняется.
+        Requeue(task, enqueuedAt, RobotTaskQueue.CodeChargingNotStopped);
 
         // Робот не снимает зарядку: без паузы диспетчер забирал бы задачу у него каждый проход.
         _chargingBlocked[serialNumber] = DateTimeOffset.UtcNow.AddSeconds(Math.Max(options.RetryDelaySeconds, 1));
 
         logger.LogWarning(
             "Задача {TaskId}: робот {Serial} не снял признак зарядки за {Timeout:F0} с, "
-            + "заказ не создан, задача возвращена в очередь ({Queued}), причина {Reason}",
+            + "заказ не создан, причина {Reason}",
             task.TaskId,
             serialNumber,
             timeout.TotalSeconds,
-            requeued.Queued,
             RobotTaskQueue.CodeChargingNotStopped);
         return false;
     }
@@ -1721,6 +1727,34 @@ public sealed class SimpleTaskWorker : BackgroundService
         var delay = AcceptanceRetryDelay(attempts);
         _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
 
+        var reason = failureReason ?? current?.FailureReason ?? current?.Status ?? "ORDER_NOT_SAVED";
+        var requeued = Requeue(task, enqueuedAt, reason);
+
+        logger.LogWarning(
+            "Задача {TaskId}: робот {Serial} не принял заказ {OrderId} ({Reason}), попытка {Attempt}, "
+            + "пауза {Delay:F0} с, {OrderState}, задача возвращена в очередь ({Queued}), Failed не публикуется",
+            task.TaskId,
+            serialNumber,
+            current?.OrderId ?? TaskOrderId(task.TaskId),
+            reason,
+            attempts,
+            delay.TotalSeconds,
+            current is null ? "строки заказа нет" : "строка заказа удалена",
+            requeued.Queued);
+        return true;
+    }
+
+    /// <summary>
+    /// Общий путь возврата задачи в очередь (О-14, О-15): реестр забывает задачу, чтобы она снова
+    /// считалась ожидающей, а не исполняемой, и ожидание продолжается с прежнего момента постановки.
+    /// Причина возврата пишется в журнал.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
+    /// <param name="reason">Причина возврата в очередь.</param>
+    /// <returns>Результат постановки в очередь: признак принятия и причина отказа.</returns>
+    private RobotTaskEnqueueResult Requeue(WmsTask task, DateTimeOffset? enqueuedAt, string reason)
+    {
         // Реестр: задача не в терминальном состоянии, повторная выдача должна пройти (О-3, О-15).
         _registry.Forget(task.TaskId);
 
@@ -1733,17 +1767,12 @@ public sealed class SimpleTaskWorker : BackgroundService
         var requeued = _queue.Enqueue(item, enqueuedAt);
 
         logger.LogWarning(
-            "Задача {TaskId}: робот {Serial} не принял заказ {OrderId} ({Reason}), попытка {Attempt}, "
-            + "пауза {Delay:F0} с, {OrderState}, задача возвращена в очередь ({Queued}), Failed не публикуется",
+            "Задача {TaskId}: возвращена в очередь ({Queued}), причина {Reason}",
             task.TaskId,
-            serialNumber,
-            current?.OrderId ?? TaskOrderId(task.TaskId),
-            failureReason ?? current?.FailureReason ?? current?.Status ?? "ORDER_NOT_SAVED",
-            attempts,
-            delay.TotalSeconds,
-            current is null ? "строки заказа нет" : "строка заказа удалена",
-            requeued.Queued);
-        return true;
+            requeued.Queued,
+            reason);
+
+        return requeued;
     }
 
     /// <summary>

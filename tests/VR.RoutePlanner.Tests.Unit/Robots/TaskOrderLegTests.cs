@@ -647,6 +647,7 @@ public sealed class SimpleTaskWorkerLegTests
             new FakeTaskEventPublisher(),
             new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
             new FixedOptions<ChargingOptions>(new ChargingOptions()),
+            new TaskOffsetTracker(),
             stand.Time,
             NullLogger<SimpleTaskWorker>.Instance)
         {
@@ -806,6 +807,7 @@ public sealed class SimpleTaskWorkerLegTests
         new FakeTaskEventPublisher(),
         new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
         new FixedOptions<ChargingOptions>(new ChargingOptions()),
+        new TaskOffsetTracker(),
         stand.Time,
         NullLogger<SimpleTaskWorker>.Instance)
     {

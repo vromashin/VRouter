@@ -25,6 +25,7 @@ public sealed class TaskCancellationWorker : BackgroundService
     private readonly IOptions<KafkaOptions> _kafka;
     private readonly RobotTaskQueue _queue;
     private readonly RobotTaskRegistry _registry;
+    private readonly TaskOffsetTracker _offsets;
     private readonly RobotOrderService _orders;
     private readonly ILegacyAgvRepository _agvs;
     private readonly ITaskEventPublisher _events;
@@ -37,6 +38,10 @@ public sealed class TaskCancellationWorker : BackgroundService
     /// <param name="kafka">Параметры <c>Routing:Kafka</c>: брокер, топик событий, группа чтения.</param>
     /// <param name="queue">Очередь задач робота: отмена снимает из нее ожидающую задачу.</param>
     /// <param name="registry">Реестр диспетчера: кто из роботов какую задачу исполняет.</param>
+    /// <param name="offsets">
+    /// Трекер офсетов читателя задач: снятая из очереди задача получает итог и ее офсет
+    /// подтверждается. Экземпляр должен быть тем же, что у читателя задач.
+    /// </param>
     /// <param name="orders">Заказы роботам: отправка <c>cancelOrder</c> существующим путем.</param>
     /// <param name="agvs">Чтение роботов из legacy-таблицы <c>Agvs</c>: идентификатор для события.</param>
     /// <param name="events">Публикация события <c>Cancelled</c> в топик событий задач.</param>
@@ -46,6 +51,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         IOptions<KafkaOptions> kafka,
         RobotTaskQueue queue,
         RobotTaskRegistry registry,
+        TaskOffsetTracker offsets,
         RobotOrderService orders,
         ILegacyAgvRepository agvs,
         ITaskEventPublisher events,
@@ -55,6 +61,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(kafka);
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(offsets);
         ArgumentNullException.ThrowIfNull(orders);
         ArgumentNullException.ThrowIfNull(agvs);
         ArgumentNullException.ThrowIfNull(events);
@@ -64,6 +71,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         _kafka = kafka;
         _queue = queue;
         _registry = registry;
+        _offsets = offsets;
         _orders = orders;
         _agvs = agvs;
         _events = events;
@@ -237,6 +245,17 @@ public sealed class TaskCancellationWorker : BackgroundService
                 "Задача {TaskId}: снята с очереди по отмене WMS, ожидание {Wait:F1} с, заказ не создается",
                 message.TaskId,
                 wait);
+
+            // Задача снята окончательно: она уже не будет выдана, и ее сообщение получило итог.
+            // Тем же путем, что и у исполнителя, подтверждается офсет, иначе граница коммита
+            // партиции стоит на этой задаче до рестарта.
+            if (!_offsets.Complete(message.TaskId))
+            {
+                _logger.LogDebug(
+                    "Задача {TaskId}: офсет сообщения неизвестен, подтверждать нечего",
+                    message.TaskId);
+            }
+
             return;
         }
 

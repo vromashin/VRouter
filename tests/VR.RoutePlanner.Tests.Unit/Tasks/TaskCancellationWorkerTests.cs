@@ -133,6 +133,7 @@ public sealed class TaskCancellationWorkerTests
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
             stand.Queue,
             stand.Registry,
+            stand.Offsets,
             stand.Service,
             stand.Agvs,
             stand.Events,
