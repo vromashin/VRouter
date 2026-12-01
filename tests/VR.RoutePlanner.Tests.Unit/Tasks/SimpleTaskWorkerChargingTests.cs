@@ -80,12 +80,36 @@ public sealed class SimpleTaskWorkerChargingTests
     }
 
     [Fact]
+    public async Task Execute_RobotOnCharging_DoesNotSendStopChargingByDefault()
+    {
+        var stand = new WorkerStand(chargingOptions: new ChargingOptions
+        {
+            PollSeconds = 0.1,
+            StopChargingTimeoutSeconds = 5,
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        SetRobot(stand, WorkerStand.ChargingNodeId, battery: 90, charging: true);
+
+        await stand.Worker.EnqueueTaskAsync(Payload("T-C4"), cts.Token);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+
+        // По умолчанию служебная команда не отправляется: симулятор оставляет ее в WAITING
+        // и после этого отклоняет заказы. Заказ создается сразу.
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+        Assert.Empty(stand.Publisher.Actions);
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
+    [Fact]
     public async Task Execute_RobotOnCharging_SendsStopChargingBeforeOrder()
     {
         var stand = new WorkerStand(chargingOptions: new ChargingOptions
         {
             PollSeconds = 0.1,
             StopChargingTimeoutSeconds = 5,
+            SendStopCharging = true,
         });
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var row = SetRobot(stand, WorkerStand.ChargingNodeId, battery: 90, charging: true);
@@ -118,6 +142,7 @@ public sealed class SimpleTaskWorkerChargingTests
         {
             PollSeconds = 0.1,
             StopChargingTimeoutSeconds = 0.2,
+            SendStopCharging = true,
         });
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         SetRobot(stand, WorkerStand.ChargingNodeId, battery: 90, charging: true);

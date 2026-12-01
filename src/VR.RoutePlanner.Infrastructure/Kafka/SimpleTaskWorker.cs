@@ -1573,6 +1573,18 @@ public sealed class SimpleTaskWorker : BackgroundService
             return true;
         }
 
+        // stopCharging по умолчанию не отправляем: симулятор оставляет действие в WAITING
+        // и после этого отклоняет все заказы. Заказ публикуется сразу, робот уезжает
+        // со станции и зарядка прекращается сама (О-14, Routing:Charging:SendStopCharging).
+        if (!options.SendStopCharging)
+        {
+            logger.LogInformation(
+                "Задача {TaskId}: робот {Serial} на зарядке, stopCharging не отправляется (настройка выключена)",
+                task.TaskId,
+                serialNumber);
+            return true;
+        }
+
         try
         {
             // Симулятор держит stopCharging в состоянии WAITING и новый заказ при этом

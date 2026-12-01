@@ -61,6 +61,15 @@ public sealed class ChargingOptions
     public double StopChargingTimeoutSeconds { get; set; } = 30;
 
     /// <summary>
+    /// Отправлять ли роботу <c>stopCharging</c> перед задачей на станции. По умолчанию выключено:
+    /// симулятор оставляет это действие в статусе <c>WAITING</c> и после этого отклоняет все
+    /// заказы с <c>AGV have not FINISHED Actions</c>. Заказ публикуется сразу, робот уезжает
+    /// со станции и зарядка прекращается сама. Включать, только если реальный робот без
+    /// этой команды заказ не принимает.
+    /// </summary>
+    public bool SendStopCharging { get; set; }
+
+    /// <summary>
     /// Проверяет параметры на старте сервиса.
     /// </summary>
     /// <returns>Текст ошибки с полным именем ключа либо <c>null</c>, если параметры корректны.</returns>
