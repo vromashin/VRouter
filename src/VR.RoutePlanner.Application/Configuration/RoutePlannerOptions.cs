@@ -104,6 +104,9 @@ public sealed class RoutePlannerOptions
     /// <summary>Параметры отправки заказов из секции <c>Routing:Order</c>.</summary>
     public OrderOptions Order { get; set; } = new();
 
+    /// <summary>Параметры выдачи движения участками из секции <c>Routing:Segments</c>.</summary>
+    public SegmentOptions Segments { get; set; } = new();
+
     /// <summary>
     /// Проверяет параметры на старте сервиса.
     /// </summary>
@@ -176,6 +179,17 @@ public sealed class RoutePlannerOptions
         if (orderError is not null)
         {
             return orderError;
+        }
+
+        if (Segments is null)
+        {
+            return "Routing:Segments не задан.";
+        }
+
+        var segmentsError = Segments.Validate();
+        if (segmentsError is not null)
+        {
+            return segmentsError;
         }
 
         var values = new[] { thresholds.C1, thresholds.C2, thresholds.C3, thresholds.C4, thresholds.C5 };
