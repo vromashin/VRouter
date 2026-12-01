@@ -9,6 +9,8 @@ namespace VR.RoutePlanner.Application.Robots;
 /// <c>sequenceId</c> из исходного плана, первое ребро — <c>sequenceId + 1</c>.
 /// Обновление содержит узел-якорь (на котором стоит робот) и следующие
 /// <c>releasedNodeCount - 1</c> узлов; все узлы и ребра куска <c>released = true</c>.
+/// Участок продолжается от последнего опубликованного узла заказа
+/// (<c>fromNodeSequenceId</c>): нумерация берется из заказа, а не из состояния робота.
 /// </summary>
 public static class VdaOrderUpdater
 {
@@ -27,6 +29,13 @@ public static class VdaOrderUpdater
     /// Предел обновления по номеру узла: продолжение заканчивается последним узлом участка.
     /// <c>null</c> — кусок задается только <paramref name="releasedNodeCount"/>.
     /// </param>
+    /// <param name="fromNodeSequenceId">
+    /// Последний опубликованный узел заказа: обновление начинается с него как со стыка.
+    /// Задается, когда нумерацию продолжения нельзя брать из состояния робота (участки):
+    /// состояние может сообщить нулевой узел, и продолжение повторило бы уже отправленные узлы.
+    /// <c>null</c> — узел-якорь ищется по <paramref name="lastNodeId"/> и
+    /// <paramref name="lastNodeSequenceId"/>.
+    /// </param>
     /// <returns>Новый план либо <c>null</c>, если обновлять нечего.</returns>
     public static string? BuildUpdate(
         string planJson,
@@ -37,7 +46,8 @@ public static class VdaOrderUpdater
         string? lastNodeId,
         int? lastNodeSequenceId,
         IReadOnlyCollection<string>? reachedNodeIds = null,
-        int? upToNodeSequenceId = null)
+        int? upToNodeSequenceId = null,
+        int? fromNodeSequenceId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(planJson);
 
@@ -52,7 +62,9 @@ public static class VdaOrderUpdater
 
         var allEdges = plan["edges"]?.AsArray() ?? new JsonArray();
 
-        var startIndex = FindStartIndex(allNodes, lastNodeId, lastNodeSequenceId, reachedNodeIds);
+        var startIndex = fromNodeSequenceId is { } fromSequence
+            ? IndexOfSequence(allNodes, fromSequence)
+            : FindStartIndex(allNodes, lastNodeId, lastNodeSequenceId, reachedNodeIds);
         if (startIndex < 0 || startIndex >= allNodes.Count - 1)
         {
             return null;
@@ -178,6 +190,23 @@ public static class VdaOrderUpdater
         return nodes.Count(node =>
             node!["released"]!.GetValue<bool>()
             && !reachedNodeIds.Contains(node["nodeId"]!.GetValue<string>()));
+    }
+
+    /// <summary>
+    /// Индекс узла с номером <paramref name="sequenceId"/> либо <c>-1</c>, если такого узла нет:
+    /// продолжение строится от последнего опубликованного узла заказа, а не от состояния робота.
+    /// </summary>
+    private static int IndexOfSequence(JsonArray nodes, int sequenceId)
+    {
+        for (var index = 0; index < nodes.Count; index++)
+        {
+            if (nodes[index]!["sequenceId"]!.GetValue<int>() == sequenceId)
+            {
+                return index;
+            }
+        }
+
+        return -1;
     }
 
     /// <summary>

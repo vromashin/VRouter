@@ -1349,8 +1349,15 @@ public sealed class RobotOrderService
             .Select(node => node.NodeId)
             .ToHashSet(StringComparer.Ordinal);
 
-        // Продолжение кончается последним узлом следующего участка: нумерация продолжает план,
-        // как у плеч, и растет orderUpdateId.
+        // Продолжение кончается последним узлом следующего участка и начинается со стыка:
+        // последнего опубликованного узла заказа. Нумерация берется из заказа, а не из state
+        // робота: state может прислать нулевой узел, и продолжение повторило бы уже отправленные
+        // узлы - робот отвергает такой update (стенд: 0..14, затем снова 0..24, UPDATE_NOT_ACCEPTED).
+        var publishedThrough = order.Nodes
+            .Where(node => node.Released)
+            .Select(node => (int?)node.SequenceId)
+            .Max();
+
         var updateJson = VdaOrderUpdater.BuildUpdate(
             order.PlanJson,
             order.OrderUpdateId + 1,
@@ -1360,7 +1367,8 @@ public sealed class RobotOrderService
             snapshot.LastNodeId,
             snapshot.LastNodeSequenceId,
             reached,
-            upToNodeSequenceId: next.LastNodeSequenceId);
+            upToNodeSequenceId: next.LastNodeSequenceId,
+            fromNodeSequenceId: publishedThrough);
 
         if (updateJson is null)
         {

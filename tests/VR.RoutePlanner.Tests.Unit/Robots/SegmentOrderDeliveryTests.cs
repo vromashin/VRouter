@@ -149,6 +149,100 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Enabled_ContinuationContainsOnlyNewNodesAndGrowsUpdateId()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+
+        var published = JsonNode.Parse(fixture.Publisher.Orders[0].Payload)!;
+        var update = JsonNode.Parse(fixture.Publisher.Orders[1].Payload)!;
+        var sequences = update["nodes"]!.AsArray()
+            .Select(node => node!["sequenceId"]!.GetValue<int>())
+            .ToList();
+
+        Assert.Equal(0, published["orderUpdateId"]!.GetValue<int>());
+        Assert.Equal(1, update["orderUpdateId"]!.GetValue<int>());
+
+        // Первый узел продолжения - стык с последним опубликованным узлом заказа.
+        var lastPublished = published["nodes"]!.AsArray()[^1]!["sequenceId"]!.GetValue<int>();
+        Assert.Equal(lastPublished, sequences[0]);
+
+        // Остальные узлы только новые и по порядку: уже отправленные не повторяются.
+        Assert.Equal(sequences.OrderBy(sequence => sequence), sequences);
+        Assert.All(sequences.Skip(1), sequence => Assert.True(sequence > lastPublished));
+    }
+
+    [Fact]
+    public async Task Enabled_PublishedNodesCoverRouteWithoutGapsOrDuplicates()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+
+        var published = fixture.Publisher.Orders
+            .SelectMany(message => JsonNode.Parse(message.Payload)!["nodes"]!.AsArray()
+                .Select(node => node!["sequenceId"]!.GetValue<int>()))
+            .ToList();
+
+        // Стык повторяет уже отправленный узел 2, и это единственный повтор.
+        Assert.Equal([0, 2, 2, 4, 6], published);
+        // Без пропусков: маршрут wa0-wa6 покрыт шагом плана.
+        Assert.Equal([0, 2, 4, 6], published.Distinct().OrderBy(sequence => sequence));
+    }
+
+    [Fact]
+    public async Task Enabled_SegmentAlreadyPublished_NoRepeatPublication()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+
+        // Участок целиком укладывается в уже опубликованные узлы 2..6.
+        await fixture.Flow.CreateAsync(
+            [new RouteSegmentDraft(order.OrderId, Serial, 3, 2, 6, $"{order.OrderId}:3")],
+            CancellationToken.None);
+
+        fixture.Time.Now = Now.AddSeconds(10);
+        var updated = fixture.Orders.Orders[order.OrderId];
+        await fixture.Service.ApplyStateAsync(Reached(updated, sequenceId: 4, nodeId: "wa4"), CancellationToken.None);
+
+        // Повторной публикации нет: робот уже получил эти узлы, повтор он отвергнет.
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+        var row = Assert.Single(fixture.Store.Rows, item => item.Sequence == 3);
+        Assert.Equal(RouteSegmentStatus.Planned, row.Status);
+        Assert.Equal(1, fixture.Orders.Orders[order.OrderId].OrderUpdateId);
+    }
+
+    [Fact]
     public async Task Enabled_NextSegmentReserveFails_NoContinuationAndRobotWaitsAtSegmentEnd()
     {
         var fixture = Create(enabled: true);
@@ -477,7 +571,7 @@ public sealed class SegmentOrderDeliveryTests
             segments: segments,
             segmentFlow: flow);
 
-        return new Fixture(service, orders, publisher, engine, store, logger);
+        return new Fixture(service, orders, publisher, engine, store, logger, flow, time);
     }
 
     private static WarehouseNode Node(string code, double x, double y) => new(
@@ -519,7 +613,9 @@ public sealed class SegmentOrderDeliveryTests
         FakePublisher Publisher,
         FakeReservationEngine Engine,
         InMemorySegmentStore Store,
-        RecordingLogger<RobotOrderService> Logger);
+        RecordingLogger<RobotOrderService> Logger,
+        SegmentOrderFlow Flow,
+        TestTimeProvider Time);
 
     /// <summary>
     /// Хранилище участков в памяти: ключ идемпотентности, смена статуса только из ожидаемого,

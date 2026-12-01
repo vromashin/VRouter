@@ -115,6 +115,60 @@ public sealed class OrderUpdateTests
     }
 
     [Fact]
+    public void BuildUpdate_FromLastPublishedNode_IgnoresStaleStateAnchor()
+    {
+        var plan = Plan(5);
+
+        // Состояние робота сообщает нулевой узел, но продолжение участка начинается
+        // с последнего опубликованного узла заказа (4), а не с начала плана.
+        var update = VdaOrderUpdater.BuildUpdate(
+            plan,
+            1,
+            releasedNodeCount: 0,
+            42,
+            DateTimeOffset.UnixEpoch,
+            "wa0",
+            0,
+            upToNodeSequenceId: 8,
+            fromNodeSequenceId: 4);
+
+        Assert.NotNull(update);
+        using var document = JsonDocument.Parse(update!);
+        var root = document.RootElement;
+
+        var nodes = root.GetProperty("nodes");
+        Assert.Equal(3, nodes.GetArrayLength());
+        Assert.Equal([4, 6, 8], Enumerable.Range(0, nodes.GetArrayLength())
+            .Select(index => nodes[index].GetProperty("sequenceId").GetInt32()));
+        Assert.DoesNotContain(
+            Enumerable.Range(0, nodes.GetArrayLength()),
+            index => nodes[index].GetProperty("sequenceId").GetInt32() < 4);
+
+        var edges = root.GetProperty("edges");
+        Assert.Equal(2, edges.GetArrayLength());
+        Assert.Equal(5, edges[0].GetProperty("sequenceId").GetInt32());
+        Assert.Equal(7, edges[1].GetProperty("sequenceId").GetInt32());
+    }
+
+    [Fact]
+    public void BuildUpdate_OnlyPublishedNodesLeft_IsNull()
+    {
+        var plan = Plan(5);
+
+        // Участок целиком укладывается в уже опубликованное: продолжать нечего.
+        Assert.Null(VdaOrderUpdater.BuildUpdate(
+            plan,
+            1,
+            releasedNodeCount: 0,
+            42,
+            DateTimeOffset.UnixEpoch,
+            "wa4",
+            4,
+            upToNodeSequenceId: 4,
+            fromNodeSequenceId: 4));
+    }
+
+    [Fact]
     public void CountUnreachedReleased_CountsOnlyBasePlan()
     {
         var plan = Plan(5);
