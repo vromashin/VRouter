@@ -1,0 +1,412 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Infrastructure.Persistence;
+
+namespace VR.RoutePlanner.Infrastructure.Traffic;
+
+/// <summary>
+/// Резервы в PostgreSQL: вставка окон одной транзакцией, конфликт ловится ограничением
+/// <c>EX_vrt_Reservation_Resource_Time</c>, история пишется в той же транзакции.
+/// </summary>
+public sealed class ReservationEngine : IReservationEngine
+{
+    private const int HistoryReasonLength = 128;
+
+    private readonly IDbContextFactory<RoutePlannerDbContext> _contextFactory;
+    private readonly IOptions<ReservationOptions> _options;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<ReservationEngine> _logger;
+
+    /// <summary>
+    /// Создает движок резервов.
+    /// </summary>
+    /// <param name="contextFactory">Фабрика контекстов базы <c>rms</c>.</param>
+    /// <param name="options">Параметры <c>Routing:Reservation</c>.</param>
+    /// <param name="timeProvider">Источник времени.</param>
+    /// <param name="logger">Логгер.</param>
+    public ReservationEngine(
+        IDbContextFactory<RoutePlannerDbContext> contextFactory,
+        IOptions<ReservationOptions> options,
+        TimeProvider timeProvider,
+        ILogger<ReservationEngine> logger)
+    {
+        ArgumentNullException.ThrowIfNull(contextFactory);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _contextFactory = contextFactory;
+        _options = options;
+        _timeProvider = timeProvider;
+        _logger = logger;
+    }
+
+    /// <inheritdoc />
+    public async Task<ReservationResult> TryReserveAsync(ReservationRequest request, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.RobotId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.OrderId);
+
+        if (request.Windows.Count == 0)
+        {
+            return ReservationResult.Reserved();
+        }
+
+        // Порядок вставки один для всех процессов: ресурсы по возрастанию идентификатора.
+        var windows = ReservationWindows.Sort(request.Windows);
+        var now = _timeProvider.GetUtcNow();
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        var records = new List<ReservationRecord>(windows.Count);
+        foreach (var window in windows)
+        {
+            var record = new ReservationRecord
+            {
+                Id = Guid.NewGuid(),
+                RobotId = request.RobotId,
+                OrderId = request.OrderId,
+                MapVersionId = request.MapVersionId,
+                ResourceId = window.ResourceId,
+                StartTime = window.StartTime,
+                EndTime = window.EndTime,
+                Status = (short)ReservationStatus.Reserved,
+                CreatedAt = now,
+                UpdatedAt = now,
+            };
+
+            records.Add(record);
+            context.Reservations.Add(record);
+        }
+
+        try
+        {
+            await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+        catch (DbUpdateException exception) when (ReservationConflictDetector.IsScheduleConflict(exception))
+        {
+            // Транзакция уже прервана ограничением: откат и чтение владельца отдельным контекстом.
+            context.ChangeTracker.Clear();
+            await transaction.RollbackAsync(ct).ConfigureAwait(false);
+
+            var conflict = await FindConflictAsync(request, windows, ct).ConfigureAwait(false);
+            if (conflict is null)
+            {
+                throw;
+            }
+
+            _logger.LogWarning(
+                "Резерв роботу {RobotId} по заказу {OrderId} заблокирован: ресурс {ResourceId} занят роботом "
+                + "{OwnerRobotId} по заказу {OwnerOrderId} с {StartTime:O} по {EndTime:O}.",
+                request.RobotId,
+                request.OrderId,
+                conflict.ResourceId,
+                conflict.RobotId,
+                conflict.OrderId,
+                conflict.StartTime,
+                conflict.EndTime);
+
+            return ReservationResult.Blocked(
+                conflict.ResourceId,
+                conflict.RobotId,
+                conflict.OrderId,
+                conflict.StartTime,
+                conflict.EndTime);
+        }
+
+        if (_options.Value.HistoryEnabled)
+        {
+            foreach (var record in records)
+            {
+                AppendHistory(context, record, null, record.Status, ReservationReasons.Reserved, now);
+            }
+
+            await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+        return ReservationResult.Reserved();
+    }
+
+    /// <inheritdoc />
+    public async Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        var now = _timeProvider.GetUtcNow();
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var active = await LoadActiveAsync(context, robotId, ct).ConfigureAwait(false);
+        if (active.Count == 0)
+        {
+            return 0;
+        }
+
+        var positions = await ResolvePositionsAsync(context, active, ct).ConfigureAwait(false);
+        var items = active
+            .Select(record => new ReservationProgressItem(
+                record.Id,
+                positions[record.Id],
+                record.StartTime,
+                record.EndTime))
+            .ToList();
+
+        var decisions = ReservationProgress.Resolve(items, lastNodeSequenceId, now);
+        if (decisions.Count == 0)
+        {
+            return 0;
+        }
+
+        var byId = active.ToDictionary(record => record.Id);
+
+        await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        foreach (var decision in decisions)
+        {
+            var record = byId[decision.ReservationId];
+            var from = record.Status;
+            record.Status = (short)decision.Status;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, decision.Reason, now);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+
+        return decisions.Count;
+    }
+
+    /// <inheritdoc />
+    public async Task<int> ReleaseAsync(string robotId, ReservationReleaseReason reason, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        var now = _timeProvider.GetUtcNow();
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var active = await LoadActiveAsync(context, robotId, ct).ConfigureAwait(false);
+        if (active.Count == 0)
+        {
+            return 0;
+        }
+
+        var text = ReservationReasons.Describe(reason);
+
+        await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        foreach (var record in active)
+        {
+            var from = record.Status;
+            record.Status = (short)ReservationStatus.Released;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, text, now);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+
+        return active.Count;
+    }
+
+    /// <inheritdoc />
+    public async Task<int> SweepExpiredAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        var options = _options.Value;
+        var reservedLimit = now - TimeSpan.FromSeconds(options.ReservedExpirySeconds);
+        var occupiedLimit = now - TimeSpan.FromSeconds(options.OccupiedExpirySeconds);
+
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        // Время сравнивается в памяти: SQLite не транслирует сравнение DateTimeOffset, а строк
+        // в этих статусах немного - активные резервы ограничены горизонтом и роботами.
+        var active = await context.Reservations
+            .Where(row =>
+                row.Status == (short)ReservationStatus.Reserved
+                || row.Status == (short)ReservationStatus.Occupied)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var expired = active
+            .Where(row =>
+                (row.Status == (short)ReservationStatus.Reserved && row.UpdatedAt <= reservedLimit)
+                || (row.Status == (short)ReservationStatus.Occupied && row.UpdatedAt <= occupiedLimit))
+            .ToList();
+
+        if (expired.Count == 0)
+        {
+            return 0;
+        }
+
+        await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+
+        foreach (var record in expired)
+        {
+            var from = record.Status;
+            var updatedAt = record.UpdatedAt;
+
+            record.Status = (short)ReservationStatus.Expired;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, ReservationReasons.Expired, now);
+
+            _logger.LogWarning(
+                "Резерв {ReservationId} робота {RobotId} на ресурсе {ResourceId} истёк: статус {FromStatus} "
+                + "без подтверждения с {UpdatedAt:O}, требуется разбор.",
+                record.Id,
+                record.RobotId,
+                record.ResourceId,
+                from,
+                updatedAt);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+
+        return expired.Count;
+    }
+
+    private static Task<List<ReservationRecord>> LoadActiveAsync(
+        RoutePlannerDbContext context,
+        string robotId,
+        CancellationToken ct) =>
+        context.Reservations
+            .Where(row => row.RobotId == robotId
+                && (row.Status == (short)ReservationStatus.Reserved
+                    || row.Status == (short)ReservationStatus.Occupied))
+            .ToListAsync(ct);
+
+    private async Task<ReservationRecord?> FindConflictAsync(
+        ReservationRequest request,
+        IReadOnlyList<ReservationWindow> windows,
+        CancellationToken ct)
+    {
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        var candidates = await context.Reservations
+            .AsNoTracking()
+            .Where(row =>
+                row.Status == (short)ReservationStatus.Reserved
+                || row.Status == (short)ReservationStatus.Occupied)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        foreach (var requested in windows)
+        {
+            var found = candidates
+                .Where(row => row.ResourceId == requested.ResourceId
+                    && requested.Overlaps(row.StartTime, row.EndTime)
+                    && !(row.RobotId == request.RobotId && row.OrderId == request.OrderId))
+                .OrderBy(row => row.StartTime)
+                .FirstOrDefault();
+
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Порядок ресурса в плане заказа: номер узла из <c>vrt_RobotOrderNode</c> для ресурса-узла,
+    /// иначе <c>Sequence</c> ребра из <c>vrt_TrafficResourceEdge</c>. <c>null</c>, если порядка нет.
+    /// </summary>
+    private static async Task<Dictionary<Guid, int?>> ResolvePositionsAsync(
+        RoutePlannerDbContext context,
+        IReadOnlyList<ReservationRecord> active,
+        CancellationToken ct)
+    {
+        var orderIds = active.Select(row => row.OrderId).Distinct(StringComparer.Ordinal).ToList();
+        var resourceIds = active.Select(row => row.ResourceId).Distinct().ToList();
+
+        var orderNodes = await context.RobotOrderNodes
+            .AsNoTracking()
+            .Where(node => orderIds.Contains(node.OrderId))
+            .Select(node => new { node.OrderId, node.NodeId, node.SequenceId })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var nodeIds = orderNodes.Select(node => node.NodeId).Distinct(StringComparer.Ordinal).ToList();
+
+        var nodeLinks = await context.TrafficResourceNodes
+            .AsNoTracking()
+            .Where(link => resourceIds.Contains(link.TrafficResourceId))
+            .Select(link => new { link.TrafficResourceId, link.NodeId })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var edgeSequences = await context.TrafficResourceEdges
+            .AsNoTracking()
+            .Where(link => resourceIds.Contains(link.TrafficResourceId))
+            .GroupBy(link => link.TrafficResourceId)
+            .Select(group => new { ResourceId = group.Key, Sequence = group.Min(link => link.Sequence) })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        // Узел плана заказа хранит строковый NodeId, а ресурс ссылается на Nodes.Id: мост - таблица Nodes.
+        var graphNodes = await context.Nodes
+            .AsNoTracking()
+            .Where(node => nodeIds.Contains(node.NodeId))
+            .Select(node => new { node.Id, node.NodeId })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var nodePositions = (from orderNode in orderNodes
+                             join graphNode in graphNodes on orderNode.NodeId equals graphNode.NodeId
+                             join link in nodeLinks on graphNode.Id equals link.NodeId
+                             select new { orderNode.OrderId, link.TrafficResourceId, orderNode.SequenceId })
+            .GroupBy(row => (row.OrderId, row.TrafficResourceId))
+            .ToDictionary(group => group.Key, group => group.Min(row => row.SequenceId));
+
+        var edgeByResource = edgeSequences.ToDictionary(row => row.ResourceId, row => row.Sequence);
+
+        var positions = new Dictionary<Guid, int?>(active.Count);
+        foreach (var record in active)
+        {
+            if (nodePositions.TryGetValue((record.OrderId, record.ResourceId), out var nodeSequence))
+            {
+                positions[record.Id] = nodeSequence;
+                continue;
+            }
+
+            positions[record.Id] = edgeByResource.TryGetValue(record.ResourceId, out var edgeSequence)
+                ? edgeSequence
+                : null;
+        }
+
+        return positions;
+    }
+
+    private void AppendHistory(
+        RoutePlannerDbContext context,
+        ReservationRecord record,
+        short? fromStatus,
+        short toStatus,
+        string reason,
+        DateTimeOffset changedAt)
+    {
+        if (!_options.Value.HistoryEnabled)
+        {
+            return;
+        }
+
+        var text = reason.Length > HistoryReasonLength ? reason[..HistoryReasonLength] : reason;
+
+        context.ReservationHistory.Add(new ReservationHistoryRecord
+        {
+            Id = Guid.NewGuid(),
+            ReservationId = record.Id,
+            RobotId = record.RobotId,
+            ResourceId = record.ResourceId,
+            FromStatus = fromStatus,
+            ToStatus = toStatus,
+            Reason = text,
+            ChangedAt = changedAt,
+        });
+    }
+}

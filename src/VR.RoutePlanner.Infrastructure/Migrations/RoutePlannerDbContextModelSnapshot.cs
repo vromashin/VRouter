@@ -117,6 +117,102 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                     b.ToTable("vrt_MapVersion", "public");
                 });
 
+            modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.ReservationHistoryRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("ChangedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short?>("FromStatus")
+                        .HasColumnType("smallint");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<Guid>("ReservationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ResourceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RobotId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<short>("ToStatus")
+                        .HasColumnType("smallint");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ReservationId")
+                        .HasDatabaseName("IX_vrt_ReservationHistory_ReservationId");
+
+                    b.ToTable("vrt_ReservationHistory", "public");
+                });
+
+            modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.ReservationRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short?>("Direction")
+                        .HasColumnType("smallint");
+
+                    b.Property<DateTimeOffset>("EndTime")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("MapVersionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("OrderId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid>("ResourceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("RobotId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<Guid?>("SegmentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("StartTime")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<short>("Status")
+                        .HasColumnType("smallint");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("EndTime")
+                        .HasDatabaseName("IX_vrt_Reservation_EndTime");
+
+                    b.HasIndex("OrderId")
+                        .HasDatabaseName("IX_vrt_Reservation_OrderId");
+
+                    b.HasIndex("RobotId", "Status")
+                        .HasDatabaseName("IX_vrt_Reservation_Robot_Status");
+
+                    b.ToTable("vrt_Reservation", "public");
+                });
+
             modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.ResourceConflictRecord", b =>
                 {
                     b.Property<Guid>("ResourceId")

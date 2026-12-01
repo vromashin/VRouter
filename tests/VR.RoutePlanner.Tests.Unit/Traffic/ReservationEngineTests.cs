@@ -1,0 +1,299 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Infrastructure.Persistence;
+using VR.RoutePlanner.Infrastructure.Traffic;
+using VR.RoutePlanner.Tests.Unit.Robots;
+using VR.RoutePlanner.Tests.Unit.Support;
+using Xunit;
+
+namespace VR.RoutePlanner.Tests.Unit.Traffic;
+
+/// <summary>
+/// Логика движка резервов на SQLite: вставка, освобождение, свип и запись истории.
+/// Конфликт по ограничению PostgreSQL проверяется интеграционным тестом: в SQLite ограничения
+/// <c>tstzrange</c> нет.
+/// </summary>
+public sealed class ReservationEngineTests
+{
+    private static readonly DateTimeOffset Start = new(2026, 12, 1, 12, 0, 0, TimeSpan.Zero);
+    private const string Robot = "AGV-01";
+    private const string Order = "ORD_1";
+
+    [Fact]
+    public async Task TryReserveAsync_WritesReservationsAndHistory()
+    {
+        using var fixture = Fixture.Create();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(second, Start.AddSeconds(20), Start.AddSeconds(30)),
+                new ReservationWindow(first, Start, Start.AddSeconds(10)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+
+        var reservations = await fixture.ReadReservationsAsync();
+        Assert.Equal(2, reservations.Count);
+        Assert.All(reservations, row => Assert.Equal((short)ReservationStatus.Reserved, row.Status));
+        Assert.All(reservations, row => Assert.Equal(Robot, row.RobotId));
+        Assert.All(reservations, row => Assert.Equal(Order, row.OrderId));
+
+        var history = await fixture.ReadHistoryAsync();
+        Assert.Equal(2, history.Count);
+        Assert.All(history, row => Assert.Null(row.FromStatus));
+        Assert.All(history, row => Assert.Equal((short)ReservationStatus.Reserved, row.ToStatus));
+        Assert.All(history, row => Assert.Equal(ReservationReasons.Reserved, row.Reason));
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_WhenHistoryDisabled_WritesNoHistory()
+    {
+        using var fixture = Fixture.Create(options => options.HistoryEnabled = false);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(Guid.NewGuid(), Start, Start.AddSeconds(10)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        Assert.Single(await fixture.ReadReservationsAsync());
+        Assert.Empty(await fixture.ReadHistoryAsync());
+    }
+
+    [Fact]
+    public async Task MarkOccupiedAsync_ReleasesPassedNodesAndOccupiesCurrent()
+    {
+        using var fixture = Fixture.Create();
+        var resources = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        await fixture.SeedOrderAsync(Robot, Order, resources);
+
+        foreach (var resource in resources)
+        {
+            await fixture.SeedReservationAsync(Robot, Order, resource, ReservationStatus.Reserved, Start, Start.AddMinutes(5));
+        }
+
+        var changed = await fixture.Engine.MarkOccupiedAsync(Robot, lastNodeSequenceId: 2, CancellationToken.None);
+
+        Assert.Equal(2, changed);
+
+        var byResource = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Released, byResource[resources[0]].Status);
+        Assert.Equal((short)ReservationStatus.Occupied, byResource[resources[1]].Status);
+        Assert.Equal((short)ReservationStatus.Reserved, byResource[resources[2]].Status);
+
+        var history = await fixture.ReadHistoryAsync();
+        Assert.Equal(2, history.Count);
+        Assert.Contains(history, row => row.Reason == ReservationProgress.ReasonPassed);
+        Assert.Contains(history, row => row.Reason == ReservationProgress.ReasonOccupied);
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_ReleasesActiveReservationsOnly()
+    {
+        using var fixture = Fixture.Create();
+        var active = Guid.NewGuid();
+        var occupied = Guid.NewGuid();
+        var done = Guid.NewGuid();
+
+        await fixture.SeedReservationAsync(Robot, Order, active, ReservationStatus.Reserved, Start, Start.AddMinutes(1));
+        await fixture.SeedReservationAsync(Robot, Order, occupied, ReservationStatus.Occupied, Start, Start.AddMinutes(1));
+        await fixture.SeedReservationAsync(Robot, Order, done, ReservationStatus.Released, Start, Start.AddMinutes(1));
+
+        var released = await fixture.Engine.ReleaseAsync(Robot, ReservationReleaseReason.Completed, CancellationToken.None);
+
+        Assert.Equal(2, released);
+
+        var rows = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Released, rows[active].Status);
+        Assert.Equal((short)ReservationStatus.Released, rows[occupied].Status);
+        Assert.Equal((short)ReservationStatus.Released, rows[done].Status);
+
+        var history = await fixture.ReadHistoryAsync();
+        Assert.Equal(2, history.Count);
+        Assert.All(history, row => Assert.Equal(ReservationReasons.Describe(ReservationReleaseReason.Completed), row.Reason));
+    }
+
+    [Fact]
+    public async Task ReleaseAsync_UnknownRobot_ReturnsZero()
+    {
+        using var fixture = Fixture.Create();
+
+        var released = await fixture.Engine.ReleaseAsync("AGV-99", ReservationReleaseReason.Cancelled, CancellationToken.None);
+
+        Assert.Equal(0, released);
+    }
+
+    [Fact]
+    public async Task SweepExpiredAsync_ExpiresOverdueAndWarns()
+    {
+        using var fixture = Fixture.Create();
+        var staleReserved = Guid.NewGuid();
+        var staleOccupied = Guid.NewGuid();
+        var fresh = Guid.NewGuid();
+
+        // Сроки из умолчаний: RESERVED 300 с, OCCUPIED 600 с.
+        await fixture.SeedReservationAsync(
+            Robot, Order, staleReserved, ReservationStatus.Reserved,
+            Start, Start.AddMinutes(10), updatedAt: Start);
+        await fixture.SeedReservationAsync(
+            Robot, Order, staleOccupied, ReservationStatus.Occupied,
+            Start, Start.AddMinutes(10), updatedAt: Start);
+        await fixture.SeedReservationAsync(
+            Robot, Order, fresh, ReservationStatus.Reserved,
+            Start, Start.AddMinutes(10), updatedAt: Start.AddSeconds(650));
+
+        var expired = await fixture.Engine.SweepExpiredAsync(Start.AddSeconds(700), CancellationToken.None);
+
+        Assert.Equal(2, expired);
+
+        var rows = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Expired, rows[staleReserved].Status);
+        Assert.Equal((short)ReservationStatus.Expired, rows[staleOccupied].Status);
+        Assert.Equal((short)ReservationStatus.Reserved, rows[fresh].Status);
+
+        var warnings = fixture.Logger.Warnings;
+        Assert.Equal(2, warnings.Count);
+        Assert.All(warnings, warning => Assert.Contains("требуется разбор", warning, StringComparison.Ordinal));
+
+        var history = await fixture.ReadHistoryAsync();
+        Assert.Equal(2, history.Count);
+        Assert.All(history, row => Assert.Equal(ReservationReasons.Expired, row.Reason));
+        Assert.All(history, row => Assert.Equal((short)ReservationStatus.Expired, row.ToStatus));
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private Fixture(
+            SqliteContextFactory factory,
+            ReservationEngine engine,
+            RecordingLogger<ReservationEngine> logger,
+            TestTimeProvider time)
+        {
+            Factory = factory;
+            Engine = engine;
+            Logger = logger;
+            Time = time;
+        }
+
+        public SqliteContextFactory Factory { get; }
+
+        public ReservationEngine Engine { get; }
+
+        public RecordingLogger<ReservationEngine> Logger { get; }
+
+        public TestTimeProvider Time { get; }
+
+        public static Fixture Create(Action<ReservationOptions>? configure = null)
+        {
+            var factory = SqliteContextFactory.Create();
+            var options = new ReservationOptions();
+            configure?.Invoke(options);
+
+            var logger = new RecordingLogger<ReservationEngine>();
+            var time = new TestTimeProvider(Start);
+            var engine = new ReservationEngine(factory, Options.Create(options), time, logger);
+
+            return new Fixture(factory, engine, logger, time);
+        }
+
+        /// <summary>
+        /// Заводит заказ робота и ресурсы-узлы: узел плана <c>N1..Nn</c> связан с ресурсом.
+        /// </summary>
+        public async Task SeedOrderAsync(string robotId, string orderId, IReadOnlyList<Guid> resources)
+        {
+            await using var context = Factory.CreateDbContext();
+
+            // Таблицы склада исключены из миграций EF, поэтому EnsureCreated их не создает.
+            await context.Database.ExecuteSqlRawAsync(
+                """CREATE TABLE IF NOT EXISTS "Nodes" ("Id" TEXT NOT NULL PRIMARY KEY, "NodeId" TEXT NOT NULL);""");
+
+            context.RobotOrders.Add(new RobotOrderRecord
+            {
+                OrderId = orderId,
+                AgvSerialNumber = robotId,
+                OrderUpdateId = 1,
+                Status = "ASSIGNED",
+                ReleasedNodeCount = 0,
+                CreatedAt = Start,
+            });
+
+            for (var index = 0; index < resources.Count; index++)
+            {
+                var nodeCode = $"N{index + 1}";
+                var nodeId = Guid.NewGuid();
+
+                await context.Database.ExecuteSqlRawAsync(
+                    """INSERT INTO "Nodes" ("Id", "NodeId") VALUES ({0}, {1});""",
+                    nodeId,
+                    nodeCode);
+
+                context.TrafficResourceNodes.Add(new TrafficResourceNodeRecord
+                {
+                    TrafficResourceId = resources[index],
+                    NodeId = nodeId,
+                    AgvProfile = "test",
+                });
+
+                context.RobotOrderNodes.Add(new RobotOrderNodeRecord
+                {
+                    OrderId = orderId,
+                    SequenceId = index + 1,
+                    NodeId = nodeCode,
+                    Released = true,
+                    Reached = false,
+                    ActionCount = 0,
+                });
+            }
+
+            await context.SaveChangesAsync();
+        }
+
+        public async Task SeedReservationAsync(
+            string robotId,
+            string orderId,
+            Guid resourceId,
+            ReservationStatus status,
+            DateTimeOffset start,
+            DateTimeOffset end,
+            DateTimeOffset? updatedAt = null)
+        {
+            await using var context = Factory.CreateDbContext();
+
+            context.Reservations.Add(new ReservationRecord
+            {
+                Id = Guid.NewGuid(),
+                RobotId = robotId,
+                OrderId = orderId,
+                MapVersionId = Guid.Empty,
+                ResourceId = resourceId,
+                StartTime = start,
+                EndTime = end,
+                Status = (short)status,
+                CreatedAt = updatedAt ?? Start,
+                UpdatedAt = updatedAt ?? Start,
+            });
+
+            await context.SaveChangesAsync();
+        }
+
+        public async Task<List<ReservationRecord>> ReadReservationsAsync()
+        {
+            await using var context = Factory.CreateDbContext();
+            return await context.Reservations.AsNoTracking().ToListAsync();
+        }
+
+        public async Task<List<ReservationHistoryRecord>> ReadHistoryAsync()
+        {
+            await using var context = Factory.CreateDbContext();
+            return await context.ReservationHistory.AsNoTracking().ToListAsync();
+        }
+
+        public void Dispose() => Factory.Dispose();
+    }
+}

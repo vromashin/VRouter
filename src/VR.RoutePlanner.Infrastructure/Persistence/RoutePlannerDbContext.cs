@@ -49,6 +49,12 @@ public sealed class RoutePlannerDbContext : DbContext
     /// <summary>Узлы заказов роботам.</summary>
     public DbSet<RobotOrderNodeRecord> RobotOrderNodes => Set<RobotOrderNodeRecord>();
 
+    /// <summary>Резервы ресурсов на интервалы времени.</summary>
+    public DbSet<ReservationRecord> Reservations => Set<ReservationRecord>();
+
+    /// <summary>История переходов статусов резервов.</summary>
+    public DbSet<ReservationHistoryRecord> ReservationHistory => Set<ReservationHistoryRecord>();
+
     /// <summary>Строки карт склада (только чтение).</summary>
     public DbSet<RmsMapRecord> Maps => Set<RmsMapRecord>();
 
@@ -130,6 +136,46 @@ public sealed class RoutePlannerDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(record => record.OrderId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ReservationRecord>(builder =>
+        {
+            builder.ToTable("vrt_Reservation", "public");
+            builder.HasKey(record => record.Id);
+            builder.Property(record => record.RobotId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.OrderId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.MapVersionId).HasColumnType("uuid");
+            builder.Property(record => record.ResourceId).HasColumnType("uuid");
+            builder.Property(record => record.SegmentId).HasColumnType("uuid");
+            builder.Property(record => record.StartTime).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.EndTime).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.Direction).HasColumnType("smallint");
+            builder.Property(record => record.Status).HasColumnType("smallint");
+            builder.Property(record => record.CreatedAt).HasColumnType("timestamp with time zone");
+            builder.Property(record => record.UpdatedAt).HasColumnType("timestamp with time zone");
+
+            // Имена индексов совпадают с миграцией этапа 3: их сверяет ModelSchemaTests.
+            builder.HasIndex(record => new { record.RobotId, record.Status })
+                .HasDatabaseName("IX_vrt_Reservation_Robot_Status");
+            builder.HasIndex(record => record.OrderId)
+                .HasDatabaseName("IX_vrt_Reservation_OrderId");
+            builder.HasIndex(record => record.EndTime)
+                .HasDatabaseName("IX_vrt_Reservation_EndTime");
+        });
+
+        modelBuilder.Entity<ReservationHistoryRecord>(builder =>
+        {
+            builder.ToTable("vrt_ReservationHistory", "public");
+            builder.HasKey(record => record.Id);
+            builder.Property(record => record.ReservationId).HasColumnType("uuid");
+            builder.Property(record => record.RobotId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.ResourceId).HasColumnType("uuid");
+            builder.Property(record => record.FromStatus).HasColumnType("smallint");
+            builder.Property(record => record.ToStatus).HasColumnType("smallint");
+            builder.Property(record => record.Reason).HasMaxLength(128).IsRequired();
+            builder.Property(record => record.ChangedAt).HasColumnType("timestamp with time zone");
+            builder.HasIndex(record => record.ReservationId)
+                .HasDatabaseName("IX_vrt_ReservationHistory_ReservationId");
         });
 
         modelBuilder.Entity<EdgePassabilityRecord>(builder =>

@@ -84,6 +84,12 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IValidateOptions<ChargingOptions>, ChargingOptionsValidator>());
 
+        services.AddOptions<ReservationOptions>()
+            .Bind(configuration.GetSection(ReservationOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<ReservationOptions>, ReservationOptionsValidator>());
+
         services.AddMemoryCache();
 
         // Очередь задач робота: одна на все источники (О-1). Регистрируется здесь, а не в Workers,
@@ -119,6 +125,10 @@ public static class ServiceCollectionExtensions
         // настоящим диспетчером. Api получает заглушку со своей пустой памятью (риск Р-2).
         services.AddSingleton<ITrafficResourceLookup, TrafficResourceLookup>();
         services.AddSingleton<TrafficReservationRegistry>();
+
+        // Движок резервов этапа 3: таблица vrt_Reservation и ограничение БД. Старый путь
+        // через TrafficReservationRegistry пока остается, перевод TrafficCoordinator - шаг 3.
+        services.TryAddSingleton<IReservationEngine, ReservationEngine>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
         services.AddSingleton<MqttRobotStateReader>();
         services.AddSingleton<IRobotVisualizationReader>(
