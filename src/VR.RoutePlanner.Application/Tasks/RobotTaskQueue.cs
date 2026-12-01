@@ -48,6 +48,12 @@ public sealed class RobotTaskQueue
     /// </summary>
     public const string CodeChargingNotStopped = "CHARGING_NOT_STOPPED";
 
+    /// <summary>
+    /// Код возврата задачи в очередь: свободных кандидатов нет, все коридоры заняты чужими
+    /// резервами трафика (<c>TRAFFIC_BLOCKED</c>), заказ не создан.
+    /// </summary>
+    public const string CodeCapacityBlocked = "CAPACITY_BLOCKED";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, RobotTaskQueueItem> _items = new(StringComparer.Ordinal);
     private readonly IOptions<TaskQueueOptions> _options;

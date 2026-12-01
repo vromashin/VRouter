@@ -124,10 +124,9 @@ public static class ServiceCollectionExtensions
         // Трафик: владельцем резервов объявлен только Workers, он перекрывает ITrafficCoordinator
         // настоящим диспетчером. Api получает заглушку со своей пустой памятью (риск Р-2).
         services.AddSingleton<ITrafficResourceLookup, TrafficResourceLookup>();
-        services.AddSingleton<TrafficReservationRegistry>();
 
-        // Движок резервов этапа 3: таблица vrt_Reservation и ограничение БД. Старый путь
-        // через TrafficReservationRegistry пока остается, перевод TrafficCoordinator - шаг 3.
+        // Движок резервов этапа 3: таблица vrt_Reservation и ограничение БД. TrafficCoordinator
+        // работает только через него, резервов в памяти процесса больше нет.
         services.TryAddSingleton<IReservationEngine, ReservationEngine>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
         services.AddSingleton<MqttRobotStateReader>();

@@ -233,6 +233,7 @@ internal sealed class WorkerStand
         Time = created.Time;
         States = created.States;
         Service = created.Service;
+        Traffic = created.Traffic;
         States.Snapshots[OrderTestData.Serial] = Snapshot(OrderTestData.Serial);
 
         Agvs = new FakeAgvRepository();
@@ -322,6 +323,9 @@ internal sealed class WorkerStand
     /// <summary>Блокировка робота: общая для диспетчера задач и автопереездов.</summary>
     public IRobotOperationLock RobotLock { get; }
     public RobotOrderService Service { get; }
+
+    /// <summary>Подставной трафик: позволяет отказать конкретному роботу в резерве.</summary>
+    public FakeTrafficCoordinator Traffic { get; }
 
     /// <summary>Журнал обработчика: по нему проверяются причины отказов.</summary>
     public RecordingLogger<SimpleTaskWorker> Log { get; } = new();

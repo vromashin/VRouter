@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Graph;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Legacy;
@@ -586,7 +587,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             // и его заказ даже в те первые мгновения, когда заказ еще не создан.
             _registry.TryStart(task.TaskId, robot.SerialNumber);
 
-            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt, robotLock), ct);
+            Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt, robotLock, candidates), ct);
             return true;
         }
 
@@ -1384,12 +1385,17 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="ct">Токен отмены.</param>
     /// <param name="enqueuedAt">Момент постановки задачи в очередь: возврат в очередь его сохраняет (О-15).</param>
     /// <param name="robotLock">Блокировка робота, взятая диспетчером: освобождается после публикации заказа.</param>
+    /// <param name="candidates">
+    /// Свободные роботы на момент выдачи: при конфликте резерва трафика заказ пробуется
+    /// следующему кандидату в том же порядке предпочтения.
+    /// </param>
     internal async Task ExecuteAsync(
         WmsTask task,
         string serialNumber,
         CancellationToken ct,
         DateTimeOffset? enqueuedAt = null,
-        IAsyncDisposable? robotLock = null)
+        IAsyncDisposable? robotLock = null,
+        IReadOnlyList<RobotCandidate>? candidates = null)
     {
         RobotOrder? order = null;
         try
@@ -1505,6 +1511,26 @@ public sealed class SimpleTaskWorker : BackgroundService
                 "Задача {TaskId}: исполнение прервано остановкой сервиса, робот {Serial}",
                 task.TaskId,
                 serialNumber);
+        }
+        catch (OrderRejectedException exception) when (
+            string.Equals(exception.Reason, TrafficReservationResult.ReasonBlocked, StringComparison.Ordinal))
+        {
+            // Конфликт резерва (этап 3): заказ этому роботу не выдан, следующий кандидат
+            // может взять задачу сразу, без возврата в очередь и без паузы.
+            if (await TryContinueWithNextCandidateAsync(task, serialNumber, candidates, enqueuedAt, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            logger.LogWarning(
+                "Задача {TaskId}: робот {Serial} не получил заказ, все коридоры заняты резервами трафика ({Message})",
+                task.TaskId,
+                serialNumber,
+                exception.Message);
+
+            // Свободных кандидатов нет: задача возвращается в очередь с причиной CAPACITY_BLOCKED.
+            RequeueCapacityBlocked(task, serialNumber, enqueuedAt);
+            return;
         }
         catch (Exception exception)
         {
@@ -1773,6 +1799,106 @@ public sealed class SimpleTaskWorker : BackgroundService
             reason);
 
         return requeued;
+    }
+
+    /// <summary>
+    /// Конфликт резерва трафика при выдаче заказа (этап 3): сразу пробуется следующий кандидат
+    /// в том же порядке предпочтения, что у диспетчера (<see cref="RobotCandidateSelector"/>),
+    /// без возврата задачи в очередь. Заказ к этому моменту не создан, роботу ничего не
+    /// публиковалось, поэтому смена робота не оставляет следов в <c>vrt_RobotOrder</c>.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="blockedSerial">Робот, которому коридор занят.</param>
+    /// <param name="candidates">Свободные роботы на момент выдачи.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если задача передана следующему кандидату.</returns>
+    private async Task<bool> TryContinueWithNextCandidateAsync(
+        WmsTask task,
+        string blockedSerial,
+        IReadOnlyList<RobotCandidate>? candidates,
+        DateTimeOffset? enqueuedAt,
+        CancellationToken ct)
+    {
+        var remaining = candidates?
+            .Where(candidate => !string.Equals(candidate.SerialNumber, blockedSerial, StringComparison.Ordinal))
+            .ToList();
+
+        if (remaining is null || remaining.Count == 0)
+        {
+            return false;
+        }
+
+        var next = await SelectRobotAsync(task, remaining, ct).ConfigureAwait(false);
+        if (next is null)
+        {
+            return false;
+        }
+
+        var nextRobotLock = await _robotLock
+            .TryEnterAsync(next.SerialNumber, RobotLockWait, ct)
+            .ConfigureAwait(false);
+        if (nextRobotLock is null)
+        {
+            logger.LogInformation(
+                "Задача {TaskId}: коридор занят для робота {Blocked}, следующий кандидат {Serial} занят другим компонентом",
+                task.TaskId,
+                blockedSerial,
+                next.SerialNumber);
+            return false;
+        }
+
+        logger.LogInformation(
+            "Задача {TaskId}: коридор занят для робота {Blocked}, заказ пробуется роботу {Serial}",
+            task.TaskId,
+            blockedSerial,
+            next.SerialNumber);
+
+        // Робот занят на время повторной попытки: диспетчер не выдаст ему вторую задачу.
+        _busyRobots[next.SerialNumber] = task.TaskId;
+
+        // О-10: отмена ищет исполнение по реестру, поэтому запись переводится на нового робота.
+        _registry.Forget(task.TaskId);
+        _registry.TryStart(task.TaskId, next.SerialNumber);
+
+        try
+        {
+            await ExecuteAsync(task, next.SerialNumber, ct, enqueuedAt, nextRobotLock, remaining)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            _busyRobots.TryRemove(next.SerialNumber, out _);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Возврат задачи в очередь, когда свободных кандидатов нет, а все коридоры заняты чужими
+    /// резервами: причина <see cref="RobotTaskQueue.CodeCapacityBlocked"/>. Пауза того же типа,
+    /// что у отказа принятия заказа: удвоение от <c>Routing:Charging:RetryDelaySeconds</c> на робота.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, которому коридор занят.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
+    private void RequeueCapacityBlocked(WmsTask task, string serialNumber, DateTimeOffset? enqueuedAt)
+    {
+        var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
+        var delay = AcceptanceRetryDelay(attempts);
+        _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
+
+        var requeued = Requeue(task, enqueuedAt, RobotTaskQueue.CodeCapacityBlocked);
+
+        logger.LogWarning(
+            "Задача {TaskId}: свободных кандидатов нет, робот {Serial}, попытка {Attempt}, пауза {Delay:F0} с, "
+            + "задача возвращена в очередь ({Queued}), причина {Reason}",
+            task.TaskId,
+            serialNumber,
+            attempts,
+            delay.TotalSeconds,
+            requeued.Queued,
+            RobotTaskQueue.CodeCapacityBlocked);
     }
 
     /// <summary>

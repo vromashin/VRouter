@@ -1,0 +1,32 @@
+Этап 3, шаг 2: TrafficCoordinator на движке резервов, свип, CAPACITY_BLOCKED.
+Дата: 2026-12-01. Ветка: ai/stage3-reservation.
+
+Сборка
+  dotnet build VR.RoutePlanner.sln -c Release
+  Сборка успешно завершена.
+  Предупреждений: 0
+  Ошибок: 0
+
+Тесты
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+
+  Пройден!: не пройдено 0, пройдено   1, пропущено 0, всего   1 - Tests.Load (net9.0)
+  Пройден!: не пройдено 0, пройдено   1, пропущено 0, всего   1 - Tests.Simulation (net9.0)
+  Пройден!: не пройдено 0, пройдено  13, пропущено 0, всего  13 - Tests.Contracts (net9.0)
+  Пройден!: не пройдено 0, пройдено 603, пропущено 0, всего 603 - Tests.Unit (net9.0)
+  Пройден!: не пройдено 0, пройдено  49, пропущено 0, всего  49 - Tests.Integration (net9.0)
+
+Что покрыто новыми и переписанными тестами
+  Traffic.TrafficCoordinatorTests (FakeReservationEngine вместо регистра):
+    окна горизонта и HeadwaySeconds уходят в движок, конфликт двух роботов дает Blocked
+    с владельцем, state переводит резервы по lastNodeSequenceId, ReleaseAsync снимает
+    резервы робота, SweepAsync отдает движку момент времени, нет ресурсов - NoResource.
+  Tasks.TaskTrafficCapacityTests: первый кандидат получает TRAFFIC_BLOCKED - задача уходит
+    второму кандидату (98001 -> 98003); единственный кандидат заблокирован - задача
+    возвращена в очередь с CAPACITY_BLOCKED и паузой робота, повторной выдачи нет.
+  Workers.TrafficReservationSweepWorkerTests: период свипа из Routing:Reservation:SweepSeconds,
+    SweepOnceAsync отдает движку текущий момент источника времени, истекший резерв снимается.
+
+Не проверено в моей роли (нужен стенд/PostgreSQL)
+  - Реальный ReservationEngine и ограничение EX_vrt_Reservation_Resource_Time на стенде.
+  - Отсутствие висящих OCCUPIED после сценариев очереди и автопереездов.

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
@@ -7,110 +8,49 @@ using Xunit;
 namespace VR.RoutePlanner.Tests.Unit.Traffic;
 
 /// <summary>
-/// Диспетчер трафика: добор горизонта, отсутствие дублей владельцев, грейс после проезда,
-/// снятие терминальным статусом, свип и <c>TRAFFIC_NO_RESOURCE</c>.
+/// Диспетчер трафика этапа 3: окна резервов ставятся через <see cref="IReservationEngine"/>,
+/// <c>state</c> двигает резервы по последнему узлу, отказ возвращает владельца ресурса,
+/// свип отдает движку момент времени.
 /// </summary>
 public sealed class TrafficCoordinatorTests
 {
     private static readonly DateTimeOffset Start = new(2026, 11, 23, 10, 0, 0, TimeSpan.Zero);
 
     [Fact]
-    public async Task OnState_AddsHorizon_AndSecondStateDoesNotDuplicateOwners()
+    public async Task TryReserveForOrder_ReservesHorizonWindowsThroughEngine()
     {
         var map = Map(nodeCount: 6, edgeCount: 5);
-        var (coordinator, registry, time) = Create(map);
+        var (coordinator, engine, _) = Create(map);
 
-        var snapshot = TrafficFixtures.Snapshot(lastNodeSequenceId: 0);
-        var first = await coordinator.OnStateAsync(snapshot, TrafficFixtures.Plan(6), CancellationToken.None);
-        Assert.True(first.Accepted);
-
-        time.Now = Start.AddSeconds(1);
-        var second = await coordinator.OnStateAsync(snapshot, TrafficFixtures.Plan(6), CancellationToken.None);
-        Assert.True(second.Accepted);
-
-        var reservations = registry.GetOwnerReservations(snapshot.SerialNumber!);
-        Assert.Equal(reservations.Count, reservations.Select(item => item.ResourceId).Distinct().Count());
-        Assert.All(reservations, item => Assert.Equal(Start.AddSeconds(1), item.RenewedAt));
-    }
-
-    [Fact]
-    public async Task OnState_PassedResource_GoesToGrace()
-    {
-        var map = Map(nodeCount: 6, edgeCount: 5);
-        var (coordinator, registry, time) = Create(map);
-
-        await coordinator.OnStateAsync(
+        var result = await coordinator.TryReserveForOrderAsync(
             TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
             TrafficFixtures.Plan(6),
             CancellationToken.None);
 
-        time.Now = Start.AddSeconds(5);
-        await coordinator.OnStateAsync(
-            TrafficFixtures.Snapshot(lastNodeSequenceId: 6),
-            TrafficFixtures.Plan(6),
-            CancellationToken.None);
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+        Assert.Equal("98001", request.RobotId);
+        Assert.Equal("ORD_04331", request.OrderId);
+        Assert.Equal(TrafficFixtures.MapVersionId, request.MapVersionId);
+        Assert.NotEmpty(request.Windows);
 
-        var reservations = registry.GetOwnerReservations("98001");
-        Assert.Contains(reservations, item => item.PassedAt is not null);
-        Assert.Contains(reservations, item => item.PassedAt is null);
-    }
+        // Окно = горизонт от текущего момента (ReservationHorizonSeconds) плюс HeadwaySeconds с двух сторон.
+        Assert.All(request.Windows, window =>
+        {
+            Assert.Equal(Start.AddSeconds(-2), window.StartTime);
+            Assert.Equal(Start.AddSeconds(32), window.EndTime);
+        });
 
-    [Fact]
-    public async Task Release_RemovesAllReservationsOfRobot()
-    {
-        var map = Map(nodeCount: 6, edgeCount: 5);
-        var (coordinator, registry, _) = Create(map);
-
-        await coordinator.OnStateAsync(
-            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
-            TrafficFixtures.Plan(6),
-            CancellationToken.None);
-
-        var released = await coordinator.ReleaseAsync("98001", CancellationToken.None);
-
-        Assert.True(released > 0);
-        Assert.Empty(registry.GetOwnerReservations("98001"));
-    }
-
-    [Fact]
-    public async Task Sweep_ReleasesReservationsWithoutState()
-    {
-        var map = Map(nodeCount: 6, edgeCount: 5);
-        var (coordinator, registry, time) = Create(map);
-
-        await coordinator.OnStateAsync(
-            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
-            TrafficFixtures.Plan(6),
-            CancellationToken.None);
-
-        var swept = await coordinator.SweepAsync(time.Now.AddSeconds(31), CancellationToken.None);
-
-        Assert.True(swept > 0);
-        Assert.Empty(registry.GetOwnerReservations("98001"));
-    }
-
-    [Fact]
-    public async Task OnState_WithoutResources_ReturnsNoResource()
-    {
-        var (coordinator, registry, _) = Create(map: null);
-
-        var result = await coordinator.OnStateAsync(
-            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
-            TrafficFixtures.Plan(6),
-            CancellationToken.None);
-
-        Assert.False(result.Accepted);
-        Assert.Equal(TrafficReservationResult.ReasonNoResource, result.ReasonCode);
-        Assert.Empty(registry.GetOwnerReservations("98001"));
+        Assert.Equal(request.Windows.Count, engine.Rows.Count);
     }
 
     [Fact]
     public async Task TryReserveForOrder_OtherRobotHoldsCorridor_IsBlocked()
     {
         var map = Map(nodeCount: 6, edgeCount: 5);
-        var (coordinator, _, _) = Create(map);
+        var (coordinator, engine, _) = Create(map);
 
-        Assert.True((await coordinator.OnStateAsync(
+        Assert.True((await coordinator.TryReserveForOrderAsync(
             TrafficFixtures.Snapshot("98001", lastNodeSequenceId: 0),
             TrafficFixtures.Plan(6),
             CancellationToken.None)).Accepted);
@@ -123,22 +63,99 @@ public sealed class TrafficCoordinatorTests
         Assert.False(blocked.Accepted);
         Assert.Equal(TrafficReservationResult.ReasonBlocked, blocked.ReasonCode);
         Assert.Equal("98001", blocked.BlockedBySerial);
+        Assert.False(string.IsNullOrWhiteSpace(blocked.BlockedResourceCode));
+        Assert.Equal(2, engine.Requests.Count);
+        Assert.False(engine.Accepted[1]);
+
+        // Отказ атомарный: чужих окон второго робота в движке нет.
+        Assert.DoesNotContain(engine.Rows, row => row.RobotId == "98002");
     }
 
-    private static (TrafficCoordinator Coordinator, TrafficReservationRegistry Registry, TestTimeProvider Time)
+    [Fact]
+    public async Task OnState_MarksReservationsByLastNodeSequence()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var (coordinator, engine, _) = Create(map);
+
+        var result = await coordinator.OnStateAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 6),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var occupied = Assert.Single(engine.Occupied);
+        Assert.Equal("98001", occupied.RobotId);
+        Assert.Equal(6, occupied.Sequence);
+    }
+
+    [Fact]
+    public async Task Release_RemovesAllReservationsOfRobot()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var (coordinator, engine, _) = Create(map);
+
+        await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        var released = await coordinator.ReleaseAsync("98001", CancellationToken.None);
+
+        Assert.True(released > 0);
+        Assert.Empty(engine.Rows);
+        Assert.Equal("98001", Assert.Single(engine.Releases).RobotId);
+    }
+
+    [Fact]
+    public async Task Sweep_PassesTimeToEngine()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var (coordinator, engine, _) = Create(map);
+
+        await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        // Окно горизонта живет до Start + 32 с (30 с горизонта и запас 2 с), свип позже него.
+        var swept = await coordinator.SweepAsync(Start.AddSeconds(33), CancellationToken.None);
+
+        Assert.True(swept > 0);
+        Assert.Equal(Start.AddSeconds(33), Assert.Single(engine.Sweeps));
+        Assert.Empty(engine.Rows);
+    }
+
+    [Fact]
+    public async Task OnState_WithoutResources_ReturnsNoResource()
+    {
+        var (coordinator, engine, _) = Create(map: null);
+
+        var result = await coordinator.OnStateAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(TrafficReservationResult.ReasonNoResource, result.ReasonCode);
+        Assert.Empty(engine.Occupied);
+        Assert.Empty(engine.Rows);
+    }
+
+    private static (TrafficCoordinator Coordinator, FakeReservationEngine Engine, TestTimeProvider Time)
         Create(ITrafficResourceMap? map)
     {
-        var options = new FixedOptions<Application.Configuration.RoutePlannerOptions>(TrafficFixtures.Options());
-        var registry = new TrafficReservationRegistry(options);
+        var options = new FixedOptions<RoutePlannerOptions>(TrafficFixtures.Options());
+        var engine = new FakeReservationEngine();
         var time = new TestTimeProvider(Start);
         var coordinator = new TrafficCoordinator(
             new FakeTrafficResourceLookup(map),
-            registry,
+            engine,
             options,
+            new FixedOptions<ReservationOptions>(new ReservationOptions()),
             time,
             NullLogger<TrafficCoordinator>.Instance);
 
-        return (coordinator, registry, time);
+        return (coordinator, engine, time);
     }
 
     private static FakeTrafficResourceMap Map(int nodeCount, int edgeCount)

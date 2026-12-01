@@ -361,12 +361,28 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
     public Application.Traffic.TrafficReservationResult StateResult { get; set; } =
         Application.Traffic.TrafficReservationResult.Accept();
 
+    /// <summary>
+    /// Роботы, которым трафик отказывает в резерве: серийный номер → ресурс, владелец и код
+    /// ресурса в отказе (этап 3: конфликт резерва при выдаче заказа).
+    /// </summary>
+    public Dictionary<string, (Guid ResourceId, string Owner, string ResourceCode)> Blocked { get; } =
+        new(StringComparer.Ordinal);
+
     public Task<Application.Traffic.TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct)
     {
         Reservations.Add((snapshot.SerialNumber, planJson));
+
+        if (Blocked.TryGetValue(snapshot.SerialNumber, out var blocked))
+        {
+            return Task.FromResult(Application.Traffic.TrafficReservationResult.Blocked(
+                blocked.Owner,
+                blocked.ResourceId,
+                blocked.ResourceCode));
+        }
+
         return Task.FromResult(OrderResult);
     }
 
