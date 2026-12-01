@@ -31,6 +31,7 @@ public enum SegmentOrderPlanningOutcome
 /// <param name="BlockedResourceId">Ресурс, который не удалось получить, при отказе.</param>
 /// <param name="BlockedResourceCode">Код ресурса, который не удалось получить, при отказе.</param>
 /// <param name="BlockedByRobotId">Робот, удерживающий ресурс, при отказе.</param>
+/// <param name="Segments">Участки выдачи движения по горизонту, если маршрут посчитан.</param>
 public sealed record SegmentOrderPlanningResult(
     SegmentOrderPlanningOutcome Outcome,
     RouteTimeline? Timeline = null,
@@ -38,7 +39,8 @@ public sealed record SegmentOrderPlanningResult(
     IReadOnlyDictionary<string, double>? Waits = null,
     Guid BlockedResourceId = default,
     string? BlockedResourceCode = null,
-    string? BlockedByRobotId = null)
+    string? BlockedByRobotId = null,
+    IReadOnlyList<RouteSegmentRange>? Segments = null)
 {
     /// <summary>Времена ресурсов посчитаны: заказ выдается по окнам, а не по всему горизонту.</summary>
     public bool HasTimeline => Outcome == SegmentOrderPlanningOutcome.Planned && Timeline is not null;
@@ -51,7 +53,7 @@ public sealed record SegmentOrderPlanningResult(
 
     /// <summary>Маршрут с временами ресурсов.</summary>
     /// <param name="plan">Итог <see cref="SegmentRoutePlanner"/>.</param>
-    /// <returns>Итог с временами.</returns>
+    /// <returns>Итог с временами и участками.</returns>
     public static SegmentOrderPlanningResult Planned(SegmentRoutePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
@@ -60,7 +62,8 @@ public sealed record SegmentOrderPlanningResult(
             SegmentOrderPlanningOutcome.Planned,
             plan.Timeline,
             plan.Outcome,
-            plan.Waits);
+            plan.Waits,
+            Segments: plan.Segments);
     }
 
     /// <summary>Отказ: маршрут заблокирован чужим резервом.</summary>
@@ -104,8 +107,9 @@ public sealed record SegmentOrderPlanningRequest(
 /// Планирование заказа с безопасными интервалами: адаптер маршрута, ожидание или отказ
 /// и запись времен в <see cref="ISegmentTimelineCache"/> для окон резервов.
 ///
-/// Обход занятых ресурсов не запрашивается: источник обхода поверх <c>IPathPlanner</c>
-/// подключается вместе с выдачей движения участками.
+/// Если передан источник обхода (<see cref="IRouteDetourSource"/>), занятые ресурсы обходятся
+/// маршрутом планера A* с запретом этих ресурсов; выбор между ожиданием и обходом делает
+/// <see cref="SegmentRoutePlanner"/> по <c>Routing:Segments:DetourPenaltySeconds</c>.
 /// </summary>
 public sealed class SegmentOrderPlanner
 {
@@ -114,6 +118,7 @@ public sealed class SegmentOrderPlanner
     private readonly ISegmentTimelineCache _cache;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly ILogger<SegmentOrderPlanner>? _logger;
+    private readonly IRouteDetourSource? _detour;
 
     /// <summary>
     /// Создает планировщик заказа.
@@ -123,12 +128,14 @@ public sealed class SegmentOrderPlanner
     /// <param name="cache">Времена маршрута по роботу: вход окон резервов.</param>
     /// <param name="options">Параметры <c>Routing</c>: профиль робота по умолчанию.</param>
     /// <param name="logger">Журнал; необязателен, чтобы планировщик собирался в тестах без логгера.</param>
+    /// <param name="detour">Источник обхода поверх <c>IPathPlanner</c>; <c>null</c> — обход не запрашивается.</param>
     public SegmentOrderPlanner(
         SegmentRoutePlanner planner,
         ITrafficResourceLookup lookup,
         ISegmentTimelineCache cache,
         IOptions<RoutePlannerOptions> options,
-        ILogger<SegmentOrderPlanner>? logger = null)
+        ILogger<SegmentOrderPlanner>? logger = null,
+        IRouteDetourSource? detour = null)
     {
         ArgumentNullException.ThrowIfNull(planner);
         ArgumentNullException.ThrowIfNull(lookup);
@@ -140,6 +147,7 @@ public sealed class SegmentOrderPlanner
         _cache = cache;
         _options = options;
         _logger = logger;
+        _detour = detour;
     }
 
     /// <summary>
@@ -189,8 +197,9 @@ public sealed class SegmentOrderPlanner
                     map.MapVersionId,
                     request.Start,
                     request.HasLoad,
-                    legs),
-                detour: null,
+                    legs,
+                    request.MapId),
+                _detour,
                 ct)
             .ConfigureAwait(false);
 

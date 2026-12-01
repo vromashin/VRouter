@@ -23,6 +23,10 @@ public static class VdaOrderUpdater
     /// <param name="lastNodeId">Последний достигнутый узел.</param>
     /// <param name="lastNodeSequenceId">Номер последнего достигнутого узла в плане.</param>
     /// <param name="reachedNodeIds">Пройденные узлы: нужны, когда нет ни номера, ни узла.</param>
+    /// <param name="upToNodeSequenceId">
+    /// Предел обновления по номеру узла: продолжение заканчивается последним узлом участка.
+    /// <c>null</c> — кусок задается только <paramref name="releasedNodeCount"/>.
+    /// </param>
     /// <returns>Новый план либо <c>null</c>, если обновлять нечего.</returns>
     public static string? BuildUpdate(
         string planJson,
@@ -32,7 +36,8 @@ public static class VdaOrderUpdater
         DateTimeOffset timestamp,
         string? lastNodeId,
         int? lastNodeSequenceId,
-        IReadOnlyCollection<string>? reachedNodeIds = null)
+        IReadOnlyCollection<string>? reachedNodeIds = null,
+        int? upToNodeSequenceId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(planJson);
 
@@ -57,6 +62,19 @@ public static class VdaOrderUpdater
         var count = releasedNodeCount <= 0
             ? allNodes.Count - startIndex
             : Math.Min(releasedNodeCount, allNodes.Count - startIndex);
+
+        // Обновление участком: продолжение кончается последним узлом следующего участка,
+        // а не числом узлов куска. Меньше двух узлов публиковать нечего.
+        if (upToNodeSequenceId is { } limit)
+        {
+            var end = startIndex;
+            while (end < allNodes.Count && allNodes[end]!["sequenceId"]!.GetValue<int>() <= limit)
+            {
+                end++;
+            }
+
+            count = end - startIndex;
+        }
 
         var nodes = new JsonArray();
         for (var index = startIndex; index < startIndex + count; index++)

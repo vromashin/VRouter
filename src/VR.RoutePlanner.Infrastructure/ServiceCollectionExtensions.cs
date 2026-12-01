@@ -148,6 +148,11 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<IRouteSegmentRepository, RouteSegmentRepository>();
         services.TryAddSingleton<SegmentManager>();
         services.TryAddSingleton<SegmentOrderPlanner>();
+
+        // Этап 4 шаг 4: выдача движения участками. Обход строится планером A* с запретом занятых
+        // ресурсов, участки ведутся в vrt_RouteSegment, продление заказа режется по горизонту.
+        services.TryAddSingleton<IRouteDetourSource, PlannerRouteDetourSource>();
+        services.TryAddSingleton<SegmentOrderFlow>();
         services.AddSingleton<MqttRobotStateReader>();
         services.AddSingleton<IRobotVisualizationReader>(
             provider => provider.GetRequiredService<MqttRobotStateReader>());

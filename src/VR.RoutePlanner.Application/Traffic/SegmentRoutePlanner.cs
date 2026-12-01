@@ -32,6 +32,7 @@ public enum SegmentRouteOutcome
 /// <param name="BlockedResourceCode">Код ресурса, который не удалось получить, при отказе.</param>
 /// <param name="BlockedByRobotId">Робот, удерживающий ресурс, при отказе.</param>
 /// <param name="BannedResourceIds">Ресурсы, запрещенные обходом.</param>
+/// <param name="Segments">Участки выдачи движения по горизонту; пусто при отказе.</param>
 public sealed record SegmentRoutePlan(
     SegmentRouteOutcome Outcome,
     RouteTimeline Timeline,
@@ -39,7 +40,8 @@ public sealed record SegmentRoutePlan(
     Guid? BlockedResourceId = null,
     string? BlockedResourceCode = null,
     string? BlockedByRobotId = null,
-    IReadOnlyCollection<Guid>? BannedResourceIds = null)
+    IReadOnlyCollection<Guid>? BannedResourceIds = null,
+    IReadOnlyList<RouteSegmentRange>? Segments = null)
 {
     /// <summary>Маршрут заблокирован: ни сдвиг, ни обход не помогли.</summary>
     public bool IsBlocked => Outcome == SegmentRouteOutcome.Blocked;
@@ -67,12 +69,17 @@ public sealed record SegmentRoutePlan(
 /// <param name="Start">Время прибытия в первый узел маршрута, UTC.</param>
 /// <param name="HasLoad">Робот с грузом: скорость умножается на <c>LoadSpeedFactor</c>.</param>
 /// <param name="Legs">Ребра маршрута A* по порядку движения.</param>
+/// <param name="MapId">
+/// Внешний идентификатор карты, например <c>801</c>: по нему источник обхода
+/// (<see cref="IRouteDetourSource"/>) строит маршрут планером A*. <c>null</c> — обход не запрашивается.
+/// </param>
 public sealed record SegmentRoutePlanningRequest(
     string RobotId,
     Guid MapVersionId,
     DateTimeOffset Start,
     bool HasLoad,
-    IReadOnlyList<RouteTimeLeg> Legs);
+    IReadOnlyList<RouteTimeLeg> Legs,
+    string? MapId = null);
 
 /// <summary>
 /// Запрос обхода у планера A*: построить маршрут без запрещенных ресурсов.
@@ -80,10 +87,22 @@ public sealed record SegmentRoutePlanningRequest(
 /// <param name="RobotId">Робот, для которого строится обход.</param>
 /// <param name="MapVersionId">Версия карты.</param>
 /// <param name="BannedResourceIds">Ресурсы, которые обход должен обойти.</param>
+/// <param name="MapId">Внешний идентификатор карты для <c>IPathPlanner</c>.</param>
+/// <param name="FromNodeCode">Код узла старта обхода, например <c>wa152</c>.</param>
+/// <param name="ToNodeCode">Код узла цели обхода.</param>
+/// <param name="HasLoad">Робот с грузом: скорость умножается на <c>LoadSpeedFactor</c>.</param>
+/// <param name="Start">Время прибытия в первый узел маршрута, UTC.</param>
+/// <param name="BaseSeconds">Время текущего маршрута, секунды: база сравнения обхода с ожиданием.</param>
 public sealed record RouteDetourRequest(
     string RobotId,
     Guid MapVersionId,
-    IReadOnlyCollection<Guid> BannedResourceIds);
+    IReadOnlyCollection<Guid> BannedResourceIds,
+    string? MapId = null,
+    string? FromNodeCode = null,
+    string? ToNodeCode = null,
+    bool HasLoad = false,
+    DateTimeOffset Start = default,
+    double BaseSeconds = 0);
 
 /// <summary>
 /// Обход от планера A*: маршрут без запрещенных ресурсов и его дополнительное время.
@@ -184,7 +203,11 @@ public sealed class SegmentRoutePlanner
         {
             if (timeline.Entries.Count == 0)
             {
-                return new SegmentRoutePlan(SegmentRouteOutcome.Planned, timeline, CollectWaits(legs));
+                return new SegmentRoutePlan(
+                    SegmentRouteOutcome.Planned,
+                    timeline,
+                    CollectWaits(legs),
+                    Segments: Split(legs, request));
             }
 
             var active = await LoadActiveAsync(request, timeline, ct).ConfigureAwait(false);
@@ -194,12 +217,18 @@ public sealed class SegmentRoutePlanner
                 var outcome = detours > 0
                     ? SegmentRouteOutcome.Detour
                     : waited ? SegmentRouteOutcome.Wait : SegmentRouteOutcome.Planned;
-                return new SegmentRoutePlan(outcome, timeline, CollectWaits(legs), BannedResourceIds: banned);
+                return new SegmentRoutePlan(
+                    outcome,
+                    timeline,
+                    CollectWaits(legs),
+                    BannedResourceIds: banned,
+                    Segments: Split(legs, request));
             }
 
             if (conflict.Outcome == ResourceWindowOutcome.Wait && detour is not null && detours < MaxDetours)
             {
-                var alternative = await TryDetourAsync(request, detour, banned, conflict, ct).ConfigureAwait(false);
+                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, ct)
+                    .ConfigureAwait(false);
                 if (alternative is not null)
                 {
                     detours++;
@@ -225,7 +254,8 @@ public sealed class SegmentRoutePlanner
             // Ждать негде либо ожидание не помогает: остается обход, иначе отказ.
             if (detour is not null && detours < MaxDetours && conflict.Outcome != ResourceWindowOutcome.Wait)
             {
-                var alternative = await TryDetourAsync(request, detour, banned, conflict, ct).ConfigureAwait(false);
+                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, ct)
+                    .ConfigureAwait(false);
                 if (alternative is not null)
                 {
                     detours++;
@@ -304,11 +334,24 @@ public sealed class SegmentRoutePlanner
         IRouteDetourSource detour,
         IReadOnlyCollection<Guid> banned,
         ResourceWindowDecision conflict,
+        IReadOnlyList<RouteTimeLeg> legs,
+        RouteTimeline timeline,
         CancellationToken ct)
     {
         var resources = new HashSet<Guid>(banned) { conflict.Resource.ResourceId };
         var result = await detour
-            .DetourAsync(new RouteDetourRequest(request.RobotId, request.MapVersionId, resources), ct)
+            .DetourAsync(
+                new RouteDetourRequest(
+                    request.RobotId,
+                    request.MapVersionId,
+                    resources,
+                    request.MapId,
+                    legs[0].FromNode.NodeCode,
+                    legs[^1].ToNode.NodeCode,
+                    request.HasLoad,
+                    request.Start,
+                    timeline.TotalSeconds),
+                ct)
             .ConfigureAwait(false);
 
         if (result is null || result.Legs.Count == 0)
@@ -370,5 +413,26 @@ public sealed class SegmentRoutePlanner
         }
 
         return waits;
+    }
+
+    /// <summary>
+    /// Участки выдачи движения по горизонту: границы по времени узлов последнего варианта маршрута
+    /// (после ожидания и обхода), поэтому участок заканчивается там, где робот сможет ждать.
+    /// </summary>
+    private IReadOnlyList<RouteSegmentRange> Split(
+        IReadOnlyList<RouteTimeLeg> legs,
+        SegmentRoutePlanningRequest request)
+    {
+        if (legs.Count == 0)
+        {
+            return [];
+        }
+
+        var arrivals = _timelines.NodeArrivals(legs, request.Start, request.HasLoad);
+        return RouteSegmentSplitter.Split(
+            legs,
+            arrivals,
+            _segments.HorizonSeconds,
+            _segments.MaxSegmentsPerOrder);
     }
 }

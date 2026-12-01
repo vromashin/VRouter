@@ -179,6 +179,41 @@ public sealed class RouteTimelineCalculator
         return new RouteTimeline(builder.Build(), start, cursor, (cursor - start).TotalSeconds);
     }
 
+    /// <summary>
+    /// Время прибытия в каждый узел маршрута: первый узел и далее по одному на ребро.
+    /// Нужно нарезке маршрута на участки: границы участков считаются по времени узлов.
+    /// </summary>
+    /// <param name="legs">Ребра маршрута по порядку движения.</param>
+    /// <param name="start">Время прибытия в первый узел маршрута; все времена в UTC.</param>
+    /// <param name="hasLoad">Робот с грузом: скорость умножается на <c>LoadSpeedFactor</c>.</param>
+    /// <returns>Времена узлов: длина списка равна числу ребер плюс один.</returns>
+    public IReadOnlyList<DateTimeOffset> NodeArrivals(
+        IReadOnlyList<RouteTimeLeg> legs,
+        DateTimeOffset start,
+        bool hasLoad)
+    {
+        ArgumentNullException.ThrowIfNull(legs);
+
+        var arrivals = new List<DateTimeOffset>(legs.Count + 1);
+        var cursor = start;
+
+        foreach (var leg in legs)
+        {
+            arrivals.Add(cursor);
+            var wait = SafeWaitPoint.IsSafe(leg.FromNode.NodeType)
+                ? TimeSpan.FromSeconds(Math.Max(0, leg.WaitSeconds))
+                : TimeSpan.Zero;
+            cursor += wait + Travel(leg, hasLoad);
+        }
+
+        if (legs.Count > 0)
+        {
+            arrivals.Add(cursor);
+        }
+
+        return arrivals;
+    }
+
     /// <summary>Время проезда ребра: длина / скорость по запасу и грузу, плюс штраф за поворот.</summary>
     private TimeSpan Travel(RouteTimeLeg leg, bool hasLoad)
     {

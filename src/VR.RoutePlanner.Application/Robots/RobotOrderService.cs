@@ -80,6 +80,11 @@ public sealed class RobotOrderService
     /// Планирование с безопасными интервалами: <c>null</c>, если этап 4 выключен или не подключен.
     /// </summary>
     private readonly SegmentOrderPlanner? _segments;
+
+    /// <summary>
+    /// Участки маршрута: <c>null</c>, если этап 4 выключен или не подключен.
+    /// </summary>
+    private readonly SegmentOrderFlow? _segmentFlow;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotOrderService> _logger;
@@ -123,6 +128,10 @@ public sealed class RobotOrderService
     /// Планирование с безопасными интервалами (этап 4); <c>null</c> — только прежний путь.
     /// Подключается, когда <c>Routing:Segments:Enabled</c>.
     /// </param>
+    /// <param name="segmentFlow">
+    /// Участки маршрута в <c>vrt_RouteSegment</c> (этап 4, шаг 4); <c>null</c> — движение выдается
+    /// всем маршрутом, как раньше.
+    /// </param>
     public RobotOrderService(
         IPathPlanner planner,
         IVdaOrderComposer composer,
@@ -137,7 +146,8 @@ public sealed class RobotOrderService
         ILogger<RobotOrderService> logger,
         ITrafficCoordinator traffic,
         ISimulatorResetService? simulatorReset = null,
-        SegmentOrderPlanner? segments = null)
+        SegmentOrderPlanner? segments = null,
+        SegmentOrderFlow? segmentFlow = null)
     {
         _ = simulatorReset;
         ArgumentNullException.ThrowIfNull(planner);
@@ -166,6 +176,7 @@ public sealed class RobotOrderService
         _time = time;
         _logger = logger;
         _segments = segments;
+        _segmentFlow = segmentFlow;
     }
 
     /// <summary>
@@ -408,16 +419,6 @@ public sealed class RobotOrderService
 
         // В PlanJson лежит полный план: нарезка нужна только для отправки и обновлений.
         var planJson = composer.Compose(fullRequest);
-        var planNodeCount = CountNodes(planJson);
-        var chunks = OrderChunkPlanner.Slice(planNodeCount, options.Order.ReleasedNodes);
-        var chunk = chunks.Count > 0 ? chunks[0] : new OrderChunk(0, planNodeCount);
-        var orderJson = chunk.StartIndex == 0 && chunk.NodeCount >= planNodeCount
-            ? planJson
-            : composer.Compose(fullRequest with
-            {
-                SliceStartIndex = chunk.StartIndex,
-                SliceNodeCount = chunk.NodeCount,
-            });
 
         // Этап 4: времена ресурсов маршрута и сверка их окон с активными резервами. При
         // Routing:Segments:Enabled окна резервов берутся по каждому ресурсу, а не одним
@@ -434,12 +435,39 @@ public sealed class RobotOrderService
                 ct)
             .ConfigureAwait(false);
 
+        // Этап 4, шаг 4: при Routing:Segments:Enabled робот получает первый участок, а остальные
+        // участки держатся в полном плане и уходят обновлениями заказа по мере прохождения.
+        // Участок режется по горизонту в безопасной точке ожидания, поэтому робот всегда может
+        // остановиться на его последнем узле.
+        var segmentPlanSplit = BuildSegmentPlan(
+            orderId,
+            serialNumber,
+            planJson,
+            plan.Route,
+            segmentPlan.Segments);
+
+        var planNodeCount = CountNodes(planJson);
+        var chunks = OrderChunkPlanner.Slice(planNodeCount, options.Order.ReleasedNodes);
+        var chunk = segmentPlanSplit is { } split
+            ? new OrderChunk(0, split.FirstNodeCount)
+            : chunks.Count > 0 ? chunks[0] : new OrderChunk(0, planNodeCount);
+        var orderJson = chunk.StartIndex == 0 && chunk.NodeCount >= planNodeCount
+            ? planJson
+            : composer.Compose(fullRequest with
+            {
+                SliceStartIndex = chunk.StartIndex,
+                SliceNodeCount = chunk.NodeCount,
+            });
+
         // Трафик влияет только на выдачу заказа: горизонт нового плана резервируется атомарно,
         // при занятом коридоре заказ не публикуется и не сохраняется (409 TRAFFIC_BLOCKED).
+        // В режиме участков резервируется выданный участок: ресурсы за его концом робот не держит.
+        // Ключ резерва - идентификатор заказа, а не прошлый заказ из state: иначе продолжение
+        // участка резервировалось бы под другим ключом и конфликтовало с собственным резервом.
         var traffic = await _traffic
             .TryReserveForOrderAsync(
-                TrafficSnapshot(serialNumber, mapId, snapshot, now),
-                planJson,
+                TrafficSnapshot(serialNumber, mapId, snapshot, now, orderId),
+                segmentPlanSplit is null ? planJson : orderJson,
                 ct,
                 segmentPlan.Timeline)
             .ConfigureAwait(false);
@@ -474,6 +502,19 @@ public sealed class RobotOrderService
         // Ошибка сохранения уходит наверх, в ExecuteAsync: задача завершается Failed по общему
         // обработчику, сообщение роботу не публикуется.
         await _orders.SaveAsync(order, ct).ConfigureAwait(false);
+
+        // Участки создаются после сохранения заказа: строка vrt_RouteSegment ссылается на заказ
+        // по OrderId, и первым делом фиксируется первый участок в PLANNED, затем его резерв.
+        if (segmentPlanSplit is { } segments)
+        {
+            var created = await _segmentFlow!
+                .CreateAsync(segments.Drafts, ct)
+                .ConfigureAwait(false);
+            if (created.Count > 0)
+            {
+                await _segmentFlow!.ReserveAsync(created[0], ct).ConfigureAwait(false);
+            }
+        }
 
         await _publisher
             .PublishAsync(options.Order.Manufacturer, serialNumber, orderJson, ct)
@@ -560,6 +601,73 @@ public sealed class RobotOrderService
 
         return planned;
     }
+
+    /// <summary>
+    /// Границы участков в номерах узлов плана: участок режется по маршруту планера, а номера
+    /// берутся из собранного плана, потому что перед маршрутом бывает префикс (поза робота
+    /// или узел-якорь) и нумерация сдвигается.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <param name="planJson">Полный план заказа.</param>
+    /// <param name="route">Маршрут планера: число его узлов задает префикс плана.</param>
+    /// <param name="ranges">Участки из расчета времен.</param>
+    /// <returns>
+    /// Черновики участков и число узлов плана для первого участка; <c>null</c>, если участки
+    /// не выдаются (выключено, участков нет или план не сходится с маршрутом).
+    /// </returns>
+    private SegmentPlanSplit? BuildSegmentPlan(
+        string orderId,
+        string robotId,
+        string planJson,
+        PlannedRoute route,
+        IReadOnlyList<RouteSegmentRange>? ranges)
+    {
+        if (_segmentFlow is null || !_segmentFlow.IsEnabled || ranges is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        var sequences = PlanNodeSequences(planJson);
+        var routeNodes = route.Segments.Count + 1;
+        var prefix = sequences.Count - routeNodes;
+        if (prefix < 0)
+        {
+            return null;
+        }
+
+        var drafts = new List<RouteSegmentDraft>(ranges.Count);
+        foreach (var range in ranges)
+        {
+            drafts.Add(new RouteSegmentDraft(
+                orderId,
+                robotId,
+                range.Sequence,
+                sequences[prefix + range.FirstNodeIndex],
+                sequences[prefix + range.LastNodeIndex],
+                $"{orderId}:{range.Sequence}"));
+        }
+
+        return new SegmentPlanSplit(drafts, prefix + ranges[0].LastNodeIndex + 1);
+    }
+
+    /// <summary>Номера <c>sequenceId</c> узлов плана по порядку.</summary>
+    private static IReadOnlyList<int> PlanNodeSequences(string planJson)
+    {
+        using var document = JsonDocument.Parse(planJson);
+        var sequences = new List<int>();
+        foreach (var node in document.RootElement.GetProperty("nodes").EnumerateArray())
+        {
+            sequences.Add(node.GetProperty("sequenceId").GetInt32());
+        }
+
+        return sequences;
+    }
+
+    /// <summary>Разбиение плана на участки: черновики строк и граница первого сообщения.</summary>
+    /// <param name="Drafts">Черновики участков в порядке выдачи.</param>
+    /// <param name="FirstNodeCount">Сколько узлов плана входит в первый участок.</param>
+    private sealed record SegmentPlanSplit(IReadOnlyList<RouteSegmentDraft> Drafts, int FirstNodeCount);
 
     /// <summary>
     /// Проверяет, что заказ принадлежит задаче WMS (О-7): идентификатор заказа задачи
@@ -780,6 +888,8 @@ public sealed class RobotOrderService
         // Сначала сохранение, затем публикация: плечо уходит роботу только после того, как заказ
         // с новым orderUpdateId записан в vrt_RobotOrder. Иначе при ошибке записи робот получил бы
         // продолжение заказа, которого нет в базе.
+        // Участки прошлого плана освобождаются: смена плеча заменяет маршрут целиком.
+        await ReleaseSegmentsAsync(order.OrderId, "смена плеча", ct).ConfigureAwait(false);
         await _orders.SaveAsync(updated, ct).ConfigureAwait(false);
 
         await _publisher
@@ -936,6 +1046,7 @@ public sealed class RobotOrderService
         }
 
         _updates.TryRemove(updated.OrderId, out _);
+        await ReleaseSegmentsAsync(updated.OrderId, updated.Status, ct).ConfigureAwait(false);
         await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
         return updated;
     }
@@ -980,6 +1091,7 @@ public sealed class RobotOrderService
         };
 
         await _orders.SaveAsync(completed, ct).ConfigureAwait(false);
+        await ReleaseSegmentsAsync(completed.OrderId, RobotOrderStatuses.Completed, ct).ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
         _logger.LogInformation(
             "Заказ {OrderId} закрыт по lastNodeId {Node}: робот очистил orderId",
@@ -995,6 +1107,12 @@ public sealed class RobotOrderService
     /// </summary>
     private async Task<RobotOrder> ExtendPlanAsync(RobotOrder order, RobotSnapshot snapshot, CancellationToken ct)
     {
+        // Этап 4, шаг 4: при включенных участках продолжение выдается участком, а не куском плана.
+        if (_segmentFlow is { IsEnabled: true } segmentFlow)
+        {
+            return await ExtendSegmentAsync(order, snapshot, segmentFlow, ct).ConfigureAwait(false);
+        }
+
         var orderOptions = _options.Value.Order;
 
         // В режиме ReleasedNodes = 0 робот получил весь маршрут: чанков и обновлений нет,
@@ -1117,8 +1235,187 @@ public sealed class RobotOrderService
     }
 
     /// <summary>
-    /// Проверяет таймауты активных заказов роботов.
+    /// Выдает продолжение движения участком: когда робот прошел <c>Routing:Segments:ExtendAtPercent</c>
+    /// текущего участка, публикуется <c>order update</c> с узлами и ребрами следующего участка.
+    ///
+    /// Ресурсы следующего участка резервируются до публикации. Если резерв не удался, продолжения
+    /// нет: робот доезжает до последнего узла текущего участка и ждет там, а причина и ресурс
+    /// уходят в журнал. Повтор выдачи по тому же достигнутому узлу не делается: отклоненное
+    /// роботом обновление не повторяется, заказ падает по <c>UPDATE_NOT_ACCEPTED</c>
+    /// (<see cref="CheckTimeoutsAsync"/>).
     /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="snapshot">Снимок робота.</param>
+    /// <param name="flow">Участки заказа.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Заказ с выданным участком либо без изменений.</returns>
+    private async Task<RobotOrder> ExtendSegmentAsync(
+        RobotOrder order,
+        RobotSnapshot snapshot,
+        SegmentOrderFlow flow,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(order.PlanJson) || !ExtendStatuses.Contains(order.Status))
+        {
+            return order;
+        }
+
+        // Строка 11 таблицы §3.1: продолжение идет только вровень с нашей версией заказа.
+        if (!string.Equals(snapshot.OrderId, order.OrderId, StringComparison.Ordinal)
+            || snapshot.OrderUpdateId != order.OrderUpdateId)
+        {
+            return order;
+        }
+
+        var orderOptions = _options.Value.Order;
+        if (order.OrderUpdateId >= orderOptions.MaxOrderUpdates)
+        {
+            _logger.LogWarning(
+                "Заказ {OrderId}: достигнут предел обновлений {Max}",
+                order.OrderId,
+                orderOptions.MaxOrderUpdates);
+            return order;
+        }
+
+        var reachedSequence = snapshot.LastNodeSequenceId
+            ?? order.Nodes.Where(node => node.Reached).Select(node => node.SequenceId).DefaultIfEmpty(-1).Max();
+        if (reachedSequence < 0)
+        {
+            return order;
+        }
+
+        var segments = await flow.GetAsync(order.OrderId, ct).ConfigureAwait(false);
+        if (segments.Count == 0)
+        {
+            return order;
+        }
+
+        // Жизненный цикл: первый пройденный узел участка - IN_PROGRESS, последний - COMPLETED.
+        segments = await flow.TrackAsync(segments, reachedSequence, ct).ConfigureAwait(false);
+
+        var next = RouteSegmentProgress.NextToIssue(segments);
+        var current = next is null ? null : RouteSegmentProgress.Previous(segments, next);
+        if (next is null || current is null)
+        {
+            return order;
+        }
+
+        if (!RouteSegmentProgress.IsPassedPercent(current, reachedSequence, flow.ExtendAtPercent))
+        {
+            return order;
+        }
+
+        var now = _time.GetUtcNow();
+        if (_lastUpdate.TryGetValue(order.AgvSerialNumber, out var last) && now - last < UpdateThrottle)
+        {
+            return order;
+        }
+
+        // Одна попытка на достигнутый узел: без реального прогресса обновление не повторяется.
+        if (_lastUpdateSequence.TryGetValue(order.AgvSerialNumber, out var lastSequence)
+            && reachedSequence <= lastSequence)
+        {
+            return order;
+        }
+
+        var reached = order.Nodes
+            .Where(node => node.Reached)
+            .Select(node => node.NodeId)
+            .ToHashSet(StringComparer.Ordinal);
+
+        // Продолжение кончается последним узлом следующего участка: нумерация продолжает план,
+        // как у плеч, и растет orderUpdateId.
+        var updateJson = VdaOrderUpdater.BuildUpdate(
+            order.PlanJson,
+            order.OrderUpdateId + 1,
+            releasedNodeCount: 0,
+            _headers.Next(),
+            now,
+            snapshot.LastNodeId,
+            snapshot.LastNodeSequenceId,
+            reached,
+            upToNodeSequenceId: next.LastNodeSequenceId);
+
+        if (updateJson is null)
+        {
+            return order;
+        }
+
+        var reserved = await _traffic
+            .TryReserveForOrderAsync(snapshot, updateJson, ct)
+            .ConfigureAwait(false);
+
+        _lastUpdate[order.AgvSerialNumber] = now;
+
+        if (!reserved.Accepted)
+        {
+            _logger.LogWarning(
+                "Заказ {OrderId}: участок {Sequence} не зарезервирован, ресурс {Resource} занят роботом {Owner}: продолжение не выдано, робот доедет до узла {Node} текущего участка и будет ждать там",
+                order.OrderId,
+                next.Sequence,
+                reserved.BlockedResourceCode,
+                reserved.BlockedBySerial,
+                current.LastNodeSequenceId);
+            return order;
+        }
+
+        _lastUpdateSequence[order.AgvSerialNumber] = reachedSequence;
+
+        await flow.ReserveAsync(next, ct).ConfigureAwait(false);
+        await _publisher
+            .PublishAsync(orderOptions.Manufacturer, order.AgvSerialNumber, updateJson, ct)
+            .ConfigureAwait(false);
+        RememberUpdate(order, order.OrderUpdateId + 1, now);
+        LogPublication(order.OrderId, order.OrderUpdateId + 1, updateJson, LastPlanNodeId(order), "участок");
+
+        var updatedNodes = BuildNodesFromPlan(updateJson, order.OrderId, reached);
+        _logger.LogInformation(
+            "Заказ {OrderId}: участок {Sequence} выдан, обновление {Version}, узлов {Nodes}",
+            order.OrderId,
+            next.Sequence,
+            order.OrderUpdateId + 1,
+            updatedNodes.Count);
+
+        // PlanJson остается полным планом: следующий участок режется из него же.
+        return order with
+        {
+            OrderUpdateId = order.OrderUpdateId + 1,
+            ReleasedNodeCount = updatedNodes.Count,
+            Nodes = updatedNodes,
+        };
+    }
+
+    /// <summary>
+    /// Освобождает участки заказа вместе с его резервами: при отмене, смене плеча и завершении.
+    /// Резервы снимает диспетчер трафика по <c>OrderId</c>: отдельной связи участка и резерва нет.
+    /// </summary>
+    /// <param name="orderId">Заказ.</param>
+    /// <param name="reason">Причина освобождения для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Задача освобождения.</returns>
+    private async Task ReleaseSegmentsAsync(string orderId, string reason, CancellationToken ct)
+    {
+        if (_segmentFlow is null || !_segmentFlow.IsEnabled || string.IsNullOrWhiteSpace(orderId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _segmentFlow.ReleaseAsync(orderId, reason, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException error)
+        {
+            // Освобождение не должно ломать автомат статусов заказа: участок остается как есть,
+            // причина в журнале.
+            _logger.LogWarning(
+                "Заказ {OrderId}: участки не освобождены ({Reason}), причина: {Error}",
+                orderId,
+                reason,
+                error.Message);
+        }
+    }
+
     /// <summary>
     /// Возвращает заказ по идентификатору.
     /// </summary>
@@ -1203,6 +1500,11 @@ public sealed class RobotOrderService
         var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
         return snapshot?.ActionStates?.FirstOrDefault(item => item.ActionId == actionId)?.ActionStatus;
     }
+    /// <summary>
+    /// Проверяет таймауты активных заказов роботов.
+    /// </summary>
+    /// <param name="ct">Отмена.</param>
+    /// <returns>Сколько заказов переведено в <c>Failed</c> или <c>Rejected</c>.</returns>
     public async Task<int> CheckTimeoutsAsync(CancellationToken ct)
     {
         var options = _options.Value.Order;
@@ -1278,6 +1580,7 @@ public sealed class RobotOrderService
             await _orders
                 .SaveAsync(order with { Status = RobotOrderStatuses.Failed, FailureReason = reason }, ct)
                 .ConfigureAwait(false);
+            await ReleaseSegmentsAsync(order.OrderId, reason, ct).ConfigureAwait(false);
             await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
             _updates.TryRemove(order.OrderId, out _);
             _logger.LogWarning("Заказ {OrderId} провален: {Reason}", order.OrderId, reason);
@@ -1329,6 +1632,7 @@ public sealed class RobotOrderService
                     order with { Status = RobotOrderStatuses.Failed, FailureReason = ReasonStateMismatch },
                     ct)
                 .ConfigureAwait(false);
+            await ReleaseSegmentsAsync(order.OrderId, ReasonStateMismatch, ct).ConfigureAwait(false);
             await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
             _logger.LogWarning("Заказ {OrderId} провален при восстановлении: {Reason}", order.OrderId, ReasonStateMismatch);
             failed++;
@@ -1381,6 +1685,7 @@ public sealed class RobotOrderService
                 await _orders
                     .SaveAsync(order with { Status = RobotOrderStatuses.Cancelled }, ct)
                     .ConfigureAwait(false);
+                await ReleaseSegmentsAsync(order.OrderId, "cancelOrder", ct).ConfigureAwait(false);
                 await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
             }
         }
@@ -1809,13 +2114,21 @@ public sealed class RobotOrderService
     }
 
     /// <summary>
-    /// Снимок для трафика при выдаче заказа: горизонт нового плана считается от его начала.
+    /// Снимок для трафика при выдаче заказа: горизонт нового плана считается от его начала,
+    /// а резерв относится к выдаваемому заказу.
     /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="mapId">Карта заказа.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="orderId">Идентификатор выдаваемого заказа: ключ резерва.</param>
+    /// <returns>Снимок для диспетчера трафика.</returns>
     private static RobotSnapshot TrafficSnapshot(
         string serialNumber,
         string mapId,
         RobotSnapshot? snapshot,
-        DateTimeOffset now) =>
+        DateTimeOffset now,
+        string orderId) =>
         (snapshot ?? new RobotSnapshot(
             serialNumber,
             "UNKNOWN",
@@ -1835,6 +2148,7 @@ public sealed class RobotOrderService
         {
             MapId = mapId,
             LastNodeSequenceId = 0,
+            OrderId = orderId,
         };
 
     /// <summary>Последний замеченный прогресс заказа.</summary>
