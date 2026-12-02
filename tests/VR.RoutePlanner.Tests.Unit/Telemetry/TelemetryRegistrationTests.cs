@@ -70,6 +70,29 @@ public sealed class TelemetryRegistrationTests
     }
 
     [Fact]
+    public void ConnectionString_RegistersCleanupService()
+    {
+        using var provider = Build(new Dictionary<string, string?>
+        {
+            ["Telemetry:ConnectionString"] = TelemetryConnectionString,
+        });
+
+        // Чистка по сроку хранения поднимается вместе с писателем и агрегатами.
+        Assert.Contains(provider.GetServices<IHostedService>(), service => service is TelemetryCleanupService);
+    }
+
+    [Fact]
+    public void EmptyConnectionString_DoesNotRegisterCleanupService()
+    {
+        using var provider = Build(new Dictionary<string, string?>
+        {
+            ["Telemetry:ConnectionString"] = string.Empty,
+        });
+
+        Assert.DoesNotContain(provider.GetServices<IHostedService>(), service => service is TelemetryCleanupService);
+    }
+
+    [Fact]
     public void MissingSection_LeavesTelemetryDisabled()
     {
         using var provider = Build(new Dictionary<string, string?>());
@@ -173,6 +196,7 @@ public sealed class TelemetryRegistrationTests
             .Build();
 
         var services = new ServiceCollection();
+        services.AddLogging();
         services.AddTelemetry(configuration);
 
         return services;

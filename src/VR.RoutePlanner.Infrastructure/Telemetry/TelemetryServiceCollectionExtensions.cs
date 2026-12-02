@@ -94,6 +94,13 @@ public static class TelemetryServiceCollectionExtensions
             provider.GetService<TimeProvider>() ?? TimeProvider.System,
             provider.GetRequiredService<ILogger<TelemetryAggregateService>>()));
 
+        // Чистка сырых строк по сроку Telemetry:RawRetentionDays: агрегаты и сценарии не трогает.
+        services.AddHostedService(provider => new TelemetryCleanupService(
+            provider.GetRequiredService<IDbContextFactory<TelemetryDbContext>>(),
+            provider.GetRequiredService<IOptions<TelemetryOptions>>(),
+            provider.GetService<TimeProvider>() ?? TimeProvider.System,
+            provider.GetRequiredService<ILogger<TelemetryCleanupService>>()));
+
         return services;
     }
 
