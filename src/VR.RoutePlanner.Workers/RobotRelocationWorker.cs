@@ -39,6 +39,9 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <summary>Причина отказа: робот не принял заказ переезда (<c>NO_ACCEPT</c>).</summary>
     private const string OrderNotAcceptedReason = "NO_ACCEPT";
 
+    /// <summary>Состояние связи робота, при котором автопереезд разрешен.</summary>
+    private const string OnlineState = "ONLINE";
+
     private readonly IRobotStateReader _states;
     private readonly IRobotOrderRepository _orders;
     private readonly RobotRelocationService _relocation;
@@ -202,6 +205,23 @@ public sealed class RobotRelocationWorker : BackgroundService
         await DropNotAcceptedAsync(now, options, ct).ConfigureAwait(false);
 
         var states = await _states.GetAllAsync(ct).ConfigureAwait(false);
+
+        // Автопереезд создается только роботу в сети: роботу в OFFLINE заказ не доставляется,
+        // и строка заказа остается в базе мусором (стенд: ORD_00322 создан роботу 98002 в OFFLINE).
+        // Одна строка на тик: причина и роботы, ошибкой это не является.
+        var offline = states
+            .Where(snapshot => !IsOnline(snapshot))
+            .Select(snapshot => snapshot.SerialNumber)
+            .OrderBy(serial => serial, StringComparer.Ordinal)
+            .ToList();
+        if (offline.Count > 0)
+        {
+            _logger.LogDebug(
+                "Автопереезды не создаются: роботы не в сети (состояние не {State}): {Robots}",
+                OnlineState,
+                string.Join(", ", offline));
+        }
+
         var activeOrders = await _orders.GetActiveAsync(ct).ConfigureAwait(false);
         var activeBySerial = activeOrders
             .GroupBy(order => order.AgvSerialNumber, StringComparer.Ordinal)
@@ -280,6 +300,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         // Стоящий в парковке робот тоже кандидат: состояние Parked не мешает зарядке,
         // иначе разряженный робот остался бы в парковке навсегда (проверено на стенде).
         var candidates = states
+            .Where(IsOnline)
             .Where(snapshot => IsFreeForCharge(machines, snapshot.SerialNumber))
             .Where(snapshot => snapshot.BatteryCharge < options.LowerLimit)
             .Where(snapshot => !busy.ContainsKey(snapshot.SerialNumber))
@@ -334,6 +355,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         // Заряженный робот на станции освобождает ее: иначе единственная зарядка занята вечно,
         // а второй робот с низким зарядом ждет без пользы (проверено разбором кода).
         var candidates = states
+            .Where(IsOnline)
             .Where(snapshot => IsParkingCandidate(machines, snapshot, options))
             .Where(snapshot => snapshot.BatteryCharge >= options.LowerLimit)
             .Where(snapshot => !charged.Contains(snapshot.SerialNumber))
@@ -840,6 +862,16 @@ public sealed class RobotRelocationWorker : BackgroundService
 
     private static bool IsIdle(Dictionary<string, RobotRelocationState> machines, string serial) =>
         machines.TryGetValue(serial, out var state) && state == RobotRelocationState.Idle;
+
+    /// <summary>
+    /// Робот в сети: автопереезд создается только такому роботу, иначе заказ уходит в никуда
+    /// и строкой в базе остается мусор. Неизвестное состояние (<c>null</c>) считается офлайн:
+    /// без подтвержденной связи заказ робот не получит.
+    /// </summary>
+    /// <param name="snapshot">Состояние робота.</param>
+    /// <returns><c>true</c>, если состояние связи <c>ONLINE</c>.</returns>
+    private static bool IsOnline(RobotSnapshot snapshot) =>
+        string.Equals(snapshot.ConnectionState, OnlineState, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Робот свободен для переезда на зарядку: простаивает либо уже стоит в парковке.

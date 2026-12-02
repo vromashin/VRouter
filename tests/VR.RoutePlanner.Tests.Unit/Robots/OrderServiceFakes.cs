@@ -349,6 +349,9 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
 {
     public List<(string Serial, string? PlanJson)> Reservations { get; } = [];
 
+    /// <summary>Времена ресурсов, переданные при выдаче заказа (этап 4, шаг 3).</summary>
+    public List<Application.Traffic.RouteTimeline?> Timelines { get; } = [];
+
     public List<(string Serial, string? PlanJson)> States { get; } = [];
 
     public List<string> Releases { get; } = [];
@@ -361,12 +364,30 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
     public Application.Traffic.TrafficReservationResult StateResult { get; set; } =
         Application.Traffic.TrafficReservationResult.Accept();
 
+    /// <summary>
+    /// Роботы, которым трафик отказывает в резерве: серийный номер → ресурс, владелец и код
+    /// ресурса в отказе (этап 3: конфликт резерва при выдаче заказа).
+    /// </summary>
+    public Dictionary<string, (Guid ResourceId, string Owner, string ResourceCode)> Blocked { get; } =
+        new(StringComparer.Ordinal);
+
     public Task<Application.Traffic.TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
-        CancellationToken ct)
+        CancellationToken ct,
+        Application.Traffic.RouteTimeline? timeline = null)
     {
         Reservations.Add((snapshot.SerialNumber, planJson));
+        Timelines.Add(timeline);
+
+        if (Blocked.TryGetValue(snapshot.SerialNumber, out var blocked))
+        {
+            return Task.FromResult(Application.Traffic.TrafficReservationResult.Blocked(
+                blocked.Owner,
+                blocked.ResourceId,
+                blocked.ResourceCode));
+        }
+
         return Task.FromResult(OrderResult);
     }
 

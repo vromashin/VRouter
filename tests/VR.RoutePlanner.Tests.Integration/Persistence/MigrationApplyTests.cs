@@ -26,6 +26,7 @@ public sealed class MigrationApplyTests
         "vrt_RobotSession",
         "vrt_RobotOrder",
         "vrt_RobotOrderNode",
+        "vrt_RouteSegment",
     };
 
     [SkippableFact]

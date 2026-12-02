@@ -129,6 +129,63 @@ public static class RobotRelocationStateMachine
     }
 
     /// <summary>
+    /// Ищет узел нужного типа рядом с роботом по его позиции, не доверяя <c>LastNodeId</c>:
+    /// устаревший узел в <c>state</c> оставляет робота «не припаркованным», и автопереезд
+    /// создает заказ в узел, где робот уже стоит.
+    /// </summary>
+    /// <param name="graph">Граф карты либо <c>null</c>.</param>
+    /// <param name="snapshot">Состояние робота: координаты позиции.</param>
+    /// <param name="nodeType">Тип узла: <c>CHARGING</c> либо <c>PARKING</c>.</param>
+    /// <param name="toleranceMeters">Допуск прибытия, метры.</param>
+    /// <returns>Ближайший узел нужного типа в допуске либо <c>null</c>.</returns>
+    public static WarehouseNode? NodeOfTypeNear(
+        WarehouseGraph? graph,
+        RobotSnapshot snapshot,
+        string nodeType,
+        double toleranceMeters)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeType);
+
+        if (graph is null)
+        {
+            return null;
+        }
+
+        var radius = Math.Max(toleranceMeters, 0);
+        var radiusSquared = radius * radius;
+        WarehouseNode? best = null;
+        var bestDistanceSquared = double.MaxValue;
+
+        foreach (var node in graph.Nodes.Values)
+        {
+            if (!string.Equals(node.NodeType, nodeType, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var deltaX = node.X - snapshot.PositionX;
+            var deltaY = node.Y - snapshot.PositionY;
+            var distanceSquared = (deltaX * deltaX) + (deltaY * deltaY);
+            if (distanceSquared > radiusSquared)
+            {
+                continue;
+            }
+
+            if (best is null
+                || distanceSquared < bestDistanceSquared
+                || (distanceSquared == bestDistanceSquared
+                    && string.CompareOrdinal(node.NodeId, best.NodeId) < 0))
+            {
+                best = node;
+                bestDistanceSquared = distanceSquared;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
     /// Выводит состояние робота по таблице Д-3.4.
     /// </summary>
     /// <param name="snapshot">Состояние робота из топика <c>state</c>.</param>

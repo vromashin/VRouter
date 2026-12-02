@@ -21,6 +21,12 @@ public sealed class MigrationScriptTests
         "vrt_ResourceConflict",
     };
 
+    /// <summary>Таблицы этапа 4: их создает миграция <c>Stage4_RouteSegment</c>.</summary>
+    private static readonly string[] Stage4Tables =
+    {
+        "vrt_RouteSegment",
+    };
+
     [Fact]
     public void GenerateScript_CreatesOwnTablesIdempotently()
     {
@@ -29,6 +35,14 @@ public sealed class MigrationScriptTests
         var script = context.GetService<IMigrator>().GenerateScript();
 
         foreach (var table in OwnTables)
+        {
+            Assert.Contains(
+                $"CREATE TABLE IF NOT EXISTS public.\"{table}\"",
+                script,
+                StringComparison.Ordinal);
+        }
+
+        foreach (var table in Stage4Tables)
         {
             Assert.Contains(
                 $"CREATE TABLE IF NOT EXISTS public.\"{table}\"",
@@ -80,6 +94,30 @@ public sealed class MigrationScriptTests
         Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Maps\"", downScript, StringComparison.Ordinal);
         Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Nodes\"", downScript, StringComparison.Ordinal);
         Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Edges\"", downScript, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Откат от последней миграции до пустой базы: таблица участков удаляется только пустой,
+    /// чужие таблицы не трогаются.
+    /// </summary>
+    [Fact]
+    public void GenerateScript_DropsRouteSegmentWhenReverting()
+    {
+        using var context = CreateContext();
+
+        var downScript = context.GetService<IMigrator>().GenerateScript(
+            fromMigration: Stage4_RouteSegment.MigrationId,
+            toMigration: "0");
+
+        // Безусловного удаления больше нет: таблица удаляется под проверкой на строки.
+        Assert.DoesNotContain(
+            "DROP TABLE IF EXISTS public.\"vrt_RouteSegment\"",
+            downScript,
+            StringComparison.Ordinal);
+        Assert.Contains("public.\"vrt_RouteSegment\"", downScript, StringComparison.Ordinal);
+        Assert.Contains("RAISE EXCEPTION", downScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Maps\"", downScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Nodes\"", downScript, StringComparison.Ordinal);
     }
 
     private static RoutePlannerDbContext CreateContext()

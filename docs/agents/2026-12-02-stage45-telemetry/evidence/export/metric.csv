@@ -1,0 +1,2 @@
+Day,ScenarioId,ScenarioName,Orders,OrdersCompleted,OrdersFailed,OrdersCancelled,IncompleteShare,BlockedShare,ThroughputPerHour,T,D,W,R,C,W1,W2,W3,W4,W5,Score
+2026-12-02,,,6,6,0,0,0,0,5.435596644819891,116.3778527,25.319572695276477,43.32927706666667,1.5,0,1,1,1,1,1,186.52670246194313

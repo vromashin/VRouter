@@ -17,6 +17,7 @@ using VR.RoutePlanner.Infrastructure.Legacy;
 using VR.RoutePlanner.Infrastructure.Mqtt;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Startup;
+using VR.RoutePlanner.Infrastructure.Telemetry;
 using VR.RoutePlanner.Infrastructure.Traffic;
 
 namespace VR.RoutePlanner.Infrastructure;
@@ -84,6 +85,12 @@ public static class ServiceCollectionExtensions
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<IValidateOptions<ChargingOptions>, ChargingOptionsValidator>());
 
+        services.AddOptions<ReservationOptions>()
+            .Bind(configuration.GetSection(ReservationOptions.SectionName))
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<ReservationOptions>, ReservationOptionsValidator>());
+
         services.AddMemoryCache();
 
         // Очередь задач робота: одна на все источники (О-1). Регистрируется здесь, а не в Workers,
@@ -118,8 +125,35 @@ public static class ServiceCollectionExtensions
         // Трафик: владельцем резервов объявлен только Workers, он перекрывает ITrafficCoordinator
         // настоящим диспетчером. Api получает заглушку со своей пустой памятью (риск Р-2).
         services.AddSingleton<ITrafficResourceLookup, TrafficResourceLookup>();
-        services.AddSingleton<TrafficReservationRegistry>();
+
+        // Движок резервов этапа 3: таблица vrt_Reservation и ограничение БД. TrafficCoordinator
+        // работает только через него, резервов в памяти процесса больше нет.
+        services.TryAddSingleton<IReservationEngine, ReservationEngine>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
+
+        // Этап 4: безопасные интервалы. Параметры Routing:Segments уже внутри RoutePlannerOptions,
+        // поэтому отдельная секция не биндится, а берется из проверенных параметров Routing.
+        services.AddSingleton<IOptions<SegmentOptions>>(provider =>
+            Options.Create(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Segments));
+        services.TryAddSingleton<ISegmentTimelineCache, SegmentTimelineCache>();
+        services.TryAddSingleton<ResourceWindowPlanner>(provider =>
+            new ResourceWindowPlanner(provider.GetRequiredService<IOptions<SegmentOptions>>().Value));
+        services.TryAddSingleton<RouteTimelineCalculator>(provider => new RouteTimelineCalculator(
+            new EdgeCostCalculator(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Cost),
+            provider.GetRequiredService<IOptions<ReservationOptions>>().Value));
+        services.TryAddSingleton<SegmentRoutePlanner>();
+
+        // Этап 4 шаг 3: участки маршрута, их хранилище и планирование заказа с безопасными
+        // интервалами. SegmentOrderPlanner - единственное место, где маршрут A* превращается
+        // в времена ресурсов для окон резервов и для vrt_RouteSegment.
+        services.TryAddSingleton<IRouteSegmentRepository, RouteSegmentRepository>();
+        services.TryAddSingleton<SegmentManager>();
+        services.TryAddSingleton<SegmentOrderPlanner>();
+
+        // Этап 4 шаг 4: выдача движения участками. Обход строится планером A* с запретом занятых
+        // ресурсов, участки ведутся в vrt_RouteSegment, продление заказа режется по горизонту.
+        services.TryAddSingleton<IRouteDetourSource, PlannerRouteDetourSource>();
+        services.TryAddSingleton<SegmentOrderFlow>();
         services.AddSingleton<MqttRobotStateReader>();
         services.AddSingleton<IRobotVisualizationReader>(
             provider => provider.GetRequiredService<MqttRobotStateReader>());
@@ -154,6 +188,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWarmupStateRepository, WarmupStateRepository>();
         services.AddSingleton<IGraphWarmupService, GraphWarmupService>();
         services.AddHostedService<DatabaseStartupService>();
+
+        // Этап 4.5: телеметрия в отдельной базе vrp_telemetry. Контекст регистрируется только
+        // при заданной строке подключения, пустая строка оставляет сервис без телеметрии.
+        services.AddTelemetry(configuration);
 
         return services;
     }

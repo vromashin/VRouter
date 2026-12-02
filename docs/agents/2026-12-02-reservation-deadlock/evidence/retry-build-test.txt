@@ -1,0 +1,49 @@
+# Повтор резерва после deadlock: доказательства
+
+Ветка: ai/reservation-deadlock-retry, база ai/stage45-telemetry (6ddad07).
+
+## Сборка
+
+Команда: dotnet build VR.RoutePlanner.sln -c Release
+
+```
+Сборка успешно завершена.
+    Предупреждений: 0
+    Ошибок: 0
+```
+
+## Тесты, прогон 1 и прогон 2
+
+Команда: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test.ps1
+
+```
+Пройден!   : не пройдено     0, пройдено    13, пропущено     0, всего    13, длительность 81 ms. - VR.RoutePlanner.Tests.Contracts.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 3 ms. - VR.RoutePlanner.Tests.Load.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 3 ms. - VR.RoutePlanner.Tests.Simulation.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено   742, пропущено     0, всего   742, длительность 3 s. - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено    58, пропущено     0, всего    58, длительность 37 s. - VR.RoutePlanner.Tests.Integration.dll (net9.0)
+```
+
+```
+Пройден!   : не пройдено     0, пройдено    13, пропущено     0, всего    13, длительность 81 ms. - VR.RoutePlanner.Tests.Contracts.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 5 ms. - VR.RoutePlanner.Tests.Load.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено     1, пропущено     0, всего     1, длительность 5 ms. - VR.RoutePlanner.Tests.Simulation.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено   742, пропущено     0, всего   742, длительность 3 s. - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+Пройден!   : не пройдено     0, пройдено    58, пропущено     0, всего    58, длительность 42 s. - VR.RoutePlanner.Tests.Integration.dll (net9.0)
+```
+
+## Целевой тест
+
+VR.RoutePlanner.Tests.Integration.Traffic.ReservationEngineTests.TryReserveAsync_ParallelOnSameResource_OnlyOnePasses
+входит в прогон VR.RoutePlanner.Tests.Integration.dll (58 пройдено, 0 пропущено: живая база rms_vrp_test).
+
+## Что проверяется владельцем на стенде
+
+- Настоящий 40P01 воспроизводится только нагрузкой на реальном PostgreSQL:
+  - Проверка: параллельные задания на один и тот же ресурс под нагрузкой.
+  - Подтверждается файлом теста
+    tests/VR.RoutePlanner.Tests.Integration/Traffic/ReservationEngineTests.cs
+    (TryReserveAsync_ParallelOnSameResource_OnlyOnePasses) и логом повторов
+    ReservationEngine.TryReserveAsync ("прерван взаимной блокировкой, попытка ...").
+- Параметры Routing:Reservation:DeadlockRetryCount (3) и DeadlockRetryDelayMs (50) не
+  добавлялись в appsettings.json: работают умолчания из ReservationOptions.

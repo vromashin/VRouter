@@ -15,11 +15,16 @@ public interface ITrafficCoordinator
     /// <param name="snapshot">Последнее состояние робота.</param>
     /// <param name="planJson">Полный план заказа.</param>
     /// <param name="ct">Токен отмены.</param>
+    /// <param name="timeline">
+    /// Времена ресурсов посчитанного маршрута (<see cref="SegmentRoutePlanner"/>): окна резервов
+    /// берутся по ним, а не одним интервалом на весь горизонт. <c>null</c> - прежний путь.
+    /// </param>
     /// <returns>Принятый итог либо отказ с причиной.</returns>
     Task<TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
-        CancellationToken ct);
+        CancellationToken ct,
+        RouteTimeline? timeline = null);
 
     /// <summary>
     /// Продлевает горизонт по новому <c>state</c>: пройденное уходит в грейс, недостающее

@@ -257,6 +257,7 @@ public sealed class RobotRelocationService
         var notTypeCode = isCharging ? CodeNodeNotCharging : CodeNodeNotParking;
         var busyCode = isCharging ? CodeChargeNodeBusy : CodeParkingNodeBusy;
         var tolerance = _charging.Value.IdleNodeToleranceMeters;
+        var arrivalTolerance = _charging.Value.ArrivalToleranceMeters;
 
         var mapId = ResolveMapId(snapshot);
         var graph = await LoadMapAsync(mapId, ct).ConfigureAwait(false);
@@ -272,6 +273,30 @@ public sealed class RobotRelocationService
             return isCharging
                 ? await StartChargingAsync(snapshot.SerialNumber, current.NodeId, ct).ConfigureAwait(false)
                 : RobotRelocationResult.Stayed(current.NodeId);
+        }
+
+        // Допуск прибытия: позиция робота важнее устаревшего lastNodeId. Робот, который стоит
+        // в узле парковки или зарядки, заказ не получает: иначе заказ закрывается сразу же,
+        // и цикл повторяется каждый тик (стенд: 22 заказа за три минуты).
+        var arrived = RobotRelocationStateMachine.NodeOfTypeNear(
+            graph,
+            snapshot,
+            nodeType,
+            arrivalTolerance);
+        if (arrived is not null)
+        {
+            _logger.LogInformation(
+                "Робот {Serial}: позиция {X:F2},{Y:F2} в допуске {Tolerance:F2} м от узла {Node} ({Type}), lastNodeId {LastNodeId}: заказ не создается",
+                snapshot.SerialNumber,
+                snapshot.PositionX,
+                snapshot.PositionY,
+                arrivalTolerance,
+                arrived.NodeId,
+                nodeType,
+                snapshot.LastNodeId);
+            return isCharging
+                ? await StartChargingAsync(snapshot.SerialNumber, arrived.NodeId, ct).ConfigureAwait(false)
+                : RobotRelocationResult.Stayed(arrived.NodeId);
         }
 
         var effective = WithReservations(occupancy);

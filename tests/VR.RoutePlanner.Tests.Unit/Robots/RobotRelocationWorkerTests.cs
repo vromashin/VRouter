@@ -427,6 +427,72 @@ public sealed class RobotRelocationWorkerTests
     }
 
     [Fact]
+    public async Task TickAsync_OfflineRobot_DoesNotGetChargeOrder()
+    {
+        // Стенд: робот 98002 был в OFFLINE, а RobotRelocationWorker создал ему заказ ORD_00322.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10)
+                with { ConnectionState = "OFFLINE" };
+        var log = new RecordingLogger<RobotRelocationWorker>();
+
+        await CreateWorker(harness, log: log).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Empty(harness.Composer.Requests);
+        Assert.Contains(log.Entries, entry => entry.Message.Contains("не в сети", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TickAsync_OnlineRobot_GetsChargeOrder()
+    {
+        // ONLINE-робот переезд получает: проверка связи не выключает автопереезды целиком.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10)
+                with { ConnectionState = "ONLINE" };
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Equal("ch1", Assert.Single(harness.Repository.Orders).Value.TargetNodeId);
+    }
+
+    [Fact]
+    public async Task TickAsync_UnknownConnectionState_DoesNotGetRelocation()
+    {
+        // Неизвестное состояние связи считается офлайн: без подтвержденной связи заказ не создается.
+        var harness = RelocationFixtures.Create(RelocationFixtures.Graph(chargingCount: 1));
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10)
+                with { ConnectionState = null! };
+
+        await CreateWorker(harness).TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+    }
+
+    [Fact]
+    public async Task TickAsync_OfflineRobot_DoesNotParkAndLogsOncePerTick()
+    {
+        // Парковка по простою офлайн-роботу тоже не создается, причина пишется один раз на тик.
+        var harness = RelocationFixtures.Create();
+        harness.States.Snapshots[RelocationFixtures.Serial] =
+            RelocationFixtures.Snapshot(RelocationFixtures.Serial, battery: 10)
+                with { ConnectionState = "OFFLINE" };
+        var log = new RecordingLogger<RobotRelocationWorker>();
+        var worker = CreateWorker(harness, log: log);
+
+        await worker.TickAsync(Ct);
+        harness.Time.Now = harness.Time.Now.AddMinutes(6);
+        await worker.TickAsync(Ct);
+
+        Assert.Empty(harness.Repository.Orders);
+        Assert.Equal(
+            2,
+            log.Entries.Count(entry => entry.Message.Contains("не в сети", StringComparison.Ordinal)));
+    }
+
+    [Fact]
     public async Task TickAsync_RobotHasRunningAction_DoesNotCreateOrder()
     {
         // Действие в статусе RUNNING: робот занят, новый заказ не принимается.

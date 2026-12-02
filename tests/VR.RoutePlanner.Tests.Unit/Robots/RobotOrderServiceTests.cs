@@ -182,7 +182,8 @@ public sealed class RobotOrderServiceTests
         IVdaOrderComposer? composer = null,
         FakePublisher? publisher = null,
         Application.Planning.IPathPlanner? planner = null,
-        IRobotOrderNumberSource? numbers = null)
+        IRobotOrderNumberSource? numbers = null,
+        Application.Traffic.SegmentOrderFlow? segmentFlow = null)
     {
         var orders = new FakeOrderRepository();
         var states = new FakeStateReader();
@@ -202,7 +203,8 @@ public sealed class RobotOrderServiceTests
             new FixedOptions<RoutePlannerOptions>(options),
             time,
             NullLogger<RobotOrderService>.Instance,
-            traffic ?? trafficFake);
+            traffic ?? trafficFake,
+            segmentFlow: segmentFlow);
 
         return (service, orders, time, states, trafficFake);
     }

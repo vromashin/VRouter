@@ -15,7 +15,8 @@ public sealed class NoOpTrafficCoordinator : ITrafficCoordinator
     public Task<TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
-        CancellationToken ct) =>
+        CancellationToken ct,
+        RouteTimeline? timeline = null) =>
         Task.FromResult(TrafficReservationResult.Accept());
 
     /// <inheritdoc />

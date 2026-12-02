@@ -15,6 +15,12 @@ namespace VR.RoutePlanner.Application.Planning;
 /// </summary>
 public sealed class AStarPathPlanner : IPathPlanner
 {
+    /// <summary>Направление ребра <c>FORWARD</c> в <c>vrt_TrafficResourceEdge</c>.</summary>
+    private const string ForwardDirection = "FORWARD";
+
+    /// <summary>Направление ребра <c>BACKWARD</c> в <c>vrt_TrafficResourceEdge</c>.</summary>
+    private const string BackwardDirection = "BACKWARD";
+
     private readonly IWarehouseGraphRepository _graphs;
     private readonly IMapVersionRepository _versions;
     private readonly IEdgeWidthRepository _widths;
@@ -114,6 +120,10 @@ public sealed class AStarPathPlanner : IPathPlanner
             return RoutePlanResult.NotFound(RoutePlanReason.NoPassability);
         }
 
+        var resourceRows = await _resources
+            .GetAsync(mapVersionId.Value, request.Profile, ct)
+            .ConfigureAwait(false);
+
         var traversals = await PrepareAsync(
             request,
             graph,
@@ -122,6 +132,7 @@ public sealed class AStarPathPlanner : IPathPlanner
             profile,
             request.HasLoad,
             costs,
+            resourceRows,
             ct).ConfigureAwait(false);
 
         var passableNodeIds = new HashSet<Guid>();
@@ -163,10 +174,6 @@ public sealed class AStarPathPlanner : IPathPlanner
         {
             return RoutePlanResult.NotFound(RoutePlanReason.NoPath);
         }
-
-        var resourceRows = await _resources
-            .GetAsync(mapVersionId.Value, request.Profile, ct)
-            .ConfigureAwait(false);
 
         var fastResources = ResolveResources(first, resourceRows);
         if (fastResources is null)
@@ -245,6 +252,7 @@ public sealed class AStarPathPlanner : IPathPlanner
         AgvProfileOptions profile,
         bool hasLoad,
         EdgeCostCalculator costs,
+        IReadOnlyList<TrafficResourceEdge> resources,
         CancellationToken ct)
     {
         var widthsByEdge = new Dictionary<Guid, double>();
@@ -259,6 +267,19 @@ public sealed class AStarPathPlanner : IPathPlanner
             if (row.IsPassable)
             {
                 passableEdges.Add(row.EdgeId);
+            }
+        }
+
+        // Обход этапа 4: запрещенные ресурсы выключают ребро в этом направлении целиком.
+        var excluded = new HashSet<(Guid EdgeId, string Direction)>();
+        if (request.ExcludedResourceIds is { Count: > 0 } banned)
+        {
+            foreach (var resource in resources)
+            {
+                if (banned.Contains(resource.TrafficResourceId))
+                {
+                    excluded.Add((resource.EdgeId, resource.Direction));
+                }
             }
         }
 
@@ -296,15 +317,18 @@ public sealed class AStarPathPlanner : IPathPlanner
                     profile.WidthMeters,
                     hasLoad);
 
-                traversals.Add(new EdgeTraversal(
-                    edge,
-                    RouteEdgeDirection.Forward,
-                    edge.FromNodeId,
-                    edge.ToNodeId,
-                    breakdown,
-                    waitSeconds));
+                if (!excluded.Contains((edge.Id, ForwardDirection)))
+                {
+                    traversals.Add(new EdgeTraversal(
+                        edge,
+                        RouteEdgeDirection.Forward,
+                        edge.FromNodeId,
+                        edge.ToNodeId,
+                        breakdown,
+                        waitSeconds));
+                }
 
-                if (edge.Bidirectional)
+                if (edge.Bidirectional && !excluded.Contains((edge.Id, BackwardDirection)))
                 {
                     traversals.Add(new EdgeTraversal(
                         edge,

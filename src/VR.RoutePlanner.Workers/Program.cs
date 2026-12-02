@@ -17,7 +17,7 @@ builder.Services.AddSingleton<ITrafficCoordinator, TrafficCoordinator>();
 
 builder.Services.AddHostedService<Worker>();
 builder.Services.AddHostedService<GraphWarmupWorker>();
-builder.Services.AddHostedService<TrafficReservationCleanupWorker>();
+builder.Services.AddHostedService<TrafficReservationSweepWorker>();
 
 // Снимок очереди задач отдается наружу по HTTP на 127.0.0.1: очередь и реестр диспетчера
 // живут в этом процессе, а Api только проксирует GET /api/tasks/queue (О-8).

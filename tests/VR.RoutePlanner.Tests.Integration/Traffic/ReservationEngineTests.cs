@@ -1,0 +1,325 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Infrastructure.Persistence;
+using VR.RoutePlanner.Infrastructure.Traffic;
+using VR.RoutePlanner.Tests.Integration.Support;
+using Xunit;
+
+namespace VR.RoutePlanner.Tests.Integration.Traffic;
+
+/// <summary>
+/// Резервы на реальном PostgreSQL: ограничение <c>EX_vrt_Reservation_Resource_Time</c>,
+/// параллельные вставки на один ресурс, повторы после освобождения и история переходов.
+/// Без переменной окружения <c>VRP_RMS_CONNECTION</c> тесты пропускаются.
+/// </summary>
+[Collection(VrtWriteCollection.Name)]
+public sealed class ReservationEngineTests
+{
+    private static readonly TimeSpan Window = TimeSpan.FromSeconds(30);
+
+    [SkippableFact]
+    public async Task TryReserveAsync_ParallelOnSameResource_OnlyOnePasses()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var resourceId = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(5);
+        var windows = new[] { new ReservationWindow(resourceId, start, start + Window) };
+        var first = UniqueRobot("A");
+        var second = UniqueRobot("B");
+
+        try
+        {
+            var firstEngine = CreateEngine(connection);
+            var secondEngine = CreateEngine(connection);
+
+            var results = await Task.WhenAll(
+                firstEngine.TryReserveAsync(
+                    new ReservationRequest(first, "TSK:A", Guid.NewGuid(), windows), CancellationToken.None),
+                secondEngine.TryReserveAsync(
+                    new ReservationRequest(second, "TSK:B", Guid.NewGuid(), windows), CancellationToken.None));
+
+            var accepted = results.Where(result => result.Accepted).ToList();
+            var blocked = results.Where(result => !result.Accepted).ToList();
+
+            Assert.Single(accepted);
+            var conflict = Assert.Single(blocked);
+            Assert.Equal(resourceId, conflict.BlockedResourceId);
+            Assert.NotNull(conflict.BlockedRobotId);
+            Assert.Contains(conflict.BlockedRobotId, new[] { first, second });
+            Assert.NotEqual(conflict.BlockedRobotId, accepted[0].BlockedRobotId);
+
+            var owners = await context.Reservations
+                .Where(row => row.ResourceId == resourceId)
+                .Select(row => row.RobotId)
+                .ToListAsync();
+            Assert.Single(owners);
+        }
+        finally
+        {
+            await CleanupAsync(context, first, second);
+        }
+    }
+
+    [SkippableFact]
+    public async Task TryReserveAsync_AfterRelease_Succeeds()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var resourceId = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(10);
+        var robot = UniqueRobot("R");
+        var windows = new[] { new ReservationWindow(resourceId, start, start + Window) };
+
+        try
+        {
+            var firstAttempt = await engine.TryReserveAsync(
+                new ReservationRequest(robot, "TSK:R", Guid.NewGuid(), windows), CancellationToken.None);
+            Assert.True(firstAttempt.Accepted, $"Первый резерв не выдан: {firstAttempt.BlockedResourceId}.");
+
+            var released = await engine.ReleaseAsync(robot, ReservationReleaseReason.Completed, CancellationToken.None);
+            Assert.Equal(1, released);
+
+            var secondAttempt = await engine.TryReserveAsync(
+                new ReservationRequest(robot, "TSK:R", Guid.NewGuid(), windows), CancellationToken.None);
+            Assert.True(secondAttempt.Accepted, $"Повторный резерв после освобождения не выдан: {secondAttempt.BlockedResourceId}.");
+
+            var releasedAgain = await engine.ReleaseAsync(robot, ReservationReleaseReason.Completed, CancellationToken.None);
+            Assert.Equal(1, releasedAgain);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+        }
+    }
+
+    [SkippableFact]
+    public async Task History_ContainsAllTransitions()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var resourceId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        var robot = UniqueRobot("H");
+
+        // Окно вокруг текущего момента: без данных плана порядок восстанавливается по времени.
+        var windows = new[] { new ReservationWindow(resourceId, now.AddSeconds(-10), now.AddMinutes(5)) };
+
+        try
+        {
+            Assert.True((await engine.TryReserveAsync(
+                new ReservationRequest(robot, "TSK:H", Guid.NewGuid(), windows), CancellationToken.None)).Accepted);
+
+            var occupied = await engine.MarkOccupiedAsync(robot, lastNodeSequenceId: 1, CancellationToken.None);
+            Assert.Equal(1, occupied);
+
+            var released = await engine.ReleaseAsync(robot, ReservationReleaseReason.Cancelled, CancellationToken.None);
+            Assert.Equal(1, released);
+
+            var history = await context.ReservationHistory
+                .Where(row => row.RobotId == robot)
+                .OrderBy(row => row.ChangedAt)
+                .ToListAsync();
+
+            Assert.Equal(3, history.Count);
+            Assert.Equal(
+                new short?[] { null, (short)ReservationStatus.Reserved, (short)ReservationStatus.Occupied },
+                history.Select(row => row.FromStatus).ToArray());
+            Assert.Equal(
+                new short[] { (short)ReservationStatus.Reserved, (short)ReservationStatus.Occupied, (short)ReservationStatus.Released },
+                history.Select(row => row.ToStatus).ToArray());
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+        }
+    }
+
+    [SkippableFact]
+    public async Task Migration_CreatesExclusionConstraintAndIndexes()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var constraints = await context.Database
+            .SqlQueryRaw<string>(
+                """SELECT conname AS "Value" FROM pg_constraint WHERE conname = 'EX_vrt_Reservation_Resource_Time'""")
+            .ToListAsync();
+        Assert.Single(constraints);
+
+        var indexes = await context.Database
+            .SqlQueryRaw<string>(
+                """SELECT indexname AS "Value" FROM pg_indexes WHERE schemaname = 'public' AND tablename IN ('vrt_Reservation', 'vrt_ReservationHistory')""")
+            .ToListAsync();
+
+        Assert.Contains("IX_vrt_Reservation_Robot_Status", indexes);
+        Assert.Contains("IX_vrt_Reservation_OrderId", indexes);
+        Assert.Contains("IX_vrt_Reservation_EndTime", indexes);
+        Assert.Contains("IX_vrt_ReservationHistory_ReservationId", indexes);
+    }
+
+    [SkippableFact]
+    public async Task ReservationTable_RejectsOverlappingIntervals()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var resourceId = Guid.NewGuid();
+        var robot = UniqueRobot("X");
+        var start = DateTimeOffset.UtcNow.AddMinutes(20);
+
+        try
+        {
+            await InsertRawAsync(context, Guid.NewGuid(), robot, resourceId, start, start + Window, status: 1);
+
+            var exception = await Assert.ThrowsAsync<PostgresException>(() =>
+                InsertRawAsync(context, Guid.NewGuid(), robot, resourceId, start.AddSeconds(5), start + Window, status: 1));
+
+            Assert.Equal(ReservationConflictDetector.ExclusionViolationSqlState, exception.SqlState);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+        }
+    }
+
+    private static ReservationEngine CreateEngine(string connection, Action<ReservationOptions>? configure = null)
+    {
+        var options = new ReservationOptions();
+        configure?.Invoke(options);
+
+        return new ReservationEngine(
+            new TestDbContextFactory(TestDatabase.BuildOptions(connection)),
+            Options.Create(options),
+            TimeProvider.System,
+            NullLogger<ReservationEngine>.Instance);
+    }
+
+    private static string UniqueRobot(string prefix) => $"TEST-{prefix}-{Guid.NewGuid():N}";
+
+    private static Task<int> InsertRawAsync(
+        RoutePlannerDbContext context,
+        Guid id,
+        string robotId,
+        Guid resourceId,
+        DateTimeOffset start,
+        DateTimeOffset end,
+        short status) =>
+        context.Database.ExecuteSqlAsync(
+            $"""
+             INSERT INTO public."vrt_Reservation"
+                 ("Id", "RobotId", "OrderId", "MapVersionId", "ResourceId", "StartTime", "EndTime", "Status", "CreatedAt", "UpdatedAt")
+             VALUES ({id}, {robotId}, {"TSK:RAW"}, {Guid.Empty}, {resourceId}, {start}, {end}, {status}, {start}, {start})
+             """);
+
+    [SkippableFact]
+    public async Task GetActiveAsync_ReturnsOnlyActiveReservationsOfMapAndInterval()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var map = Guid.NewGuid();
+        var otherMap = Guid.NewGuid();
+        var resource = Guid.NewGuid();
+        var otherResource = Guid.NewGuid();
+        var foreignResource = Guid.NewGuid();
+        var releasedResource = Guid.NewGuid();
+        var lateResource = Guid.NewGuid();
+        var robot = UniqueRobot("G");
+        var occupiedRobot = UniqueRobot("O");
+        var foreignMapRobot = UniqueRobot("M");
+        var releasedRobot = UniqueRobot("L");
+        var lateRobot = UniqueRobot("T");
+        var start = DateTimeOffset.UtcNow.AddMinutes(30);
+
+        try
+        {
+            var engine = CreateEngine(connection);
+            var reserved = await engine.TryReserveAsync(
+                new ReservationRequest(robot, "TSK:G", map, [new ReservationWindow(resource, start, start + Window)]),
+                CancellationToken.None);
+            Assert.True(reserved.Accepted);
+
+            // Второй активный статус на нужной карте.
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), occupiedRobot, map, otherResource, start, start + Window, status: 2);
+
+            // Резерв другой карты, освобожденный резерв и резерв вне интервала в выборку не входят.
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), foreignMapRobot, otherMap, foreignResource, start, start + Window, status: 1);
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), releasedRobot, map, releasedResource, start, start + Window, status: 3);
+            await InsertRawWithMapAsync(
+                context, Guid.NewGuid(), lateRobot, map, lateResource, start.AddHours(4), start.AddHours(4) + Window, status: 1);
+
+            var query = ActiveReservationQuery.ForResources(
+                map,
+                [resource, otherResource, foreignResource, releasedResource, lateResource],
+                start.AddMinutes(-1),
+                start.AddHours(1));
+
+            var active = await engine.GetActiveAsync(query, CancellationToken.None);
+
+            Assert.Equal(2, active.Count);
+            Assert.All(active, reservation => Assert.True(reservation.IsActive));
+            Assert.Contains(active, reservation => reservation.ResourceId == resource
+                && reservation.Status == ReservationStatus.Reserved
+                && reservation.RobotId == robot);
+            Assert.Contains(active, reservation => reservation.ResourceId == otherResource
+                && reservation.Status == ReservationStatus.Occupied
+                && reservation.RobotId == occupiedRobot);
+
+            // Пустой набор ресурсов не читает таблицу и возвращает пустую выборку.
+            var empty = await engine.GetActiveAsync(
+                ActiveReservationQuery.ForResources(map, [], start, start.AddHours(1)),
+                CancellationToken.None);
+            Assert.Empty(empty);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot, occupiedRobot, foreignMapRobot, releasedRobot, lateRobot);
+        }
+    }
+
+    private static Task<int> InsertRawWithMapAsync(
+        RoutePlannerDbContext context,
+        Guid id,
+        string robotId,
+        Guid mapVersionId,
+        Guid resourceId,
+        DateTimeOffset start,
+        DateTimeOffset end,
+        short status) =>
+        context.Database.ExecuteSqlAsync(
+            $"""
+             INSERT INTO public."vrt_Reservation"
+                 ("Id", "RobotId", "OrderId", "MapVersionId", "ResourceId", "StartTime", "EndTime", "Status", "CreatedAt", "UpdatedAt")
+             VALUES ({id}, {robotId}, {"TSK:RAW"}, {mapVersionId}, {resourceId}, {start}, {end}, {status}, {start}, {start})
+             """);
+
+    private static async Task CleanupAsync(RoutePlannerDbContext context, params string[] robotIds)
+    {
+        foreach (var robotId in robotIds)
+        {
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_ReservationHistory" WHERE "RobotId" = {robotId}""");
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_Reservation" WHERE "RobotId" = {robotId}""");
+        }
+    }
+}

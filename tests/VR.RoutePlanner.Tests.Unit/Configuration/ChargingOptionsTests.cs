@@ -157,6 +157,25 @@ public sealed class ChargingOptionsTests
     }
 
     [Fact]
+    public void Defaults_ArrivalTolerance_IsOneMeter()
+    {
+        Assert.Equal(1.0, new ChargingOptions().ArrivalToleranceMeters);
+    }
+
+    [Theory]
+    [InlineData(0.0)]
+    [InlineData(-1.0)]
+    public void Validate_NonPositiveArrivalTolerance_ReturnsError(double tolerance)
+    {
+        var options = new ChargingOptions { ArrivalToleranceMeters = tolerance };
+
+        var error = options.Validate();
+
+        Assert.NotNull(error);
+        Assert.Contains("Routing:Charging:ArrivalToleranceMeters", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Validate_EmptyMapId_ReturnsError()
     {
         var options = new ChargingOptions { MapId = "  " };
