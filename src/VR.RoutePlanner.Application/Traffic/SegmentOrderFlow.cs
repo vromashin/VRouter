@@ -153,6 +153,18 @@ public sealed class SegmentOrderFlow
         _manager.MarkReservedAsync(segment, ct);
 
     /// <summary>
+    /// Помечает участок проваленным: резерв его ресурсов не выдан, участок не выдается роботу.
+    /// <c>PLANNED</c> на отказе резерва не остается: иначе участок висит без выдачи и следующий
+    /// участок заказа не создается. Повторная выдача создает участок со своим номером и ключом.
+    /// </summary>
+    /// <param name="segment">Участок, чей резерв не выдан.</param>
+    /// <param name="reason">Причина провала для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Участок в статусе <c>FAILED</c>.</returns>
+    public Task<RouteSegmentEntry> FailAsync(RouteSegmentEntry segment, string reason, CancellationToken ct) =>
+        _manager.FailAsync(segment, reason, ct);
+
+    /// <summary>
     /// Ведет статусы участков по достигнутому узлу плана: первый пройденный узел участка
     /// переводит его в <c>IN_PROGRESS</c>, последний - в <c>COMPLETED</c>.
     /// </summary>
@@ -251,23 +263,30 @@ public sealed class SegmentOrderFlow
     }
 
     /// <summary>
-    /// Закрывает участки завершенного заказа: начатый участок, дошедший до конца маршрута,
-    /// получает <c>COMPLETED</c>, невыданные участки освобождаются. <c>RELEASED</c> для
-    /// завершения заказа не используется: этот статус остается отмене до начала движения
+    /// Закрывает участки завершенного заказа: участки, чей последний узел робот прошел,
+    /// получают <c>COMPLETED</c>, невыданные и непройденные освобождаются. <c>RELEASED</c> для
+    /// пройденного участка не используется: этот статус остается отмене до начала движения
     /// и отмене заказа.
     /// </summary>
     /// <param name="orderId">Заказ.</param>
     /// <param name="reason">Причина закрытия для журнала.</param>
     /// <param name="ct">Токен отмены.</param>
+    /// <param name="reachedNodeSequenceId">
+    /// Номер последнего пройденного узла плана. <c>null</c> - прежнее поведение по статусу участка.
+    /// </param>
     /// <returns>Сколько участков закрыто.</returns>
-    public async Task<int> CompleteAsync(string orderId, string reason, CancellationToken ct)
+    public async Task<int> CompleteAsync(
+        string orderId,
+        string reason,
+        CancellationToken ct,
+        int? reachedNodeSequenceId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
 
         var segments = await _repository.GetByOrderAsync(orderId, ct).ConfigureAwait(false);
         var closed = 0;
 
-        foreach (var segment in segments)
+        foreach (var segment in segments.OrderBy(item => item.Sequence))
         {
             if (RouteSegmentTransitions.IsTerminal(segment.Status))
             {
@@ -276,9 +295,20 @@ public sealed class SegmentOrderFlow
 
             try
             {
-                // IN_PROGRESS -> COMPLETED разрешен автоматом, IN_PROGRESS -> RELEASED нет:
-                // начатый участок завершается, а не освобождается.
-                if (segment.Status == RouteSegmentStatus.InProgress)
+                // Без номера пройденного узла действует прежнее правило по статусу участка.
+                var passed = reachedNodeSequenceId is { } reached
+                    ? reached >= segment.LastNodeSequenceId
+                    : segment.Status == RouteSegmentStatus.InProgress;
+
+                // Пройденный участок завершается, а не освобождается: RELEASED с причиной
+                // "Completed" терял факт проезда. RESERVED идет через IN_PROGRESS, потому что
+                // перехода RESERVED -> COMPLETED в автомате нет.
+                if (passed && segment.Status == RouteSegmentStatus.Reserved)
+                {
+                    var started = await _manager.MarkInProgressAsync(segment, ct).ConfigureAwait(false);
+                    await _manager.MarkCompletedAsync(started, ct).ConfigureAwait(false);
+                }
+                else if (passed && segment.Status == RouteSegmentStatus.InProgress)
                 {
                     await _manager.MarkCompletedAsync(segment, ct).ConfigureAwait(false);
                 }

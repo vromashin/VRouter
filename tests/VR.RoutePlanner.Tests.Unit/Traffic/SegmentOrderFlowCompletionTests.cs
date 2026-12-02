@@ -63,6 +63,42 @@ public sealed class SegmentOrderFlowCompletionTests
         Assert.Equal(RouteSegmentStatus.Completed, Assert.Single(fixture.Repository.Rows).Status);
     }
 
+    [Fact]
+    public async Task Complete_ReservedSegment_LastNodePassed_BecomesCompleted()
+    {
+        var fixture = Create();
+        await fixture.ReservedSegmentAsync();
+
+        // Заказ завершен по state: робот прошел последний узел участка (4), но статус не успел дойти.
+        var closed = await fixture.Flow.CompleteAsync(
+            "ORD_00321",
+            "Completed",
+            CancellationToken.None,
+            reachedNodeSequenceId: 4);
+
+        Assert.Equal(1, closed);
+        var row = Assert.Single(fixture.Repository.Rows);
+        Assert.Equal(RouteSegmentStatus.Completed, row.Status);
+        Assert.NotNull(row.CompletedAt);
+    }
+
+    [Fact]
+    public async Task Complete_ReservedSegment_LastNodeNotPassed_IsReleased()
+    {
+        var fixture = Create();
+        await fixture.ReservedSegmentAsync();
+
+        // Робот не доехал до последнего узла участка: участок освобождается, а не завершается.
+        var closed = await fixture.Flow.CompleteAsync(
+            "ORD_00321",
+            "Completed",
+            CancellationToken.None,
+            reachedNodeSequenceId: 2);
+
+        Assert.Equal(1, closed);
+        Assert.Equal(RouteSegmentStatus.Released, Assert.Single(fixture.Repository.Rows).Status);
+    }
+
     private static Fixture Create()
     {
         var repository = new InMemoryRouteSegmentRepository();
@@ -75,6 +111,15 @@ public sealed class SegmentOrderFlowCompletionTests
 
     private sealed record Fixture(SegmentOrderFlow Flow, InMemoryRouteSegmentRepository Repository)
     {
+        /// <summary>Первый участок в статусе <c>RESERVED</c>: резерв выдан, движение не начато.</summary>
+        public async Task<RouteSegmentEntry> ReservedSegmentAsync()
+        {
+            var created = await Flow.CreateAsync(
+                [new RouteSegmentDraft("ORD_00321", "98001", 1, 0, 4, "ORD_00321:1")],
+                CancellationToken.None);
+            return await Flow.ReserveAsync(created[0], CancellationToken.None);
+        }
+
         /// <summary>Первый участок в статусе <c>IN_PROGRESS</c>: робот начал движение.</summary>
         public async Task<RouteSegmentEntry> StartedSegmentAsync()
         {

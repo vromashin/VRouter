@@ -97,8 +97,8 @@ public sealed class MigrationScriptTests
     }
 
     /// <summary>
-    /// Откат от последней миграции до пустой базы: таблица участков удаляется своим
-    /// <c>DROP TABLE IF EXISTS</c>, чужие таблицы не трогаются.
+    /// Откат от последней миграции до пустой базы: таблица участков удаляется только пустой,
+    /// чужие таблицы не трогаются.
     /// </summary>
     [Fact]
     public void GenerateScript_DropsRouteSegmentWhenReverting()
@@ -109,10 +109,13 @@ public sealed class MigrationScriptTests
             fromMigration: Stage4_RouteSegment.MigrationId,
             toMigration: "0");
 
-        Assert.Contains(
+        // Безусловного удаления больше нет: таблица удаляется под проверкой на строки.
+        Assert.DoesNotContain(
             "DROP TABLE IF EXISTS public.\"vrt_RouteSegment\"",
             downScript,
             StringComparison.Ordinal);
+        Assert.Contains("public.\"vrt_RouteSegment\"", downScript, StringComparison.Ordinal);
+        Assert.Contains("RAISE EXCEPTION", downScript, StringComparison.Ordinal);
         Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Maps\"", downScript, StringComparison.Ordinal);
         Assert.DoesNotContain("DROP TABLE IF EXISTS public.\"Nodes\"", downScript, StringComparison.Ordinal);
     }

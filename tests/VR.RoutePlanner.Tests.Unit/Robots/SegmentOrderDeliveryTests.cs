@@ -269,15 +269,145 @@ public sealed class SegmentOrderDeliveryTests
 
         // Продолжения нет: робот доезжает до конца текущего участка и ждет там.
         Assert.Single(fixture.Publisher.Orders);
+
+        // Участок не остается в PLANNED: отказ резерва помечает его FAILED.
         Assert.Equal(
-            [RouteSegmentStatus.Completed, RouteSegmentStatus.Planned],
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Failed],
             fixture.Store.Statuses(order.OrderId));
+
+        // Резервов по проваленному участку нет: его ресурсы роботу не выданы.
+        Assert.DoesNotContain(
+            fixture.Engine.Rows,
+            row => string.Equals(row.RobotId, Serial, StringComparison.Ordinal) && row.ResourceId == Edge1Resource);
+        Assert.DoesNotContain(
+            fixture.Engine.Rows,
+            row => string.Equals(row.RobotId, Serial, StringComparison.Ordinal) && row.ResourceId == Edge2Resource);
 
         var warning = Assert.Single(fixture.Logger.Warnings);
         Assert.Contains("не зарезервирован", warning, StringComparison.Ordinal);
         Assert.Contains("98002", warning, StringComparison.Ordinal);
         Assert.Contains("узла 2", warning, StringComparison.Ordinal);
         Assert.Contains("ждать", warning, StringComparison.Ordinal);
+        Assert.Contains("FAILED", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Enabled_NextSegmentReserveFails_RetryCreatesNewSegment()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(
+                "98002",
+                "ORD:2",
+                TrafficFixtures.MapVersionId,
+                [new ReservationWindow(Edge1Resource, Now, Now.AddSeconds(2000))]),
+            CancellationToken.None);
+
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+        var failed = Assert.Single(fixture.Store.Rows, row => row.Sequence == 2);
+        Assert.Equal(RouteSegmentStatus.Failed, failed.Status);
+
+        // Коридор освободился, робот доехал до следующего узла: повторная выдача создает новый участок.
+        await fixture.Engine.ReleaseAsync("98002", ReservationReleaseReason.Completed, CancellationToken.None);
+        fixture.Time.Now = Now.AddSeconds(10);
+
+        var updated = fixture.Orders.Orders[order.OrderId];
+        await fixture.Service.ApplyStateAsync(Reached(updated, sequenceId: 4, nodeId: "wa4"), CancellationToken.None);
+
+        var retry = Assert.Single(fixture.Store.Rows, row => row.Sequence == 3);
+        Assert.NotEqual(failed.Id, retry.Id);
+        Assert.Equal(RouteSegmentStatus.Reserved, retry.Status);
+
+        // Новый участок начинается там, где кончился последний доставленный, и идет до конца плана.
+        var first = Assert.Single(fixture.Store.Rows, row => row.Sequence == 1);
+        Assert.Equal(first.LastNodeSequenceId, retry.FirstNodeSequenceId);
+        Assert.Equal(failed.LastNodeSequenceId, retry.LastNodeSequenceId);
+
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+        Assert.Equal(3, fixture.Store.Rows.Count);
+    }
+
+    [Fact]
+    public async Task Enabled_OrderCompleted_LastNodePassed_SegmentBecomesCompleted()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        // Робот прошел первый участок, второй выдан и зарезервирован.
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Reserved],
+            fixture.Store.Statuses(order.OrderId));
+
+        fixture.Time.Now = Now.AddSeconds(10);
+        var updated = fixture.Orders.Orders[order.OrderId];
+
+        // Робот доехал до цели: последний узел второго участка (wa6, sequenceId 6) пройден.
+        await fixture.Service.ApplyStateAsync(
+            OrderTestData.Snapshot(
+                orderId: updated.OrderId,
+                orderUpdateId: updated.OrderUpdateId,
+                driving: false,
+                nodes: [("wa0", 0, true), ("wa2", 2, true), ("wa4", 4, true), ("wa6", 6, true)],
+                lastNodeId: "wa6",
+                lastNodeSequenceId: 6),
+            CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Completed, fixture.Orders.Orders[order.OrderId].Status);
+
+        // Пройденный участок закрывается прохождением, а не освобождением.
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Completed],
+            fixture.Store.Statuses(order.OrderId));
+    }
+
+    [Fact]
+    public async Task Enabled_OrderCompleted_SegmentNotPassed_BecomesReleased()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        // Робот закрыл заказ, не проехав второй участок: снимок без lastNodeSequenceId.
+        await fixture.Service.ApplyStateAsync(
+            OrderTestData.Snapshot(
+                orderId: null,
+                driving: false,
+                nodes: [("wa0", 0, true), ("wa2", 2, true)],
+                lastNodeId: "wa6"),
+            CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Completed, fixture.Orders.Orders[order.OrderId].Status);
+
+        // Опубликованный участок закрыт прохождением, невыданный освобожден.
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Released],
+            fixture.Store.Statuses(order.OrderId));
     }
 
     [Fact]

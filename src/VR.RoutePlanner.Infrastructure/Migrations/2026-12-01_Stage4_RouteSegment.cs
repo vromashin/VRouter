@@ -67,8 +67,31 @@ public sealed class Stage4_RouteSegment : Migration
         """,
     };
 
+    /// <summary>SQL наката: объекты создаются идемпотентно, повтор не ломает схему.</summary>
+    public static IReadOnlyList<string> UpSql => UpStatements;
+
+    /// <summary>
+    /// SQL отката: таблица удаляется только пустой. Если в <c>vrt_RouteSegment</c> есть строки,
+    /// откат прерывается исключением, потому что история выдачи участков не восстанавливается.
+    /// </summary>
+    public static IReadOnlyList<string> DownSql => DownStatements;
+
     private static readonly string[] DownStatements =
     {
-        """DROP TABLE IF EXISTS public."vrt_RouteSegment";""",
+        """
+        DO $$
+        BEGIN
+            IF to_regclass('public."vrt_RouteSegment"') IS NULL THEN
+                RETURN;
+            END IF;
+
+            IF EXISTS (SELECT 1 FROM public."vrt_RouteSegment") THEN
+                RAISE EXCEPTION 'Откат 20261201130000_Stage4_RouteSegment отменен: в таблице vrt_RouteSegment есть данные, история участков не удаляется';
+            END IF;
+
+            DROP TABLE public."vrt_RouteSegment";
+        END
+        $$;
+        """,
     };
 }
