@@ -91,6 +91,27 @@ TSK:NGRQB1V3… seq 2  Id 51ea8b97-…  Completed  16:05:11.850 → 16:06:54.878
 
 Журнал: «записано 7, потеряно 0», «закрыто участков 1, причина: Completed».
 
+## Выгрузка CSV на данных прогона
+
+Выполнена тем же способом, что в `scripts/export-telemetry.ps1` (клиентский `COPY`, пользователь `rms`,
+база `vrp_telemetry`):
+
+```
+COPY 6   orders.csv   7 строк (шапка + 6 заказов), 3135 байт
+COPY 1   summary.csv  2 строки
+COPY 1   metric.csv   2 строки
+в базе заказов: 6, в файле строк данных: 6
+```
+
+Файлы приложены в `evidence/export/`: `orders.csv`, `summary.csv`, `metric.csv`.
+
+Шапка `orders.csv` содержит все поля представления: `OrderId`, `TaskId`, `RobotId`,
+`StartNodeId`, `TargetNodeId`, плановые и фактические показатели, `Stops`, `Replans`,
+`Conflicts`, `Status`, `AlgorithmVersion`, `ParametersHash`.
+
+Пример строки данных: `TSK:1H699C6F…`, робот `98001`, из `pa1` в `wo-2-7`, план 12.88 м и
+23.6 с, факт 127.4 с и ожидание 43.3 с, 11 остановок, 1 реплан, `Completed`.
+
 ## Что осталось непокрытым
 
 1. Плановое окончание и число ресурсов участка при восстановлении строки после рестарта

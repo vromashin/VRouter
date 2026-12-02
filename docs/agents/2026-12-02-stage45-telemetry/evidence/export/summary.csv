@@ -1,0 +1,2 @@
+Day,ScenarioId,Orders,OrdersCompleted,OrdersFailed,OrdersCancelled,OrdersIncomplete,OrdersBlocked,AverageDurationSeconds,MedianDurationSeconds,P95DurationSeconds,P99DurationSeconds,AverageWaitingSeconds,MedianWaitingSeconds,P95WaitingSeconds,P99WaitingSeconds,DistanceMeters,Replans,Conflicts,ThroughputPerHour,IncompleteShare,BlockedShare
+2026-12-02,,6,6,0,0,0,0,116.3778527,128.19335035,129.740399975,129.82638503500002,43.32927706666667,42.80954935,45.557914725,45.93400574500001,151.91743617165886,9,0,5.435596644819891,0,0
