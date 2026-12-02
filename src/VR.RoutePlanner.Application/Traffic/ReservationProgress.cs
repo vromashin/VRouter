@@ -59,7 +59,8 @@ public static class ReservationProgress
         }
 
         var edgeDecisions = items
-            .Where(item => item.IsEdge && item.OrderPosition.HasValue && item.OrderPosition.Value < lastNodeSequenceId)
+            .Where(item => item.IsEdge
+                && (!item.OrderPosition.HasValue || item.OrderPosition.Value < lastNodeSequenceId))
             .Select(item => new ReservationProgressDecision(item.ReservationId, ReservationStatus.Released, ReasonPassed))
             .ToList();
         var progressItems = items.Where(item => !item.IsEdge).ToList();

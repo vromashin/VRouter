@@ -101,7 +101,7 @@ public sealed class ReservationProgressTests
             lastNodeSequenceId: 100,
             now: Start.AddDays(1));
 
-        Assert.Empty(decisions);
+        Assert.Equal(ReservationStatus.Released, Assert.Single(decisions).Status);
     }
 
     [Fact]

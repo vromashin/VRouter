@@ -1478,7 +1478,8 @@ public sealed class RobotOrderService
             return order;
         }
 
-        if (!RouteSegmentProgress.IsPassedPercent(current, reachedSequence, flow.ExtendAtPercent))
+        if (reachedSequence < current.LastNodeSequenceId
+            && !RouteSegmentProgress.IsPassedPercent(current, reachedSequence, flow.ExtendAtPercent))
         {
             return order;
         }

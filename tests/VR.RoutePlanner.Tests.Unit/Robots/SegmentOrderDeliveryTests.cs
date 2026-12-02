@@ -149,6 +149,21 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Enabled_ContinuationIsPublishedAtPreviousSegmentBoundary()
+    {
+        var fixture = Create(enabled: true);
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801", Serial, "wa6", hasLoad: false, "wa6", "pick", CancellationToken.None);
+        var first = Assert.Single(fixture.Store.Rows, row => row.Sequence == 1);
+
+        await fixture.Service.ApplyStateAsync(
+            Reached(order, first.LastNodeSequenceId, "wa" + first.LastNodeSequenceId), CancellationToken.None);
+
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+        Assert.Contains(fixture.Store.Rows, row => row.Sequence == 2 && row.Status == RouteSegmentStatus.Reserved);
+    }
+
+    [Fact]
     public async Task Enabled_ContinuationContainsOnlyNewNodesAndGrowsUpdateId()
     {
         var fixture = Create(enabled: true);
