@@ -308,6 +308,81 @@ public sealed class OrderTelemetryRecorderTests
     }
 
     [Fact]
+    public async Task ЗавершениеБезПлановогоКомплектаСоздаетСтрокиУчастковПоКлючуЗаказа()
+    {
+        var sink = new CapturingSink();
+        var segments = new FakeSegments(
+        [
+            Segment(sequence: 1, RouteSegmentStatus.Completed, Start.AddSeconds(2), Start.AddSeconds(40)),
+            Segment(sequence: 2, RouteSegmentStatus.Completed, Start.AddSeconds(41), Start.AddSeconds(60)),
+        ]);
+
+        // Планового комплекта нет: заказ создан до рестарта сервиса.
+        var recorder = Recorder(sink, segments: segments);
+
+        Assert.True(await recorder.RecordOrderFinishedAsync(
+            Order(RobotOrderStatuses.Completed, Start.AddSeconds(70)),
+            CancellationToken.None));
+
+        Assert.Equal(2, sink.Segments.Count);
+        Assert.Equal(new[] { 1, 2 }, sink.Segments.Select(segment => segment.Sequence).ToArray());
+        Assert.All(sink.Segments, segment => Assert.Equal(OrderId, segment.OrderId));
+        Assert.All(sink.Segments, segment => Assert.Equal(RobotId, segment.RobotId));
+        Assert.All(sink.Segments, segment => Assert.Equal(RobotOrderStatuses.Completed, segment.Status));
+
+        var first = sink.Segments[0];
+        Assert.Equal(0, first.FirstNodeSequenceId);
+        Assert.Equal(5, first.LastNodeSequenceId);
+        Assert.Equal(Start.AddSeconds(2), first.ActualStart);
+        Assert.Equal(Start.AddSeconds(40), first.ActualEnd);
+
+        // Ключ строки участка выводится из OrderId и номера участка, а не из памяти процесса:
+        // второй наполнитель в новом процессе дает те же ключи, что видно при повторном завершении.
+        var again = new CapturingSink();
+        var newProcess = Recorder(again, segments: segments);
+
+        Assert.True(await newProcess.RecordOrderFinishedAsync(
+            Order(RobotOrderStatuses.Completed, Start.AddSeconds(70)),
+            CancellationToken.None));
+
+        Assert.Equal(
+            sink.Segments.Select(segment => segment.Id).ToArray(),
+            again.Segments.Select(segment => segment.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task ПовторноеЗавершениеБезПлановогоКомплектаНеДублируетУчастки()
+    {
+        var sink = new CapturingSink();
+        var segments = new FakeSegments(
+        [
+            Segment(sequence: 1, RouteSegmentStatus.Completed, Start.AddSeconds(2), Start.AddSeconds(40)),
+        ]);
+
+        var recorder = Recorder(sink, segments: segments);
+        var finished = Order(RobotOrderStatuses.Completed, Start.AddSeconds(70));
+
+        Assert.True(await recorder.RecordOrderFinishedAsync(finished, CancellationToken.None));
+        Assert.True(await recorder.RecordOrderFinishedAsync(finished, CancellationToken.None));
+
+        // Строк в очереди две, но ключ у них один: писатель обновляет строку, а не вставляет вторую.
+        Assert.Equal(2, sink.Segments.Count);
+        Assert.Single(sink.Segments.Select(segment => segment.Id).Distinct());
+    }
+
+    [Fact]
+    public async Task ВыключеннаяТелеметрияНеЛомаетЗавершениеБезПлановогоКомплекта()
+    {
+        var recorder = OrderTelemetryRecorder.Disabled;
+
+        var accepted = await recorder.RecordOrderFinishedAsync(
+            Order(RobotOrderStatuses.Completed, Start.AddSeconds(70)),
+            CancellationToken.None);
+
+        Assert.False(accepted);
+    }
+
+    [Fact]
     public void ПовторноеЗавершениеОбновляетТуЖеСтроку()
     {
         var sink = new CapturingSink();

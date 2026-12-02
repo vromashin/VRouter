@@ -205,7 +205,9 @@ public sealed class OrderTelemetryRecorder
             {
                 var record = new TelemetrySegmentRecord
                 {
-                    Id = Guid.NewGuid(),
+                    // Ключ участка выводится из OrderId и номера участка: строка переживает
+                    // рестарт сервиса, а повторная запись обновляет её, а не вставляет вторую.
+                    Id = SegmentRowId(plan.OrderId, segment.Sequence),
                     OrderId = plan.OrderId,
                     RobotId = plan.RobotId,
                     Sequence = segment.Sequence,
@@ -374,7 +376,10 @@ public sealed class OrderTelemetryRecorder
     ///
     /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают
     /// <c>StartedAt</c>/<c>CompletedAt</c> и статус из <c>vrt_RouteSegment</c>, а ожидание
-    /// участка считается как разница между плановым и фактическим концом.
+    /// участка считается как разница между плановым и фактическим концом. Если планового
+    /// комплекта в памяти нет (заказ создан до рестарта сервиса), строки участков создаются
+    /// заново по ключу <c>OrderId + Sequence</c> с теми полями, что известны из
+    /// <c>vrt_RouteSegment</c>.
     /// Ошибка чтения участков не мешает записи заказа: метки остаются плановыми.
     /// </summary>
     /// <param name="order">Заказ в терминальном статусе.</param>
@@ -396,7 +401,9 @@ public sealed class OrderTelemetryRecorder
     ///
     /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают статус
     /// и причину заказа, а плановые метки остаются как есть: фактические метки берет
-    /// <see cref="RecordOrderFinishedAsync"/> из <c>vrt_RouteSegment</c>.
+    /// <see cref="RecordOrderFinishedAsync"/> из <c>vrt_RouteSegment</c>. Без участков заказа
+    /// этот путь пишет только те, что были в плановом комплекте в памяти: строки участков
+    /// по <c>vrt_RouteSegment</c> создает <see cref="RecordOrderFinishedAsync"/>.
     /// </summary>
     /// <param name="order">Заказ в терминальном статусе.</param>
     /// <returns><c>true</c>, если строка заказа принята в очередь писателя.</returns>
@@ -452,6 +459,19 @@ public sealed class OrderTelemetryRecorder
                 _sink.EnqueueSegment(updated);
             }
 
+            // Планового комплекта в памяти нет: заказ создан до рестарта сервиса или телеметрия
+            // была выключена. Строки участков создаются заново по ключу OrderId + Sequence,
+            // поэтому повторное завершение обновляет их, а не вставляет вторые.
+            foreach (var actual in segments ?? Array.Empty<RouteSegmentEntry>())
+            {
+                if (state is not null && HasSequence(state.Segments, actual.Sequence))
+                {
+                    continue;
+                }
+
+                _sink.EnqueueSegment(SegmentRecordOf(actual, record.FailureReason));
+            }
+
             return _sink.EnqueueOrder(record);
         }
         catch (Exception exception)
@@ -497,9 +517,30 @@ public sealed class OrderTelemetryRecorder
     /// </summary>
     /// <param name="orderId">Идентификатор заказа.</param>
     /// <returns>Ключ строки <c>vrt_TelemetryOrder</c>.</returns>
-    private static Guid OrderRowId(string orderId)
+    private static Guid OrderRowId(string orderId) =>
+        DeterministicId($"vrp:telemetry:order:{orderId}");
+
+    /// <summary>
+    /// Ключ строки участка: <c>Guid</c> из SHA-256 от <c>OrderId</c> и номера участка. Один и тот же
+    /// участок всегда дает один и тот же ключ, поэтому строки участков не дублируются ни при
+    /// повторном завершении, ни после рестарта сервиса.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <param name="sequence">Номер участка в заказе.</param>
+    /// <returns>Ключ строки <c>vrt_TelemetrySegment</c>.</returns>
+    private static Guid SegmentRowId(string orderId, int sequence) =>
+        DeterministicId($"vrp:telemetry:segment:{orderId}:{sequence}");
+
+    /// <summary>
+    /// Стабильный <c>Guid</c> из SHA-256 текстового ключа: один и тот же текст всегда дает один
+    /// и тот же ключ, поэтому записи телеметрии обновляют строку, а не вставляют вторую,
+    /// в том числе в новом процессе сервиса.
+    /// </summary>
+    /// <param name="key">Текст ключа.</param>
+    /// <returns>Ключ строки телеметрии.</returns>
+    private static Guid DeterministicId(string key)
     {
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"vrp:telemetry:order:{orderId}"));
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
         var bytes = new byte[16];
         Array.Copy(hash, bytes, bytes.Length);
 
@@ -649,6 +690,51 @@ public sealed class OrderTelemetryRecorder
 
         return null;
     }
+
+    /// <summary>Есть ли участок с таким номером в плановом комплекте в памяти.</summary>
+    private static bool HasSequence(
+        List<(int Sequence, Guid Id, TelemetrySegmentRecord Record)> segments,
+        int sequence)
+    {
+        foreach (var segment in segments)
+        {
+            if (segment.Sequence == sequence)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Строка участка по данным <c>vrt_RouteSegment</c>, когда планового комплекта в памяти нет:
+    /// заказ создан до рестарта сервиса или телеметрия была выключена. Заполняются заказ, участок,
+    /// границы узлов, известное плановое время, фактические метки и статус. Планового окончания
+    /// и числа ресурсов участка в <c>vrt_RouteSegment</c> нет: плановое окончание равно плановому
+    /// началу, плановое ожидание нулевое. Ключ строки выводится из <c>OrderId</c> и номера
+    /// участка, поэтому повторное завершение обновляет ту же строку.
+    /// </summary>
+    /// <param name="actual">Участок из <c>vrt_RouteSegment</c>.</param>
+    /// <param name="reason">Причина завершения заказа.</param>
+    /// <returns>Строка <c>vrt_TelemetrySegment</c>.</returns>
+    private static TelemetrySegmentRecord SegmentRecordOf(RouteSegmentEntry actual, string? reason) => new()
+    {
+        Id = SegmentRowId(actual.OrderId, actual.Sequence),
+        OrderId = actual.OrderId,
+        RobotId = actual.RobotId,
+        Sequence = actual.Sequence,
+        FirstNodeSequenceId = actual.FirstNodeSequenceId,
+        LastNodeSequenceId = actual.LastNodeSequenceId,
+        PlannedStart = actual.PlannedAt,
+        PlannedEnd = actual.PlannedAt,
+        ActualStart = actual.StartedAt,
+        ActualEnd = actual.CompletedAt,
+        WaitSeconds = 0,
+        ResourceCount = 0,
+        Status = actual.Status.ToString(),
+        Reason = reason,
+    };
 
     /// <summary>
     /// Ожидание участка: разница между плановым и фактическим концом. Пока фактического конца
