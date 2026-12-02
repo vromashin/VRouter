@@ -547,22 +547,29 @@ public sealed class RobotOrderService
                 BuildTelemetrySegments(now, segmentPlan.Segments),
                 segmentPlan.Options ?? []));
 
-        // Снимок склада: активные роботы видны в этом слое. Занятые и зарезервированные ресурсы,
-        // глубина очереди задач, узкие секции, встречные потоки и интенсивность задач требуют
-        // чтения vrt_Reservation и очереди задач, которых у сервиса заказов нет: пишем 0.
-        var activeRobots = await _states.GetAllAsync(ct).ConfigureAwait(false);
-        _telemetry.RecordSnapshot(
-            new OrderTelemetrySnapshot(
+        // Снимок склада: активные роботы, занятые и зарезервированные ресурсы маршрута и глубина
+        // очереди задач берутся из источника счетчиков. Узкие секции, встречные потоки и
+        // интенсивность задач появятся на этапе 6, до него они нули. Ошибка источника не влияет
+        // на выдачу заказа: снимок пишется нулями.
+        var timeline = segmentPlan.Timeline;
+        IReadOnlyCollection<Guid> resourceIds = timeline is null
+            ? Array.Empty<Guid>()
+            : timeline.Entries
+                .Select(entry => entry.ResourceId)
+                .Where(resourceId => resourceId != Guid.Empty)
+                .Distinct()
+                .ToList();
+        var snapshotFrom = timeline is { Entries.Count: > 0 } ? timeline.Entries.Min(entry => entry.WindowStart) : now;
+        var snapshotTo = timeline is { Entries.Count: > 0 } ? timeline.Entries.Max(entry => entry.WindowEnd) : now;
+
+        await _telemetry
+            .RecordSnapshotAsync(
                 orderId,
                 serialNumber,
+                new TelemetryWarehouseQuery(graph.MapKey, resourceIds, snapshotFrom, snapshotTo),
                 now,
-                activeRobots.Count,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0));
+                ct)
+            .ConfigureAwait(false);
 
         await _publisher
             .PublishAsync(options.Order.Manufacturer, serialNumber, orderJson, ct)
@@ -1142,9 +1149,9 @@ public sealed class RobotOrderService
 
         await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
 
-        // Телеметрия этапа 4.5: фактические показатели, остановки, пробег и статус дописываются
-        // в строку, заведенную при создании заказа.
-        _telemetry.RecordOrderFinished(updated);
+        // Телеметрия этапа 4.5: фактические показатели, остановки, пробег, статус и фактические
+        // метки участков дописываются в строки, заведенные при создании заказа.
+        await _telemetry.RecordOrderFinishedAsync(updated, ct).ConfigureAwait(false);
         return updated;
     }
 
@@ -1198,7 +1205,7 @@ public sealed class RobotOrderService
                 snapshot.LastNodeSequenceId ?? LastPublishedSequence(completed))
             .ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
-        _telemetry.RecordOrderFinished(completed);
+        await _telemetry.RecordOrderFinishedAsync(completed, ct).ConfigureAwait(false);
         _logger.LogInformation(
             "Заказ {OrderId} закрыт по lastNodeId {Node}: робот очистил orderId",
             completed.OrderId,

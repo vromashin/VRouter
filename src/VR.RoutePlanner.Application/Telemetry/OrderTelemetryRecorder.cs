@@ -71,9 +71,13 @@ public sealed record OrderTelemetryPlan(
 /// <param name="OccupiedResources">Число занятых ресурсов.</param>
 /// <param name="ReservedResources">Число зарезервированных ресурсов.</param>
 /// <param name="QueuedTasks">Глубина очереди задач.</param>
-/// <param name="NarrowSections">Число узких секций на маршруте.</param>
-/// <param name="OppositeFlows">Число встречных потоков.</param>
-/// <param name="TaskRate">Интенсивность поступления задач, задач в минуту.</param>
+/// <param name="NarrowSections">
+/// Число узких секций на маршруте; ноль до этапа 6, где узкие секции появятся в модели карты.
+/// </param>
+/// <param name="OppositeFlows">
+/// Число встречных потоков; ноль до этапа 6, где встречные потоки появятся в модели карты.
+/// </param>
+/// <param name="TaskRate">Интенсивность поступления задач, задач в минуту; ноль до этапа 6.</param>
 public sealed record OrderTelemetrySnapshot(
     string OrderId,
     string RobotId,
@@ -107,6 +111,8 @@ public sealed class OrderTelemetryRecorder
     private readonly IOptions<TelemetryOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<OrderTelemetryRecorder>? _logger;
+    private readonly ITelemetryWarehouseState? _warehouse;
+    private readonly IRouteSegmentRepository? _segments;
     private readonly ConcurrentDictionary<string, OrderState> _states = new(StringComparer.Ordinal);
 
     /// <summary>Создает наполнитель телеметрии потока заказа.</summary>
@@ -114,11 +120,19 @@ public sealed class OrderTelemetryRecorder
     /// <param name="options">Параметры <c>Telemetry</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал; необязателен, чтобы сервис собирался в тестах без логгера.</param>
+    /// <param name="warehouse">
+    /// Счетчики склада для снимка; <c>null</c> — снимок пишется нулями.
+    /// </param>
+    /// <param name="segments">
+    /// Участки заказа <c>vrt_RouteSegment</c> для фактических меток; <c>null</c> — метки плановые.
+    /// </param>
     public OrderTelemetryRecorder(
         ITelemetrySink sink,
         IOptions<TelemetryOptions> options,
         TimeProvider time,
-        ILogger<OrderTelemetryRecorder>? logger = null)
+        ILogger<OrderTelemetryRecorder>? logger = null,
+        ITelemetryWarehouseState? warehouse = null,
+        IRouteSegmentRepository? segments = null)
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(options);
@@ -128,6 +142,8 @@ public sealed class OrderTelemetryRecorder
         _options = options;
         _time = time;
         _logger = logger;
+        _warehouse = warehouse;
+        _segments = segments;
     }
 
     /// <summary>
@@ -209,10 +225,57 @@ public sealed class OrderTelemetryRecorder
         }
     }
 
+    /// <summary>
+    /// Снимает счетчики склада через <see cref="ITelemetryWarehouseState"/> и пишет снимок.
+    /// Ошибка источника не покидает наполнитель: снимок пишется нулями, поток заказа продолжается.
+    /// Узкие секции, встречные потоки и интенсивность задач остаются нулями до этапа 6.
+    /// </summary>
+    /// <param name="orderId">Заказ, на расчете которого снят снимок.</param>
+    /// <param name="robotId">Робот.</param>
+    /// <param name="query">Версия карты, ресурсы маршрута и интервал интереса.</param>
+    /// <param name="takenAt">Момент снимка, UTC.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если снимок принят в очередь писателя.</returns>
+    public async Task<bool> RecordSnapshotAsync(
+        string orderId,
+        string robotId,
+        TelemetryWarehouseQuery query,
+        DateTimeOffset takenAt,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+
+        var counts = TelemetryWarehouseCounts.Empty;
+        try
+        {
+            if (_warehouse is not null)
+            {
+                counts = await _warehouse.GetAsync(query, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception exception)
+        {
+            Skip("снимок склада", orderId, exception);
+        }
+
+        return RecordSnapshot(new OrderTelemetrySnapshot(
+            orderId,
+            robotId,
+            takenAt,
+            counts.ActiveRobots,
+            counts.OccupiedResources,
+            counts.ReservedResources,
+            counts.QueuedTasks,
+            NarrowSections: 0,
+            OppositeFlows: 0,
+            TaskRate: 0));
+    }
+
     /// <summary>Записывает снимок состояния склада на расчет маршрута.</summary>
     /// <param name="snapshot">Показатели склада.</param>
     /// <returns><c>true</c>, если снимок принят в очередь писателя.</returns>
     public bool RecordSnapshot(OrderTelemetrySnapshot snapshot)
+
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -292,16 +355,48 @@ public sealed class OrderTelemetryRecorder
     }
 
     /// <summary>
+    /// Дописывает фактические показатели заказа и статус участков, читая фактические метки
+    /// участков из <c>vrt_RouteSegment</c>. Строка заказа пишется с тем же ключом, что и при
+    /// создании: писатель обновляет ее, а не вставляет вторую.
+    ///
+    /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают
+    /// <c>StartedAt</c>/<c>CompletedAt</c> и статус из <c>vrt_RouteSegment</c>, а ожидание
+    /// участка считается как разница между плановым и фактическим концом.
+    /// Ошибка чтения участков не мешает записи заказа: метки остаются плановыми.
+    /// </summary>
+    /// <param name="order">Заказ в терминальном статусе.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если строка заказа принята в очередь писателя.</returns>
+    public async Task<bool> RecordOrderFinishedAsync(RobotOrder order, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+
+        var segments = await LoadSegmentsAsync(order.OrderId, ct).ConfigureAwait(false);
+        return RecordOrderFinished(order, segments);
+    }
+
+    /// <summary>
     /// Дописывает фактические показатели заказа и статус участков. Строка заказа пишется
     /// с тем же ключом, что и при создании: писатель обновляет ее, а не вставляет вторую.
     ///
-    /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Фактические метки участков
-    /// из <c>vrt_RouteSegment</c> в этом слое не видны, поэтому участок получает статус и причину
-    /// заказа, а его плановые метки остаются как есть.
+    /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают статус
+    /// и причину заказа, а плановые метки остаются как есть: фактические метки берет
+    /// <see cref="RecordOrderFinishedAsync"/> из <c>vrt_RouteSegment</c>.
     /// </summary>
     /// <param name="order">Заказ в терминальном статусе.</param>
     /// <returns><c>true</c>, если строка заказа принята в очередь писателя.</returns>
-    public bool RecordOrderFinished(RobotOrder order)
+    public bool RecordOrderFinished(RobotOrder order) => RecordOrderFinished(order, segments: null);
+
+    /// <summary>
+    /// Дописывает фактические показатели заказа и участков по уже прочитанным участкам заказа.
+    /// </summary>
+    /// <param name="order">Заказ в терминальном статусе.</param>
+    /// <param name="segments">
+    /// Участки <c>vrt_RouteSegment</c> по номеру участка; <c>null</c> — фактических меток нет.
+    /// </param>
+    /// <returns><c>true</c>, если строка заказа принята в очередь писателя.</returns>
+    private bool RecordOrderFinished(RobotOrder order, IReadOnlyList<RouteSegmentEntry>? segments)
+
     {
         ArgumentNullException.ThrowIfNull(order);
 
@@ -333,6 +428,17 @@ public sealed class OrderTelemetryRecorder
                 var updated = CopyOf(segment.Record);
                 updated.Status = record.Status;
                 updated.Reason = record.FailureReason;
+
+                if (FindSegment(segments, segment.Sequence) is { } actual)
+                {
+                    // Фактические метки участка из vrt_RouteSegment: когда робот вошел в участок
+                    // и когда прошел его последний узел.
+                    updated.ActualStart = actual.StartedAt;
+                    updated.ActualEnd = actual.CompletedAt;
+                    updated.Status = actual.Status.ToString();
+                    updated.WaitSeconds = SegmentWaitSeconds(segment.Record, actual);
+                }
+
                 _sink.EnqueueSegment(updated);
             }
 
@@ -454,6 +560,62 @@ public sealed class OrderTelemetryRecorder
 
     private static string? Shorten(string? text, int length) =>
         text is null || text.Length <= length ? text : text[..length];
+
+    /// <summary>Читает участки заказа; ошибка источника не мешает записи заказа.</summary>
+    /// <param name="orderId">Заказ.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Участки заказа либо <c>null</c>, если источник не подключен или не ответил.</returns>
+    private async Task<IReadOnlyList<RouteSegmentEntry>?> LoadSegmentsAsync(string orderId, CancellationToken ct)
+    {
+        if (_segments is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _segments.GetByOrderAsync(orderId, ct).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            Skip("фактические метки участков", orderId, exception);
+            return null;
+        }
+    }
+
+    /// <summary>Участок с тем же номером в заказе.</summary>
+    private static RouteSegmentEntry? FindSegment(
+        IReadOnlyList<RouteSegmentEntry>? segments,
+        int sequence)
+    {
+        if (segments is null)
+        {
+            return null;
+        }
+
+        foreach (var segment in segments)
+        {
+            if (segment.Sequence == sequence)
+            {
+                return segment;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Ожидание участка: разница между плановым и фактическим концом. Пока фактического конца
+    /// нет, остается плановое ожидание участка.
+    /// </summary>
+    /// <param name="planned">Строка участка, заведенная при создании заказа.</param>
+    /// <param name="actual">Участок из <c>vrt_RouteSegment</c>.</param>
+    /// <returns>Ожидание участка, секунды.</returns>
+    private static double SegmentWaitSeconds(TelemetrySegmentRecord planned, RouteSegmentEntry actual) =>
+        actual.CompletedAt is { } completedAt
+            ? Math.Max(0, (completedAt - planned.PlannedEnd).TotalSeconds)
+            : planned.WaitSeconds;
+
 
     private void Skip(string what, string orderId, Exception exception) =>
         _logger?.LogWarning(

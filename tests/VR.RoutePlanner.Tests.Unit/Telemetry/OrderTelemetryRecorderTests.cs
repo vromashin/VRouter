@@ -4,6 +4,7 @@ using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Telemetry;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Robots;
+using VR.RoutePlanner.Domain.Traffic;
 
 namespace VR.RoutePlanner.Tests.Unit.Telemetry;
 
@@ -116,8 +117,7 @@ public sealed class OrderTelemetryRecorderTests
     }
 
     [Fact]
-    public void СнимокСкладаПишетсяНаРасчетМаршрута()
-    {
+    public void СнимокСкладаПишетсяНаРасчетМаршрута()    {
         var sink = new CapturingSink();
         var recorder = Recorder(sink);
 
@@ -139,6 +139,125 @@ public sealed class OrderTelemetryRecorderTests
         Assert.Equal(Start, snapshot.TakenAt);
         Assert.Equal(4, snapshot.ActiveRobots);
         Assert.Equal(0, snapshot.OppositeFlows);
+    }
+
+    [Fact]
+    public async Task СнимокСкладаБеретЗанятыеЗарезервированныеРесурсыИОчередь()
+    {
+        var sink = new CapturingSink();
+        var recorder = Recorder(sink, warehouse: new FakeWarehouse(new TelemetryWarehouseCounts(3, 2, 5, 7)));
+
+        Assert.True(await recorder.RecordSnapshotAsync(
+            OrderId,
+            RobotId,
+            new TelemetryWarehouseQuery(Guid.Parse("11111111-2222-3333-4444-555555555555"), [], Start, Start.AddMinutes(1)),
+            Start,
+            CancellationToken.None));
+
+        var snapshot = Assert.Single(sink.Snapshots);
+        Assert.Equal(3, snapshot.ActiveRobots);
+        Assert.Equal(2, snapshot.OccupiedResources);
+        Assert.Equal(5, snapshot.ReservedResources);
+        Assert.Equal(7, snapshot.QueuedTasks);
+        Assert.Equal(0, snapshot.NarrowSections);
+        Assert.Equal(0, snapshot.OppositeFlows);
+    }
+
+    [Fact]
+    public async Task ПустыеИсточникиДаютСнимокСНулямиИЗаказБезФактическихМеток()
+    {
+        var sink = new CapturingSink();
+        var recorder = Recorder(
+            sink,
+            warehouse: new FakeWarehouse(TelemetryWarehouseCounts.Empty),
+            segments: new FakeSegments([]));
+
+        Assert.True(await recorder.RecordSnapshotAsync(
+            OrderId,
+            RobotId,
+            new TelemetryWarehouseQuery(Guid.Empty, [], Start, Start.AddMinutes(1)),
+            Start,
+            CancellationToken.None));
+
+        var snapshot = Assert.Single(sink.Snapshots);
+        Assert.Equal(0, snapshot.ActiveRobots);
+        Assert.Equal(0, snapshot.OccupiedResources);
+        Assert.Equal(0, snapshot.ReservedResources);
+        Assert.Equal(0, snapshot.QueuedTasks);
+
+        recorder.RecordOrderPlanned(Plan(segments: 1, alternatives: []));
+        var finished = Order(RobotOrderStatuses.Completed, Start.AddSeconds(30));
+
+        Assert.True(await recorder.RecordOrderFinishedAsync(finished, CancellationToken.None));
+
+        var segment = sink.Segments[^1];
+        Assert.Equal(RobotOrderStatuses.Completed, segment.Status);
+        Assert.Null(segment.ActualStart);
+        Assert.Null(segment.ActualEnd);
+    }
+
+    [Fact]
+    public async Task ФактическиеМеткиУчастковПереносятсяИОжиданиеСчитается()
+    {
+        var sink = new CapturingSink();
+        var segments = new FakeSegments(
+        [
+            Segment(sequence: 1, RouteSegmentStatus.Completed, Start.AddSeconds(2), Start.AddSeconds(40)),
+            Segment(sequence: 2, RouteSegmentStatus.InProgress, Start.AddSeconds(41), null),
+        ]);
+
+        var recorder = Recorder(sink, segments: segments);
+        recorder.RecordOrderPlanned(Plan(segments: 2, alternatives: []));
+
+        Assert.True(await recorder.RecordOrderFinishedAsync(
+            Order(RobotOrderStatuses.Completed, Start.AddSeconds(70)),
+            CancellationToken.None));
+
+        var first = sink.Segments[2];
+        Assert.Equal(1, first.Sequence);
+        Assert.Equal(Start.AddSeconds(2), first.ActualStart);
+        Assert.Equal(Start.AddSeconds(40), first.ActualEnd);
+        Assert.Equal("Completed", first.Status);
+        // Плановый конец первого участка — Start + 30 с, фактический Start + 40 с: ожидание 10 с.
+        Assert.Equal(10d, first.WaitSeconds, 3);
+
+        var second = sink.Segments[3];
+        Assert.Equal(2, second.Sequence);
+        Assert.Equal(Start.AddSeconds(41), second.ActualStart);
+        Assert.Null(second.ActualEnd);
+        Assert.Equal("InProgress", second.Status);
+        // Фактического конца нет: плановое ожидание участка остается.
+        Assert.Equal(0d, second.WaitSeconds, 3);
+    }
+
+    [Fact]
+    public async Task ОшибкаИсточниковНеЛомаетВыдачуЗаказа()
+    {
+        var sink = new CapturingSink();
+        var recorder = Recorder(sink, warehouse: new FakeWarehouse(throws: true), segments: new FakeSegments([], throws: true));
+
+        Assert.True(await recorder.RecordSnapshotAsync(
+            OrderId,
+            RobotId,
+            new TelemetryWarehouseQuery(Guid.Empty, [], Start, Start.AddMinutes(1)),
+            Start,
+            CancellationToken.None));
+
+        var snapshot = Assert.Single(sink.Snapshots);
+        Assert.Equal(0, snapshot.ActiveRobots);
+        Assert.Equal(0, snapshot.OccupiedResources);
+        Assert.Equal(0, snapshot.ReservedResources);
+        Assert.Equal(0, snapshot.QueuedTasks);
+
+        recorder.RecordOrderPlanned(Plan(segments: 1, alternatives: []));
+
+        Assert.True(await recorder.RecordOrderFinishedAsync(
+            Order(RobotOrderStatuses.Completed, Start.AddSeconds(30)),
+            CancellationToken.None));
+
+        Assert.Equal(2, sink.Orders.Count);
+        Assert.Equal(RobotOrderStatuses.Completed, sink.Orders[^1].Status);
+        Assert.Null(sink.Segments[^1].ActualEnd);
     }
 
     [Fact]
@@ -167,11 +286,38 @@ public sealed class OrderTelemetryRecorderTests
         Assert.False(recorder.RecordOrderFinished(Order(RobotOrderStatuses.Completed, Start)));
     }
 
-    private static OrderTelemetryRecorder Recorder(CapturingSink sink, int limit = 3) =>
+    private static OrderTelemetryRecorder Recorder(
+        CapturingSink sink,
+        int limit = 3,
+        ITelemetryWarehouseState? warehouse = null,
+        IRouteSegmentRepository? segments = null) =>
         new(
             sink,
             Options.Create(new TelemetryOptions { AlternativesLimit = limit }),
-            TimeProvider.System);
+            TimeProvider.System,
+            logger: null,
+            warehouse,
+            segments);
+
+    private static RouteSegmentEntry Segment(
+        int sequence,
+        RouteSegmentStatus status,
+        DateTimeOffset? startedAt,
+        DateTimeOffset? completedAt) =>
+        new(
+            Guid.NewGuid(),
+            OrderId,
+            RobotId,
+            sequence,
+            (sequence - 1) * 5,
+            sequence * 5,
+            status,
+            $"{OrderId}:{sequence}",
+            Start,
+            startedAt,
+            completedAt,
+            Start,
+            Start);
 
     private static OrderTelemetryPlan Plan(int segments, IReadOnlyList<RouteVariantOption> alternatives) =>
         new(
@@ -231,6 +377,56 @@ public sealed class OrderTelemetryRecorderTests
             NodeStates: [],
             ReceivedAt: at,
             Version: "2.0.0");
+
+    /// <summary>Источник счетчиков склада: отдает заданные числа либо падает по требованию.</summary>
+    private sealed class FakeWarehouse : ITelemetryWarehouseState
+    {
+        private readonly TelemetryWarehouseCounts _counts;
+        private readonly bool _throws;
+
+        public FakeWarehouse(TelemetryWarehouseCounts? counts = null, bool throws = false)
+        {
+            _counts = counts ?? TelemetryWarehouseCounts.Empty;
+            _throws = throws;
+        }
+
+        public Task<TelemetryWarehouseCounts> GetAsync(TelemetryWarehouseQuery query, CancellationToken ct) =>
+            _throws
+                ? throw new InvalidOperationException("vrt_Reservation недоступна")
+                : Task.FromResult(_counts);
+    }
+
+    /// <summary>Хранилище участков заказа: отдает заданные строки либо падает по требованию.</summary>
+    private sealed class FakeSegments : IRouteSegmentRepository
+    {
+        private readonly IReadOnlyList<RouteSegmentEntry> _rows;
+        private readonly bool _throws;
+
+        public FakeSegments(IReadOnlyList<RouteSegmentEntry> rows, bool throws = false)
+        {
+            _rows = rows;
+            _throws = throws;
+        }
+
+        public Task<IReadOnlyList<RouteSegmentEntry>> GetByOrderAsync(string orderId, CancellationToken ct) =>
+            _throws
+                ? throw new InvalidOperationException("vrt_RouteSegment недоступна")
+                : Task.FromResult(_rows);
+
+        public Task<RouteSegmentEntry?> GetAsync(Guid id, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task<RouteSegmentEntry?> GetByKeyAsync(string idempotencyKey, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task<RouteSegmentEntry?> AddAsync(RouteSegmentEntry segment, CancellationToken ct) =>
+            throw new NotSupportedException();
+
+        public Task<bool> TryChangeStatusAsync(
+            RouteSegmentEntry segment,
+            RouteSegmentStatus expectedStatus,
+            CancellationToken ct) => throw new NotSupportedException();
+    }
 
     /// <summary>Писатель в памяти: складывает записи по видам и умеет падать по требованию.</summary>
     private sealed class CapturingSink : ITelemetrySink

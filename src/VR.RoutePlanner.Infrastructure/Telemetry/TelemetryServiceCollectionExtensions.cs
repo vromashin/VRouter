@@ -1,4 +1,7 @@
 using VR.RoutePlanner.Application.Telemetry;
+using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Application.Traffic;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -52,6 +55,11 @@ public static class TelemetryServiceCollectionExtensions
 
         // Наполнитель телеметрии потока заказа регистрируется всегда: при выключенной
         // телеметрии он работает поверх NullTelemetrySink и ничего не пишет.
+        services.TryAddSingleton<ITelemetryWarehouseState>(provider => new TelemetryWarehouseState(
+            provider.GetService<IRobotStateReader>(),
+            provider.GetService<IReservationEngine>(),
+            provider.GetService<RobotTaskQueue>()));
+
         services.TryAddSingleton<OrderTelemetryRecorder>();
 
         var connectionString = section[nameof(TelemetryOptions.ConnectionString)];
