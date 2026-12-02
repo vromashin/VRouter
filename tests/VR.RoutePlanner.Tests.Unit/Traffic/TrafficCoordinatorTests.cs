@@ -214,6 +214,45 @@ public sealed class TrafficCoordinatorTests
     }
 
     [Fact]
+    public async Task TryReserveForOrder_TimedWindows_CarryKindAndDirection()
+    {
+        var edgeId = Guid.NewGuid();
+        var map = new FakeTrafficResourceMap()
+            .Node("wa0", Guid.NewGuid())
+            .Node("wa2", Guid.NewGuid())
+            .Node("wa4", Guid.NewGuid())
+            .Edge("801-e0", edgeId, kind: TrafficResourceKind.DIRECTIONAL, direction: RouteEdgeDirection.Forward, axisDirection: 90.0, fromNodeId: "wa0")
+            .Edge("801-e1", Guid.NewGuid(), kind: TrafficResourceKind.DIRECTIONAL, direction: RouteEdgeDirection.Forward, axisDirection: 90.0, fromNodeId: "wa2");
+
+        var cache = new SegmentTimelineCache();
+        var (legacy, legacyEngine, _) = Create(map);
+        await legacy.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(3),
+            CancellationToken.None);
+
+        var resources = Assert.Single(legacyEngine.Requests).Windows
+            .Select(window => window.ResourceId)
+            .ToList();
+        cache.Store(TimedEntry(resources));
+
+        var (coordinator, engine, _) = Create(map, new SegmentOptions { Enabled = true }, cache);
+        var result = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(3),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+
+        // Окна по расчету времени тоже несут вид и направление: без этого резерв уходил
+        // эксклюзивным без направления, и встречное движение не блокировалось.
+        var edgeWindow = request.Windows.First(window => window.ResourceId == edgeId);
+        Assert.Equal(TrafficResourceKind.DIRECTIONAL, edgeWindow.Kind);
+        Assert.NotNull(edgeWindow.Direction);
+    }
+
+    [Fact]
     public async Task TryReserveForOrder_DirectionalEdge_WindowsCarryKindAndDirection()
     {
         var edgeId = Guid.NewGuid();

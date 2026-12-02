@@ -449,13 +449,28 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         DateTimeOffset now)
     {
         var resources = new HashSet<Guid>(horizon.Entries.Select(entry => entry.ResourceId));
+        var byResource = horizon.Entries
+            .GroupBy(entry => entry.ResourceId)
+            .ToDictionary(group => group.Key, group => group.First());
 
         var windows = timeline.Entries
             .Where(entry => entry.ResourceId != Guid.Empty
                 && resources.Contains(entry.ResourceId)
                 && entry.WindowEnd > now
                 && entry.WindowEnd > entry.WindowStart)
-            .Select(entry => new ReservationWindow(entry.ResourceId, entry.WindowStart, entry.WindowEnd))
+            .Select(entry =>
+            {
+                // Вид, вместимость и направление берутся из горизонта: рассчитанное время
+                // не несёт этих полей, и без переноса резерв уходил эксклюзивным без направления.
+                var source = byResource[entry.ResourceId];
+                return new ReservationWindow(
+                    entry.ResourceId,
+                    entry.WindowStart,
+                    entry.WindowEnd,
+                    source.Kind,
+                    source.Capacity,
+                    ReservationDirections.Resolve(source.Kind, source.AxisDirection, source.Direction));
+            })
             .ToList();
 
         return ReservationWindows.Sort(windows);
