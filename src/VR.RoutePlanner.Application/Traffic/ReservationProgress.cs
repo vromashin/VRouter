@@ -7,11 +7,13 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="OrderPosition">Порядок узла в заказе; <c>null</c>, если порядок неизвестен.</param>
 /// <param name="StartTime">Начало окна.</param>
 /// <param name="EndTime">Конец окна.</param>
+/// <param name="IsEdge">Признак реберного ресурса.</param>
 public sealed record ReservationProgressItem(
     Guid ReservationId,
     int? OrderPosition,
     DateTimeOffset StartTime,
-    DateTimeOffset EndTime);
+    DateTimeOffset EndTime,
+    bool IsEdge = false);
 
 /// <summary>
 /// Решение по одному резерву: новый статус и причина для истории.
@@ -56,12 +58,22 @@ public static class ReservationProgress
             return [];
         }
 
-        var hasOrder = items.Any(item => item.OrderPosition.HasValue);
+        var edgeDecisions = items
+            .Where(item => item.IsEdge && item.OrderPosition.HasValue && item.OrderPosition.Value < lastNodeSequenceId)
+            .Select(item => new ReservationProgressDecision(item.ReservationId, ReservationStatus.Released, ReasonPassed))
+            .ToList();
+        var progressItems = items.Where(item => !item.IsEdge).ToList();
+        if (progressItems.Count == 0)
+        {
+            return edgeDecisions;
+        }
+
+        var hasOrder = progressItems.Any(item => item.OrderPosition.HasValue);
 
         // С порядком: сначала по номеру узла, иначе сравнение бессмысленно. Без порядка - по времени.
         var ordered = hasOrder
-            ? items.OrderBy(item => item.OrderPosition ?? int.MaxValue).ThenBy(item => item.StartTime).ToList()
-            : items.OrderBy(item => item.StartTime).ToList();
+            ? progressItems.OrderBy(item => item.OrderPosition ?? int.MaxValue).ThenBy(item => item.StartTime).ToList()
+            : progressItems.OrderBy(item => item.StartTime).ToList();
 
         var current = hasOrder
             ? ordered.FindIndex(item => item.OrderPosition >= lastNodeSequenceId)
@@ -73,7 +85,8 @@ public static class ReservationProgress
             current = ordered.Count - 1;
         }
 
-        var decisions = new List<ReservationProgressDecision>(ordered.Count);
+        var decisions = new List<ReservationProgressDecision>(ordered.Count + edgeDecisions.Count);
+        decisions.AddRange(edgeDecisions);
         for (var index = 0; index < ordered.Count; index++)
         {
             if (index < current)

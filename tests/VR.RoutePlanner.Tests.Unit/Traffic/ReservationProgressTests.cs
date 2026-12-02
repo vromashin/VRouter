@@ -77,4 +77,30 @@ public sealed class ReservationProgressTests
     {
         Assert.Empty(ReservationProgress.Resolve([], lastNodeSequenceId: 1, now: Start));
     }
+
+    [Fact]
+    public void Resolve_EdgeRemainsReservedUntilRobotPassesItsSequence()
+    {
+        var edge = Guid.NewGuid();
+        var items = new[] { new ReservationProgressItem(edge, 3, Start, Start.AddSeconds(1), IsEdge: true) };
+
+        var before = ReservationProgress.Resolve(items, lastNodeSequenceId: 3, now: Start.AddDays(1));
+        Assert.Empty(before);
+
+        var after = ReservationProgress.Resolve(items, lastNodeSequenceId: 4, now: Start.AddDays(1));
+        Assert.Single(after);
+        Assert.Equal(ReservationStatus.Released, after[0].Status);
+    }
+
+    [Fact]
+    public void Resolve_EdgeWithoutPositionDoesNotReleaseByTime()
+    {
+        var edge = Guid.NewGuid();
+        var decisions = ReservationProgress.Resolve(
+            [new ReservationProgressItem(edge, null, Start, Start.AddSeconds(1), IsEdge: true)],
+            lastNodeSequenceId: 100,
+            now: Start.AddDays(1));
+
+        Assert.Empty(decisions);
+    }
 }

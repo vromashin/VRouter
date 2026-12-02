@@ -456,10 +456,12 @@ public sealed class ReservationEngine : IReservationEngine
         var items = active
             .Select(record => new ReservationProgressItem(
                 record.Id,
-                positions[record.Id],
+                positions[record.Id].Position,
                 record.StartTime,
-                record.EndTime))
+                record.EndTime,
+                positions[record.Id].IsEdge))
             .ToList();
+        var edgeResourceIds = positions.Where(pair => pair.Value.IsEdge).Select(pair => pair.Key).ToHashSet();
 
         var decisions = ReservationProgress.Resolve(items, lastNodeSequenceId, now);
         if (decisions.Count == 0)
@@ -474,6 +476,17 @@ public sealed class ReservationEngine : IReservationEngine
         foreach (var decision in decisions)
         {
             var record = byId[decision.ReservationId];
+            if (edgeResourceIds.Contains(record.Id))
+            {
+                _logger.LogDebug(
+                    "Решение по реберному резерву {ReservationId}, ресурс {ResourceId}: позиция {Position}, lastNodeSequenceId {LastNodeSequenceId}, статус {Status}",
+                    record.Id,
+                    record.ResourceId,
+                    positions[record.Id].Position,
+                    lastNodeSequenceId,
+                    decision.Status);
+            }
+
             var from = record.Status;
             record.Status = (short)decision.Status;
             record.UpdatedAt = now;
@@ -621,7 +634,7 @@ public sealed class ReservationEngine : IReservationEngine
     /// Порядок ресурса в плане заказа: номер узла из <c>vrt_RobotOrderNode</c> для ресурса-узла,
     /// иначе <c>Sequence</c> ребра из <c>vrt_TrafficResourceEdge</c>. <c>null</c>, если порядка нет.
     /// </summary>
-    private static async Task<Dictionary<Guid, int?>> ResolvePositionsAsync(
+    private static async Task<Dictionary<Guid, (int? Position, bool IsEdge)>> ResolvePositionsAsync(
         RoutePlannerDbContext context,
         IReadOnlyList<ReservationRecord> active,
         CancellationToken ct)
@@ -670,18 +683,18 @@ public sealed class ReservationEngine : IReservationEngine
 
         var edgeByResource = edgeSequences.ToDictionary(row => row.ResourceId, row => row.Sequence);
 
-        var positions = new Dictionary<Guid, int?>(active.Count);
+        var positions = new Dictionary<Guid, (int? Position, bool IsEdge)>(active.Count);
         foreach (var record in active)
         {
             if (nodePositions.TryGetValue((record.OrderId, record.ResourceId), out var nodeSequence))
             {
-                positions[record.Id] = nodeSequence;
+                positions[record.Id] = (nodeSequence, false);
                 continue;
             }
 
             positions[record.Id] = edgeByResource.TryGetValue(record.ResourceId, out var edgeSequence)
-                ? edgeSequence
-                : null;
+                ? (edgeSequence, true)
+                : (null, false);
         }
 
         return positions;
