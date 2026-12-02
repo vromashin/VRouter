@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Infrastructure.Persistence;
@@ -29,6 +30,42 @@ public sealed class TelemetryRegistrationTests
 
         Assert.Null(provider.GetService<IDbContextFactory<TelemetryDbContext>>());
         Assert.False(provider.GetRequiredService<IOptions<TelemetryOptions>>().Value.Enabled);
+    }
+
+    [Fact]
+    public void EmptyConnectionString_DoesNotRegisterWriterAndIgnoresRecords()
+    {
+        using var provider = Build(new Dictionary<string, string?>
+        {
+            ["Telemetry:ConnectionString"] = string.Empty,
+        });
+
+        var sink = provider.GetRequiredService<ITelemetrySink>();
+        var counters = provider.GetRequiredService<TelemetryCounters>();
+
+        // Заглушка вместо писателя: запись возвращает false, исключений и счетчиков нет.
+        Assert.IsType<NullTelemetrySink>(sink);
+        Assert.False(sink.EnqueueOrder(new TelemetryOrderRecord { Id = Guid.NewGuid(), OrderId = "ORD_1" }));
+        Assert.Equal(new TelemetryMetrics(0, 0, 0, 0), counters.Snapshot());
+    }
+
+    [Fact]
+    public void ConnectionString_RegistersStartupServiceAndWriter()
+    {
+        var services = BuildServices(new Dictionary<string, string?>
+        {
+            ["Telemetry:ConnectionString"] = TelemetryConnectionString,
+        });
+
+        Assert.Contains(services, descriptor => descriptor.ServiceType == typeof(TelemetryWriter));
+        Assert.Contains(
+            services,
+            descriptor => descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(TelemetryStartupService));
+        Assert.DoesNotContain(
+            services,
+            descriptor => descriptor.ServiceType == typeof(ITelemetrySink)
+                && descriptor.ImplementationType == typeof(NullTelemetrySink));
     }
 
     [Fact]
@@ -125,7 +162,10 @@ public sealed class TelemetryRegistrationTests
         Assert.Contains(key, error.Message, StringComparison.Ordinal);
     }
 
-    private static ServiceProvider Build(Dictionary<string, string?> settings)
+    private static ServiceProvider Build(Dictionary<string, string?> settings) =>
+        BuildServices(settings).BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+
+    private static ServiceCollection BuildServices(Dictionary<string, string?> settings)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(settings)
@@ -134,6 +174,6 @@ public sealed class TelemetryRegistrationTests
         var services = new ServiceCollection();
         services.AddTelemetry(configuration);
 
-        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        return services;
     }
 }

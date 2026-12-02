@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
@@ -43,15 +44,27 @@ public static class TelemetryServiceCollectionExtensions
         // падает на старте с понятным сообщением.
         services.PostConfigure<TelemetryOptions>(options => ApplyMetricWeights(section, options));
 
+        services.TryAddSingleton<TelemetryCounters>();
+
         var connectionString = section[nameof(TelemetryOptions.ConnectionString)];
         if (string.IsNullOrWhiteSpace(connectionString))
         {
+            // Телеметрия выключена: писателя нет, а точка постановки записей принимает все
+            // записи и молча их отбрасывает, чтобы вызывающий код не проверял флаг сам.
+            services.TryAddSingleton<ITelemetrySink, NullTelemetrySink>();
             return services;
         }
 
         services.AddDbContextFactory<TelemetryDbContext>((_, builder) => builder.UseNpgsql(
             connectionString,
             npgsql => npgsql.MigrationsHistoryTable(TelemetryMigrationRunner.HistoryTable)));
+
+        // Миграции телеметрии применяются первыми: писатель поднимается уже после них.
+        services.AddHostedService<TelemetryStartupService>();
+
+        services.TryAddSingleton<TelemetryWriter>();
+        services.TryAddSingleton<ITelemetrySink>(provider => provider.GetRequiredService<TelemetryWriter>());
+        services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TelemetryWriter>());
 
         return services;
     }
