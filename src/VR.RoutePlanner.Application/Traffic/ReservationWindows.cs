@@ -47,7 +47,7 @@ public static class ReservationWindows
                     nameof(sources));
             }
 
-            windows.Add(new ReservationWindow(source.ResourceId, start, end));
+            windows.Add(new ReservationWindow(source.ResourceId, start, end, source.Kind, source.Capacity, source.Direction));
         }
 
         return Sort(windows);

@@ -142,7 +142,9 @@ public static class TrafficHorizonCalculator
                         resource.Capacity,
                         resource.Direction,
                         sequence,
-                        IsNode: false));
+                        IsNode: false,
+                        resource.Kind,
+                        resource.AxisDirection));
                 }
             }
 

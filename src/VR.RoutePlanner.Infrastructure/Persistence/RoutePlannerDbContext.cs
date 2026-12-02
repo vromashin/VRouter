@@ -161,6 +161,7 @@ public sealed class RoutePlannerDbContext : DbContext
             builder.Property(record => record.StartTime).HasColumnType("timestamp with time zone");
             builder.Property(record => record.EndTime).HasColumnType("timestamp with time zone");
             builder.Property(record => record.Direction).HasColumnType("smallint");
+            builder.Property(record => record.Kind).HasColumnType("smallint");
             builder.Property(record => record.Status).HasColumnType("smallint");
             builder.Property(record => record.CreatedAt).HasColumnType("timestamp with time zone");
             builder.Property(record => record.UpdatedAt).HasColumnType("timestamp with time zone");
@@ -172,6 +173,10 @@ public sealed class RoutePlannerDbContext : DbContext
                 .HasDatabaseName("IX_vrt_Reservation_OrderId");
             builder.HasIndex(record => record.EndTime)
                 .HasDatabaseName("IX_vrt_Reservation_EndTime");
+
+            // Этап 6: правила вида ресурса применяются в транзакции по паре (ресурс, вид).
+            builder.HasIndex(record => new { record.ResourceId, record.Kind })
+                .HasDatabaseName("IX_vrt_Reservation_Resource_Kind");
         });
 
         modelBuilder.Entity<RouteSegmentRecord>(builder =>

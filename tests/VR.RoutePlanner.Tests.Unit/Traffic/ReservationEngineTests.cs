@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Traffic;
 using VR.RoutePlanner.Tests.Unit.Robots;
@@ -239,6 +240,183 @@ public sealed class ReservationEngineTests
         Assert.Empty(await fixture.ReadReservationsAsync());
     }
 
+    [Fact]
+    public async Task TryReserveAsync_DirectionalSameDirection_Accepted()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        var robot = "AGV-D1";
+
+        await fixture.SeedReservationAsync(
+            "AGV-D0", "ORD_D0", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.DIRECTIONAL, direction: ReservationDirections.AlongAxis);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(robot, "ORD_D1", Guid.NewGuid(), [
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.DIRECTIONAL,
+                    Capacity: 1,
+                    ReservationDirections.AlongAxis),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted, $"Одинаковое направление не должно блокироваться: {result.BlockedRobotId}.");
+        Assert.Equal(2, (await fixture.ReadReservationsAsync()).Count);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_DirectionalOppositeDirection_BlockedWithOwner()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        var robot = "AGV-D2";
+
+        await fixture.SeedReservationAsync(
+            "AGV-D3", "ORD_D3", resource, ReservationStatus.Occupied, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.DIRECTIONAL, direction: ReservationDirections.AgainstAxis);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(robot, "ORD_D2", Guid.NewGuid(), [
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.DIRECTIONAL,
+                    Capacity: 1,
+                    ReservationDirections.AlongAxis),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(resource, result.BlockedResourceId);
+        Assert.Equal("AGV-D3", result.BlockedRobotId);
+        Assert.Equal("ORD_D3", result.BlockedOrderId);
+        // Владелец встречного резерва: чужие резервы не выданы, новых строк нет.
+        Assert.Single(await fixture.ReadReservationsAsync());
+        Assert.Single(fixture.Logger.Warnings);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_ParallelBelowCapacity_Accepted()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+
+        await fixture.SeedReservationAsync(
+            "AGV-P1", "ORD_P1", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.PARALLEL);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-P2", "ORD_P2", Guid.NewGuid(), [
+                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(40), TrafficResourceKind.PARALLEL, Capacity: 2),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted, $"Вместимость параллельного ресурса не исчерпана: {result.BlockedRobotId}.");
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_ParallelAtCapacity_BlockedWithOwner()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+
+        await fixture.SeedReservationAsync(
+            "AGV-P3", "ORD_P3", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.PARALLEL);
+        await fixture.SeedReservationAsync(
+            "AGV-P4", "ORD_P4", resource, ReservationStatus.Reserved, Start.AddSeconds(5), Start.AddMinutes(1),
+            kind: TrafficResourceKind.PARALLEL);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-P5", "ORD_P5", Guid.NewGuid(), [
+                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(40), TrafficResourceKind.PARALLEL, Capacity: 2),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(resource, result.BlockedResourceId);
+        Assert.Equal("AGV-P3", result.BlockedRobotId);
+        Assert.Equal("ORD_P3", result.BlockedOrderId);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_ConflictMatrix_BlocksNeighbourResource()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        var neighbour = Guid.NewGuid();
+
+        await fixture.SeedConflictAsync(resource, neighbour, TrafficConflictKind.Intersection);
+        await fixture.SeedReservationAsync(
+            "AGV-N1", "ORD_N1", neighbour, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.DIRECTIONAL, direction: ReservationDirections.AlongAxis);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-N2", "ORD_N2", Guid.NewGuid(), [
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.DIRECTIONAL,
+                    Capacity: 1,
+                    ReservationDirections.AlongAxis),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(neighbour, result.BlockedResourceId);
+        Assert.Equal("AGV-N1", result.BlockedRobotId);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_Exclusive_LeavesConflictToDatabase()
+    {
+        // Эксклюзивные строки по-прежнему разделяет ограничение PostgreSQL: в SQLite его нет,
+        // поэтому движок выдает окно, не проверяя правила видов ресурса.
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+
+        await fixture.SeedReservationAsync(
+            "AGV-E1", "ORD_E1", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1));
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-E2", "ORD_E2", Guid.NewGuid(), [
+                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(40)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_WritesKindAndDirection()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(
+                    resource,
+                    Start,
+                    Start.AddSeconds(30),
+                    TrafficResourceKind.DIRECTIONAL,
+                    Capacity: 1,
+                    ReservationDirections.AgainstAxis),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+
+        var row = Assert.Single(await fixture.ReadReservationsAsync());
+        Assert.Equal((short)TrafficResourceKind.DIRECTIONAL, row.Kind);
+        Assert.Equal(ReservationDirections.AgainstAxis, row.Direction);
+    }
+
     /// <summary>
     /// Подмена ошибки сервера при вставке окон: <c>40P01</c> для проверки повторов
     /// и <c>23P01</c> для проверки прежнего поведения на конфликте расписания.
@@ -400,7 +578,9 @@ public sealed class ReservationEngineTests
             ReservationStatus status,
             DateTimeOffset start,
             DateTimeOffset end,
-            DateTimeOffset? updatedAt = null)
+            DateTimeOffset? updatedAt = null,
+            TrafficResourceKind kind = TrafficResourceKind.EXCLUSIVE,
+            short? direction = null)
         {
             await using var context = Factory.CreateDbContext();
 
@@ -413,9 +593,28 @@ public sealed class ReservationEngineTests
                 ResourceId = resourceId,
                 StartTime = start,
                 EndTime = end,
+                Direction = direction,
+                Kind = (short)kind,
                 Status = (short)status,
                 CreatedAt = updatedAt ?? Start,
                 UpdatedAt = updatedAt ?? Start,
+            });
+
+            await context.SaveChangesAsync();
+        }
+
+        /// <summary>Строка матрицы конфликтов: пары ресурсов, которые мешают друг другу.</summary>
+        public async Task SeedConflictAsync(Guid first, Guid second, TrafficConflictKind kind)
+        {
+            await using var context = Factory.CreateDbContext();
+
+            context.TrafficConflicts.Add(new TrafficConflictRecord
+            {
+                Id = Guid.NewGuid(),
+                FirstResourceId = first,
+                SecondResourceId = second,
+                Kind = (short)kind,
+                CreatedAt = Start,
             });
 
             await context.SaveChangesAsync();

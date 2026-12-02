@@ -13,6 +13,8 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="Direction">Направление проезда ребра для <c>DIRECTIONAL</c>/<c>PARALLEL</c>.</param>
 /// <param name="SequenceId">Номер узла или ребра плана, где ресурс впервые встретился.</param>
 /// <param name="IsNode">Ресурс узловой (<c>NODE</c>/<c>CZ</c>), а не коридорный.</param>
+/// <param name="Kind">Вид ресурса: правило допуска других владельцев.</param>
+/// <param name="AxisDirection">Ось ребра для направленного ресурса, градусы.</param>
 public sealed record TrafficHorizonEntry(
     Guid ResourceId,
     string ResourceCode,
@@ -20,7 +22,9 @@ public sealed record TrafficHorizonEntry(
     int Capacity,
     RouteEdgeDirection? Direction,
     int SequenceId,
-    bool IsNode);
+    bool IsNode,
+    TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+    double? AxisDirection = null);
 
 /// <summary>
 /// Горизонт резервирования: ресурсы впереди робота по сохраненному плану.

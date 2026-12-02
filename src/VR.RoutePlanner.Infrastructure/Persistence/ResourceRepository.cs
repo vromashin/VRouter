@@ -122,14 +122,20 @@ public sealed class ResourceRepository : IResourceRepository
             .Where(row => row.MapVersionId == mapVersionId && profiles.Contains(row.AgvProfile))
             .Select(row => row.Id);
 
+        // Матрица конфликтов пересчитывается на всю версию карты: при удалении только по профилям
+        // из набора в таблице остаются пары от другого профиля, которого нет в пересчете.
+        var mapResourceIds = context.TrafficResources
+            .Where(row => row.MapVersionId == mapVersionId)
+            .Select(row => row.Id);
+
         await context.ResourceConflicts
             .Where(row => versionResourceIds.Contains(row.ResourceId)
                 || versionResourceIds.Contains(row.ConflictingResourceId))
             .ExecuteDeleteAsync(ct)
             .ConfigureAwait(false);
         await context.TrafficConflicts
-            .Where(row => versionResourceIds.Contains(row.FirstResourceId)
-                || versionResourceIds.Contains(row.SecondResourceId))
+            .Where(row => mapResourceIds.Contains(row.FirstResourceId)
+                || mapResourceIds.Contains(row.SecondResourceId))
             .ExecuteDeleteAsync(ct)
             .ConfigureAwait(false);
         await context.TrafficResourceEdges

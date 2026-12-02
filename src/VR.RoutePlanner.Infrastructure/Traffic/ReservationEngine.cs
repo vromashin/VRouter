@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 
 namespace VR.RoutePlanner.Infrastructure.Traffic;
@@ -114,6 +115,34 @@ public sealed class ReservationEngine : IReservationEngine
         await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
         await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
+        // Направленные и параллельные ресурсы проверяются в транзакции: строка ресурса блокируется,
+        // чтобы два процесса не выдали встречные окна или лишнюю вместимость одновременно.
+        var guarded = windows
+            .Where(window => window.Kind != TrafficResourceKind.EXCLUSIVE)
+            .ToList();
+
+        if (guarded.Count > 0)
+        {
+            await LockResourcesAsync(context, guarded, ct).ConfigureAwait(false);
+
+            var owner = await FindRuleConflictAsync(context, request, guarded, ct).ConfigureAwait(false);
+            if (owner is not null)
+            {
+                context.ChangeTracker.Clear();
+                await RollbackQuietlyAsync(transaction, ct).ConfigureAwait(false);
+                LogBlocked(request, owner);
+
+                return new ReservationAttempt(
+                    ReservationAttemptKind.Blocked,
+                    ReservationResult.Blocked(
+                        owner.ResourceId,
+                        owner.RobotId,
+                        owner.OrderId,
+                        owner.StartTime,
+                        owner.EndTime));
+            }
+        }
+
         var records = new List<ReservationRecord>(windows.Count);
         foreach (var window in windows)
         {
@@ -126,6 +155,8 @@ public sealed class ReservationEngine : IReservationEngine
                 ResourceId = window.ResourceId,
                 StartTime = window.StartTime,
                 EndTime = window.EndTime,
+                Direction = window.Direction,
+                Kind = (short)window.Kind,
                 Status = (short)ReservationStatus.Reserved,
                 CreatedAt = now,
                 UpdatedAt = now,
@@ -183,6 +214,86 @@ public sealed class ReservationEngine : IReservationEngine
             await RollbackQuietlyAsync(transaction, ct).ConfigureAwait(false);
             return new ReservationAttempt(ReservationAttemptKind.Deadlocked, null);
         }
+    }
+
+    /// <summary>
+    /// Блокирует строки <c>vrt_TrafficResource</c> затронутых ресурсов до конца транзакции:
+    /// правила вида ресурса проверяются на одном снимке у всех процессов. Порядок блокировки -
+    /// по возрастанию идентификатора, чтобы процессы не вставали во встречную блокировку.
+    /// SQLite строк не блокирует, там проверка идет без нее.
+    /// </summary>
+    private static async Task LockResourcesAsync(
+        RoutePlannerDbContext context,
+        IReadOnlyList<ReservationWindow> windows,
+        CancellationToken ct)
+    {
+        if (context.Database.ProviderName?.Contains("Npgsql", StringComparison.Ordinal) != true)
+        {
+            return;
+        }
+
+        var ids = windows
+            .Select(window => window.ResourceId)
+            .Distinct()
+            .OrderBy(id => id)
+            .ToList();
+
+        foreach (var id in ids)
+        {
+            await context.Database
+                .ExecuteSqlAsync($"SELECT 1 FROM public.\"vrt_TrafficResource\" WHERE \"Id\" = {id} FOR UPDATE", ct)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Активный резерв, мешающий хотя бы одному окну по правилам вида ресурса:
+    /// встречное направление, занятая вместимость или занятый конфликтующий ресурс.
+    /// </summary>
+    private static async Task<ReservationRecord?> FindRuleConflictAsync(
+        RoutePlannerDbContext context,
+        ReservationRequest request,
+        IReadOnlyList<ReservationWindow> windows,
+        CancellationToken ct)
+    {
+        var resourceIds = windows.Select(window => window.ResourceId).Distinct().ToList();
+
+        var conflicts = await context.TrafficConflicts
+            .AsNoTracking()
+            .Where(row => resourceIds.Contains(row.FirstResourceId)
+                || resourceIds.Contains(row.SecondResourceId))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        // Матрица добавляет к проверке соседние ресурсы: их резервы тоже мешают проезду.
+        var related = new HashSet<Guid>(resourceIds);
+        foreach (var conflict in conflicts)
+        {
+            related.Add(conflict.FirstResourceId);
+            related.Add(conflict.SecondResourceId);
+        }
+
+        var ids = related.ToList();
+
+        // Сравнение интервалов идет в памяти: SQLite не транслирует DateTimeOffset.
+        var active = await context.Reservations
+            .AsNoTracking()
+            .Where(row => ids.Contains(row.ResourceId)
+                && (row.Status == (short)ReservationStatus.Reserved
+                    || row.Status == (short)ReservationStatus.Occupied))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        foreach (var window in windows)
+        {
+            var owner = ReservationRules.Evaluate(window, active, conflicts, request.RobotId, request.OrderId);
+            if (owner is not null)
+            {
+                return owner;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -303,6 +414,8 @@ public sealed class ReservationEngine : IReservationEngine
                 row.ResourceId,
                 row.RobotId,
                 row.Status,
+                row.Kind,
+                row.Direction,
                 row.StartTime,
                 row.EndTime,
             })
@@ -316,7 +429,9 @@ public sealed class ReservationEngine : IReservationEngine
                 row.RobotId,
                 (ReservationStatus)row.Status,
                 row.StartTime,
-                row.EndTime))
+                row.EndTime,
+                (TrafficResourceKind)row.Kind,
+                Direction: row.Direction))
             .OrderBy(reservation => reservation.ResourceId)
             .ThenBy(reservation => reservation.StartTime)
             .ThenBy(reservation => reservation.RobotId, StringComparer.Ordinal)

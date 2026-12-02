@@ -34,6 +34,9 @@ public sealed class ReservationRecord
     /// <summary>Направление, зарезервировано под этап 6.</summary>
     public short? Direction { get; set; }
 
+    /// <summary>Вид ресурса из <c>TrafficResourceKind</c>: по нему движок применяет правила.</summary>
+    public short Kind { get; set; } = 1;
+
     /// <summary>Статус из <c>ReservationStatus</c>.</summary>
     public short Status { get; set; }
 

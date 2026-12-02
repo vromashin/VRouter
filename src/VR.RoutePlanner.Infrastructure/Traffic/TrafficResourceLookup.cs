@@ -5,6 +5,7 @@ using VR.RoutePlanner.Application.Startup;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Planning;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 
 namespace VR.RoutePlanner.Infrastructure.Traffic;
@@ -115,7 +116,7 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
         var edgeLinks = await context.TrafficResourceEdges
             .AsNoTracking()
             .Where(row => row.AgvProfile == agvProfile && ids.Contains(row.TrafficResourceId))
-            .Select(row => new { row.TrafficResourceId, row.EdgeId, row.Direction })
+            .Select(row => new { row.TrafficResourceId, row.EdgeId, row.Direction, row.Kind, row.AxisDirection })
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
@@ -150,6 +151,11 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 ? RouteEdgeDirection.Backward
                 : RouteEdgeDirection.Forward;
 
+            // Старые строки без классификации (Kind = 0) считаются эксклюзивными, как в миграции.
+            var kind = link.Kind is >= 1 and <= 3
+                ? (TrafficResourceKind)link.Kind
+                : TrafficResourceKind.EXCLUSIVE;
+
             if (!edges.TryGetValue(edge.EdgeId, out var list))
             {
                 list = [];
@@ -162,7 +168,9 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                     resource.ResourceCode,
                     resource.ResourceType,
                     resource.Capacity,
-                    direction),
+                    direction,
+                    kind,
+                    link.AxisDirection),
                 edge));
         }
 

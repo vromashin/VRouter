@@ -1,3 +1,5 @@
+using VR.RoutePlanner.Domain.Traffic;
+
 namespace VR.RoutePlanner.Application.Traffic;
 
 /// <summary>
@@ -19,10 +21,16 @@ public sealed record ReservationRequest(
 /// <param name="ResourceId">Ресурс из <c>vrt_TrafficResource.Id</c>.</param>
 /// <param name="StartTime">Начало интервала: время прибытия минус запас.</param>
 /// <param name="EndTime">Конец интервала: время убытия плюс запас.</param>
+/// <param name="Kind">Вид ресурса: правило допуска других владельцев (<c>vrt_Reservation.Kind</c>).</param>
+/// <param name="Capacity">Сколько роботов одновременно допускает параллельный ресурс.</param>
+/// <param name="Direction">Направление проезда 1 или 2 для направленного ресурса.</param>
 public sealed record ReservationWindow(
     Guid ResourceId,
     DateTimeOffset StartTime,
-    DateTimeOffset EndTime)
+    DateTimeOffset EndTime,
+    TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+    int Capacity = 1,
+    short? Direction = null)
 {
     /// <summary>Пересекается ли окно с другим интервалом.</summary>
     /// <param name="otherStart">Начало чужого интервала.</param>
@@ -38,10 +46,16 @@ public sealed record ReservationWindow(
 /// <param name="ResourceId">Ресурс из <c>vrt_TrafficResource.Id</c>.</param>
 /// <param name="Arrival">Время прибытия на ресурс.</param>
 /// <param name="Departure">Время убытия с ресурса.</param>
+/// <param name="Kind">Вид ресурса: правило допуска других владельцев.</param>
+/// <param name="Capacity">Сколько роботов одновременно допускает параллельный ресурс.</param>
+/// <param name="Direction">Направление проезда 1 или 2 для направленного ресурса.</param>
 public sealed record ReservationWindowSource(
     Guid ResourceId,
     DateTimeOffset Arrival,
-    DateTimeOffset Departure);
+    DateTimeOffset Departure,
+    TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+    int Capacity = 1,
+    short? Direction = null);
 
 /// <summary>
 /// Статус резерва в <c>vrt_Reservation.Status</c>.

@@ -69,9 +69,13 @@ public sealed record TrafficResourceRef(
 /// <param name="ResourceType">Тип ресурса.</param>
 /// <param name="Capacity">Емкость ресурса.</param>
 /// <param name="Direction">Направление, в котором ребро входит в ресурс.</param>
+/// <param name="Kind">Вид ресурса из <c>vrt_TrafficResourceEdge.Kind</c>.</param>
+/// <param name="AxisDirection">Ось ребра из <c>vrt_TrafficResourceEdge.AxisDirection</c>, градусы.</param>
 public sealed record TrafficEdgeResource(
     Guid ResourceId,
     string ResourceCode,
     TrafficResourceType ResourceType,
     int Capacity,
-    RouteEdgeDirection Direction);
+    RouteEdgeDirection Direction,
+    TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+    double? AxisDirection = null);

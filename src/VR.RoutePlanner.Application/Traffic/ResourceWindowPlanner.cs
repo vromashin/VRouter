@@ -1,4 +1,5 @@
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Domain.Traffic;
 
 namespace VR.RoutePlanner.Application.Traffic;
 
@@ -10,12 +11,16 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="Status">Статус резерва.</param>
 /// <param name="StartTime">Начало чужого окна.</param>
 /// <param name="EndTime">Конец чужого окна.</param>
+/// <param name="Kind">Вид ресурса из <c>vrt_Reservation.Kind</c>.</param>
+/// <param name="Direction">Направление резерва 1 или 2 для направленного ресурса.</param>
 public sealed record ActiveReservation(
     Guid ResourceId,
     string RobotId,
     ReservationStatus Status,
     DateTimeOffset StartTime,
-    DateTimeOffset EndTime)
+    DateTimeOffset EndTime,
+    TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+    short? Direction = null)
 {
     /// <summary>Резерв держит ресурс: учитывается при проверке безопасного интервала.</summary>
     public bool IsActive => Status is ReservationStatus.Reserved or ReservationStatus.Occupied;

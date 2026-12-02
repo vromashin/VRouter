@@ -203,7 +203,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         if (!_segments.Value.Enabled)
         {
-            return HorizonWindows(horizon, now);
+            return WithRules(horizon, HorizonWindows(horizon, now));
         }
 
         // Приоритет у расчета, переданного вызывающим: при выдаче заказа в state еще старый
@@ -214,11 +214,41 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             var windows = BuildTimedWindows(horizon, timed, now);
             if (windows.Count > 0)
             {
-                return windows;
+                return WithRules(horizon, windows);
             }
         }
 
-        return HorizonWindows(horizon, now);
+        return WithRules(horizon, HorizonWindows(horizon, now));
+    }
+
+    /// <summary>
+    /// Дополняет окна видом ресурса, вместимостью и направлением: без них движок не применит
+    /// правила направленных и параллельных ресурсов.
+    /// </summary>
+    /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
+    /// <param name="windows">Окна ресурсов в порядке вставки.</param>
+    /// <returns>Окна с правилами ресурса.</returns>
+    private static IReadOnlyList<ReservationWindow> WithRules(
+        TrafficHorizon horizon,
+        IReadOnlyList<ReservationWindow> windows)
+    {
+        if (windows.Count == 0)
+        {
+            return windows;
+        }
+
+        var entries = horizon.Entries.ToDictionary(entry => entry.ResourceId);
+
+        return windows
+            .Select(window => entries.TryGetValue(window.ResourceId, out var entry)
+                ? window with
+                {
+                    Kind = entry.Kind,
+                    Capacity = entry.Capacity,
+                    Direction = ReservationDirections.Resolve(entry.Kind, entry.AxisDirection, entry.Direction),
+                }
+                : window)
+            .ToList();
     }
 
     /// <summary>Расчет времен робота из кэша, если он относится к этой карте и этому заказу.</summary>

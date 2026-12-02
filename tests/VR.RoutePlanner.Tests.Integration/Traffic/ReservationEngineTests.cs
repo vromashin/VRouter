@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Traffic;
 using VR.RoutePlanner.Tests.Integration.Support;
@@ -194,6 +195,166 @@ public sealed class ReservationEngineTests
         finally
         {
             await CleanupAsync(context, robot);
+        }
+    }
+
+    [SkippableFact]
+    public async Task TryReserveAsync_DirectionalOpposite_BlockedAndSame_Passes()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var resource = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(40);
+        var map = Guid.NewGuid();
+        var along = UniqueRobot("D1");
+        var alongAgain = UniqueRobot("D2");
+        var against = UniqueRobot("D3");
+
+        ReservationWindow DirectionalWindow(short direction) => new(
+            resource,
+            start,
+            start + Window,
+            TrafficResourceKind.DIRECTIONAL,
+            Capacity: 1,
+            direction);
+
+        try
+        {
+            var first = await engine.TryReserveAsync(
+                new ReservationRequest(along, "TSK:D1", map, [DirectionalWindow(ReservationDirections.AlongAxis)]),
+                CancellationToken.None);
+            Assert.True(first.Accepted, $"Первый направленный резерв не выдан: {first.BlockedResourceId}.");
+
+            // То же направление проходит, ограничение БД действует только на эксклюзивные строки.
+            var same = await engine.TryReserveAsync(
+                new ReservationRequest(alongAgain, "TSK:D2", map, [DirectionalWindow(ReservationDirections.AlongAxis)]),
+                CancellationToken.None);
+            Assert.True(same.Accepted, $"Одинаковое направление заблокировано: {same.BlockedRobotId}.");
+
+            var opposite = await engine.TryReserveAsync(
+                new ReservationRequest(against, "TSK:D3", map, [DirectionalWindow(ReservationDirections.AgainstAxis)]),
+                CancellationToken.None);
+
+            Assert.False(opposite.Accepted);
+            Assert.Equal(resource, opposite.BlockedResourceId);
+            Assert.Contains(opposite.BlockedRobotId, new[] { along, alongAgain });
+
+            var directions = await context.Reservations
+                .Where(row => row.ResourceId == resource)
+                .Select(row => row.Direction)
+                .ToListAsync();
+            Assert.Equal(2, directions.Count);
+            Assert.All(directions, direction => Assert.Equal(ReservationDirections.AlongAxis, direction));
+        }
+        finally
+        {
+            await CleanupAsync(context, along, alongAgain, against);
+        }
+    }
+
+    [SkippableFact]
+    public async Task TryReserveAsync_ParallelAtCapacity_BlocksNext()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var resource = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(50);
+        var map = Guid.NewGuid();
+        var first = UniqueRobot("P1");
+        var second = UniqueRobot("P2");
+        var third = UniqueRobot("P3");
+
+        ReservationWindow ParallelWindow() => new(
+            resource,
+            start,
+            start + Window,
+            TrafficResourceKind.PARALLEL,
+            Capacity: 2);
+
+        try
+        {
+            var accepted = await engine.TryReserveAsync(
+                new ReservationRequest(first, "TSK:P1", map, [ParallelWindow()]), CancellationToken.None);
+            Assert.True(accepted.Accepted, $"Первый параллельный резерв не выдан: {accepted.BlockedResourceId}.");
+
+            var secondResult = await engine.TryReserveAsync(
+                new ReservationRequest(second, "TSK:P2", map, [ParallelWindow()]), CancellationToken.None);
+            Assert.True(secondResult.Accepted, $"Вместимость 2 не исчерпана: {secondResult.BlockedRobotId}.");
+
+            var thirdResult = await engine.TryReserveAsync(
+                new ReservationRequest(third, "TSK:P3", map, [ParallelWindow()]), CancellationToken.None);
+
+            Assert.False(thirdResult.Accepted);
+            Assert.Equal(resource, thirdResult.BlockedResourceId);
+            Assert.Contains(thirdResult.BlockedRobotId, new[] { first, second });
+
+            var owners = await context.Reservations
+                .Where(row => row.ResourceId == resource)
+                .Select(row => row.RobotId)
+                .ToListAsync();
+            Assert.Equal(2, owners.Count);
+        }
+        finally
+        {
+            await CleanupAsync(context, first, second, third);
+        }
+    }
+
+    [SkippableFact]
+    public async Task TryReserveAsync_ConflictMatrix_BlocksNeighbourResource()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var resource = Guid.NewGuid();
+        var neighbour = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(60);
+        var owner = UniqueRobot("N1");
+        var neighbourOwner = UniqueRobot("N2");
+
+        try
+        {
+            await context.Database.ExecuteSqlAsync(
+                $"""
+                 INSERT INTO public."vrt_TrafficConflict"
+                     ("Id", "FirstResourceId", "SecondResourceId", "Kind", "CreatedAt")
+                 VALUES ({Guid.NewGuid()}, {resource}, {neighbour}, {(short)TrafficConflictKind.Intersection}, {start})
+                 """);
+
+            var neighbourReserved = await engine.TryReserveAsync(
+                new ReservationRequest(
+                    neighbourOwner,
+                    "TSK:N2",
+                    Guid.NewGuid(),
+                    [new ReservationWindow(neighbour, start, start + Window, TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis)]),
+                CancellationToken.None);
+            Assert.True(neighbourReserved.Accepted, $"Резерв соседнего ресурса не выдан: {neighbourReserved.BlockedResourceId}.");
+
+            var blocked = await engine.TryReserveAsync(
+                new ReservationRequest(
+                    owner,
+                    "TSK:N1",
+                    Guid.NewGuid(),
+                    [new ReservationWindow(resource, start, start + Window, TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis)]),
+                CancellationToken.None);
+
+            Assert.False(blocked.Accepted);
+            Assert.Equal(neighbour, blocked.BlockedResourceId);
+            Assert.Equal(neighbourOwner, blocked.BlockedRobotId);
+        }
+        finally
+        {
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_TrafficConflict" WHERE "FirstResourceId" = {resource} OR "SecondResourceId" = {resource}""");
+            await CleanupAsync(context, owner, neighbourOwner);
         }
     }
 

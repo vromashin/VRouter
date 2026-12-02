@@ -171,6 +171,9 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                     b.Property<DateTimeOffset>("EndTime")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<short>("Kind")
+                        .HasColumnType("smallint");
+
                     b.Property<Guid>("MapVersionId")
                         .HasColumnType("uuid");
 
@@ -206,6 +209,9 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
 
                     b.HasIndex("OrderId")
                         .HasDatabaseName("IX_vrt_Reservation_OrderId");
+
+                    b.HasIndex("ResourceId", "Kind")
+                        .HasDatabaseName("IX_vrt_Reservation_Resource_Kind");
 
                     b.HasIndex("RobotId", "Status")
                         .HasDatabaseName("IX_vrt_Reservation_Robot_Status");
