@@ -1,4 +1,4 @@
-namespace VR.RoutePlanner.Infrastructure.Telemetry;
+namespace VR.RoutePlanner.Application.Telemetry;
 
 /// <summary>
 /// Строка таблицы <c>public."vrt_TelemetryOrder"</c>: заказ и его плановые и фактические

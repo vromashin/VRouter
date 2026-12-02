@@ -39,6 +39,12 @@ public sealed class TelemetryOptions
     /// <summary>Веса <c>w1..w5</c> метрики: время, пробег, ожидание, перепланирования, заторы.</summary>
     public double[] MetricWeights { get; set; } = [1, 1, 1, 1, 1];
 
+    /// <summary>
+    /// Сценарий прогона <c>Telemetry:ScenarioId</c>: попадает в каждую запись заказа.
+    /// Пустое значение означает, что прогон идет вне справочника сценариев.
+    /// </summary>
+    public Guid? ScenarioId { get; set; }
+
     /// <summary>Телеметрия включена: строка подключения задана.</summary>
     public bool Enabled => !string.IsNullOrWhiteSpace(ConnectionString);
 

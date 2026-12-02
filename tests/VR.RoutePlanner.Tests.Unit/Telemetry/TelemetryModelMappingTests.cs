@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using Microsoft.EntityFrameworkCore;
 using VR.RoutePlanner.Infrastructure.Migrations;
 using VR.RoutePlanner.Infrastructure.Persistence;

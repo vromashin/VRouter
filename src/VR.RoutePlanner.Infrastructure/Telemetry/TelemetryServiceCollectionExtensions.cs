@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -44,7 +45,14 @@ public static class TelemetryServiceCollectionExtensions
         // падает на старте с понятным сообщением.
         services.PostConfigure<TelemetryOptions>(options => ApplyMetricWeights(section, options));
 
+        // Телеметрия:ScenarioId: пустое значение означает прогон вне справочника сценариев.
+        services.PostConfigure<TelemetryOptions>(options => ApplyScenarioId(section, options));
+
         services.TryAddSingleton<TelemetryCounters>();
+
+        // Наполнитель телеметрии потока заказа регистрируется всегда: при выключенной
+        // телеметрии он работает поверх NullTelemetrySink и ничего не пишет.
+        services.TryAddSingleton<OrderTelemetryRecorder>();
 
         var connectionString = section[nameof(TelemetryOptions.ConnectionString)];
         if (string.IsNullOrWhiteSpace(connectionString))
@@ -69,8 +77,7 @@ public static class TelemetryServiceCollectionExtensions
         return services;
     }
 
-    private static void ApplyMetricWeights(IConfigurationSection section, TelemetryOptions options)
-    {
+    private static void ApplyMetricWeights(IConfigurationSection section, TelemetryOptions options)    {
         var text = section[nameof(TelemetryOptions.MetricWeights)];
         if (!string.IsNullOrWhiteSpace(text))
         {
@@ -97,5 +104,11 @@ public static class TelemetryServiceCollectionExtensions
         }
 
         options.MetricWeights = weights;
+    }
+
+    private static void ApplyScenarioId(IConfigurationSection section, TelemetryOptions options)
+    {
+        var text = section[nameof(TelemetryOptions.ScenarioId)];
+        options.ScenarioId = Guid.TryParse(text, out var scenarioId) ? scenarioId : null;
     }
 }

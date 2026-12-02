@@ -1,0 +1,494 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Robots;
+
+namespace VR.RoutePlanner.Application.Telemetry;
+
+/// <summary>
+/// Участок заказа в телеметрии: границы плана, плановые метки и число ресурсов.
+/// </summary>
+/// <param name="Sequence">Номер участка в заказе, начиная с единицы.</param>
+/// <param name="FirstNodeSequenceId">Номер первого узла участка в плане заказа.</param>
+/// <param name="LastNodeSequenceId">Номер последнего узла участка в плане заказа.</param>
+/// <param name="PlannedStart">Плановое начало участка, UTC.</param>
+/// <param name="PlannedEnd">Плановое окончание участка, UTC.</param>
+/// <param name="ResourceCount">Число ресурсов участка: узлы и ребра по индексам плана.</param>
+/// <param name="PlannedWaitingSeconds">Плановое ожидание на участке, секунды.</param>
+public sealed record OrderTelemetrySegment(
+    int Sequence,
+    int FirstNodeSequenceId,
+    int LastNodeSequenceId,
+    DateTimeOffset PlannedStart,
+    DateTimeOffset PlannedEnd,
+    int ResourceCount,
+    double PlannedWaitingSeconds);
+
+/// <summary>
+/// Данные расчета маршрута, которые попадают в телеметрию при создании заказа.
+/// </summary>
+/// <param name="OrderId">Заказ.</param>
+/// <param name="TaskId">Задача WMS, если заказ выдан по задаче.</param>
+/// <param name="RobotId">Робот.</param>
+/// <param name="MapVersionId">Версия карты.</param>
+/// <param name="StartNodeId">Начальный узел.</param>
+/// <param name="TargetNodeId">Целевой узел.</param>
+/// <param name="PlannedDistanceMeters">Длина по плану, метры.</param>
+/// <param name="PlannedDurationSeconds">Время по плану, секунды.</param>
+/// <param name="PlannedWaitingSeconds">Ожидание по плану, секунды.</param>
+/// <param name="CalculationTimeMs">Время расчета маршрута, миллисекунды.</param>
+/// <param name="CreatedAt">Момент создания заказа, UTC.</param>
+/// <param name="Segments">Участки заказа по порядку.</param>
+/// <param name="Alternatives">Рассмотренные варианты маршрута; выбранный помечен.</param>
+public sealed record OrderTelemetryPlan(
+    string OrderId,
+    string? TaskId,
+    string RobotId,
+    Guid MapVersionId,
+    string StartNodeId,
+    string TargetNodeId,
+    double PlannedDistanceMeters,
+    double PlannedDurationSeconds,
+    double PlannedWaitingSeconds,
+    int CalculationTimeMs,
+    DateTimeOffset CreatedAt,
+    IReadOnlyList<OrderTelemetrySegment> Segments,
+    IReadOnlyList<RouteVariantOption> Alternatives);
+
+/// <summary>
+/// Состояние склада на расчет маршрута. Показатели, которых в этом слое нет, передаются нулями.
+/// </summary>
+/// <param name="OrderId">Заказ, на расчете которого снят снимок.</param>
+/// <param name="RobotId">Робот.</param>
+/// <param name="TakenAt">Момент снимка, UTC.</param>
+/// <param name="ActiveRobots">Число активных роботов.</param>
+/// <param name="OccupiedResources">Число занятых ресурсов.</param>
+/// <param name="ReservedResources">Число зарезервированных ресурсов.</param>
+/// <param name="QueuedTasks">Глубина очереди задач.</param>
+/// <param name="NarrowSections">Число узких секций на маршруте.</param>
+/// <param name="OppositeFlows">Число встречных потоков.</param>
+/// <param name="TaskRate">Интенсивность поступления задач, задач в минуту.</param>
+public sealed record OrderTelemetrySnapshot(
+    string OrderId,
+    string RobotId,
+    DateTimeOffset TakenAt,
+    int ActiveRobots,
+    int OccupiedResources,
+    int ReservedResources,
+    int QueuedTasks,
+    int NarrowSections,
+    int OppositeFlows,
+    double TaskRate);
+
+/// <summary>
+/// Наполнение телеметрии из потока заказа: плановые показатели при создании, фактические
+/// при завершении, участки, альтернативы и снимок склада на расчет маршрута.
+///
+/// Записи ставятся только в <see cref="ITelemetrySink"/>: контекст базы <c>vrp_telemetry</c>
+/// из доменных сервисов не виден, а ошибка телеметрии не покидает этот класс. Фактические
+/// ожидание и пробег считаются по потоку <c>state</c>: простой при <c>driving = false</c>
+/// и сумма смещений позиции между сообщениями.
+/// </summary>
+public sealed class OrderTelemetryRecorder
+{
+    /// <summary>Предел одного наблюдения: разрыв между <c>state</c> больше не считается простоем.</summary>
+    private static readonly TimeSpan MaxObservationGap = TimeSpan.FromMinutes(10);
+
+    private static readonly string AlgorithmVersion =
+        typeof(OrderTelemetryRecorder).Assembly.GetName().Version?.ToString() ?? "unknown";
+
+    private readonly ITelemetrySink _sink;
+    private readonly IOptions<TelemetryOptions> _options;
+    private readonly TimeProvider _time;
+    private readonly ILogger<OrderTelemetryRecorder>? _logger;
+    private readonly ConcurrentDictionary<string, OrderState> _states = new(StringComparer.Ordinal);
+
+    /// <summary>Создает наполнитель телеметрии потока заказа.</summary>
+    /// <param name="sink">Очередь фонового писателя.</param>
+    /// <param name="options">Параметры <c>Telemetry</c>.</param>
+    /// <param name="time">Источник времени.</param>
+    /// <param name="logger">Журнал; необязателен, чтобы сервис собирался в тестах без логгера.</param>
+    public OrderTelemetryRecorder(
+        ITelemetrySink sink,
+        IOptions<TelemetryOptions> options,
+        TimeProvider time,
+        ILogger<OrderTelemetryRecorder>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(time);
+
+        _sink = sink;
+        _options = options;
+        _time = time;
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// Наполнитель выключенной телеметрии: собирается сервисом, когда писатель не зарегистрирован
+    /// (например, в тестах потока заказа). Записи не принимаются, ошибок нет.
+    /// </summary>
+    public static OrderTelemetryRecorder Disabled { get; } =
+        new(new NullTelemetrySink(), Options.Create(new TelemetryOptions()), TimeProvider.System);
+
+    /// <summary>
+    /// Записывает заказ с плановыми показателями, его участки и рассмотренные варианты маршрута.
+    /// </summary>
+    /// <param name="plan">Данные расчета маршрута.</param>
+    /// <returns><c>true</c>, если заказ принят в очередь писателя.</returns>
+    public bool RecordOrderPlanned(OrderTelemetryPlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+
+        try
+        {
+            var scenarioId = _options.Value.ScenarioId;
+            var parametersHash = ParametersHash();
+            var order = new TelemetryOrderRecord
+            {
+                Id = Guid.NewGuid(),
+                OrderId = plan.OrderId,
+                TaskId = plan.TaskId,
+                RobotId = plan.RobotId,
+                ScenarioId = scenarioId,
+                MapVersionId = plan.MapVersionId,
+                StartNodeId = plan.StartNodeId,
+                TargetNodeId = plan.TargetNodeId,
+                PlannedDistanceMeters = plan.PlannedDistanceMeters,
+                PlannedDurationSeconds = plan.PlannedDurationSeconds,
+                PlannedWaitingSeconds = plan.PlannedWaitingSeconds,
+                CalculationTimeMs = plan.CalculationTimeMs,
+                Replans = 0,
+                Conflicts = 0,
+                Status = "Planned",
+                AlgorithmVersion = AlgorithmVersion,
+                ParametersHash = parametersHash,
+                CreatedAt = plan.CreatedAt,
+            };
+
+            var segments = new List<(int Sequence, Guid Id, TelemetrySegmentRecord Record)>();
+            foreach (var segment in plan.Segments)
+            {
+                var record = new TelemetrySegmentRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrderId = plan.OrderId,
+                    RobotId = plan.RobotId,
+                    Sequence = segment.Sequence,
+                    FirstNodeSequenceId = segment.FirstNodeSequenceId,
+                    LastNodeSequenceId = segment.LastNodeSequenceId,
+                    PlannedStart = segment.PlannedStart,
+                    PlannedEnd = segment.PlannedEnd,
+                    WaitSeconds = segment.PlannedWaitingSeconds,
+                    ResourceCount = segment.ResourceCount,
+                    Status = "Planned",
+                    Reason = null,
+                };
+
+                segments.Add((segment.Sequence, record.Id, record));
+                _sink.EnqueueSegment(record);
+            }
+
+            var state = new OrderState(order, segments);
+            _states[plan.OrderId] = state;
+
+            EnqueueAlternatives(plan);
+
+            return _sink.EnqueueOrder(order);
+        }
+        catch (Exception exception)
+        {
+            Skip("плановые показатели заказа", plan.OrderId, exception);
+            return false;
+        }
+    }
+
+    /// <summary>Записывает снимок состояния склада на расчет маршрута.</summary>
+    /// <param name="snapshot">Показатели склада.</param>
+    /// <returns><c>true</c>, если снимок принят в очередь писателя.</returns>
+    public bool RecordSnapshot(OrderTelemetrySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        try
+        {
+            return _sink.EnqueueSnapshot(new TelemetrySnapshotRecord
+            {
+                Id = Guid.NewGuid(),
+                OrderId = snapshot.OrderId,
+                RobotId = snapshot.RobotId,
+                TakenAt = snapshot.TakenAt,
+                ActiveRobots = snapshot.ActiveRobots,
+                OccupiedResources = snapshot.OccupiedResources,
+                ReservedResources = snapshot.ReservedResources,
+                QueuedTasks = snapshot.QueuedTasks,
+                NarrowSections = snapshot.NarrowSections,
+                OppositeFlows = snapshot.OppositeFlows,
+                TaskRate = snapshot.TaskRate,
+            });
+        }
+        catch (Exception exception)
+        {
+            Skip("снимок склада", snapshot.OrderId, exception);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Копит фактические показатели по сообщению <c>state</c>: простой при <c>driving = false</c>,
+    /// число остановок и пройденную дистанцию по смещениям позиции.
+    /// </summary>
+    /// <param name="order">Активный заказ робота.</param>
+    /// <param name="snapshot">Сообщение <c>state</c>.</param>
+    public void ObserveOrderState(RobotOrder order, RobotSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        try
+        {
+            if (!_states.TryGetValue(order.OrderId, out var state))
+            {
+                return;
+            }
+
+            var now = snapshot.ReceivedAt;
+            if (state.LastObservedAt is { } previous && now > previous)
+            {
+                var gap = now - previous;
+                if (gap <= MaxObservationGap)
+                {
+                    if (!state.LastDriving)
+                    {
+                        state.WaitingSeconds += gap.TotalSeconds;
+                    }
+
+                    state.DistanceMeters += Math.Sqrt(
+                        Math.Pow(snapshot.PositionX - state.LastPositionX, 2)
+                        + Math.Pow(snapshot.PositionY - state.LastPositionY, 2));
+                }
+            }
+
+            if (state.LastObservedAt is not null && state.LastDriving && !snapshot.Driving)
+            {
+                state.Stops++;
+            }
+
+            state.LastObservedAt = now;
+            state.LastDriving = snapshot.Driving;
+            state.LastPositionX = snapshot.PositionX;
+            state.LastPositionY = snapshot.PositionY;
+        }
+        catch (Exception exception)
+        {
+            Skip("наблюдение заказа", order.OrderId, exception);
+        }
+    }
+
+    /// <summary>
+    /// Дописывает фактические показатели заказа и статус участков. Строка заказа пишется
+    /// с тем же ключом, что и при создании: писатель обновляет ее, а не вставляет вторую.
+    ///
+    /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Фактические метки участков
+    /// из <c>vrt_RouteSegment</c> в этом слое не видны, поэтому участок получает статус и причину
+    /// заказа, а его плановые метки остаются как есть.
+    /// </summary>
+    /// <param name="order">Заказ в терминальном статусе.</param>
+    /// <returns><c>true</c>, если строка заказа принята в очередь писателя.</returns>
+    public bool RecordOrderFinished(RobotOrder order)
+    {
+        ArgumentNullException.ThrowIfNull(order);
+
+        try
+        {
+            if (!_states.TryRemove(order.OrderId, out var state))
+            {
+                // Заказ создан до рестарта сервиса: ключа строки нет, дописывать некуда.
+                _logger?.LogDebug(
+                    "Телеметрия: фактических показателей заказа {OrderId} нет, заказ создан до рестарта",
+                    order.OrderId);
+                return false;
+            }
+
+            var finishedAt = order.CompletedAt ?? _time.GetUtcNow();
+            var record = CopyOf(state.Order);
+            record.ActualDurationSeconds = Math.Max(0, (finishedAt - state.Order.CreatedAt).TotalSeconds);
+            record.ActualWaitingSeconds = state.WaitingSeconds;
+            record.ActualDistanceMeters = state.DistanceMeters;
+            record.Stops = state.Stops;
+            record.Replans = order.OrderUpdateId;
+            record.Conflicts = state.Conflicts;
+            record.Status = TerminalStatus(order.Status);
+            record.FailureReason = Shorten(order.FailureReason, 64);
+            record.CompletedAt = finishedAt;
+
+            foreach (var segment in state.Segments)
+            {
+                var updated = CopyOf(segment.Record);
+                updated.Status = record.Status;
+                updated.Reason = record.FailureReason;
+                _sink.EnqueueSegment(updated);
+            }
+
+            return _sink.EnqueueOrder(record);
+        }
+        catch (Exception exception)
+        {
+            Skip("фактические показатели заказа", order.OrderId, exception);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Статус заказа для телеметрии: только <c>Completed</c>, <c>Failed</c> и <c>Cancelled</c>.
+    /// </summary>
+    /// <param name="status">Статус заказа из <c>vrt_RobotOrder</c>.</param>
+    /// <returns>Статус телеметрии.</returns>
+    public static string TerminalStatus(string? status) => status switch
+    {
+        RobotOrderStatuses.Completed => RobotOrderStatuses.Completed,
+        RobotOrderStatuses.Cancelled => RobotOrderStatuses.Cancelled,
+        _ => RobotOrderStatuses.Failed,
+    };
+
+    /// <summary>Ставит в очередь до <c>Telemetry:AlternativesLimit</c> рассмотренных вариантов.</summary>
+    private void EnqueueAlternatives(OrderTelemetryPlan plan)
+    {
+        var limit = Math.Max(1, _options.Value.AlternativesLimit);
+        var rank = 0;
+
+        foreach (var option in plan.Alternatives)
+        {
+            if (rank >= limit)
+            {
+                return;
+            }
+
+            rank++;
+            _sink.EnqueueAlternative(new TelemetryAlternativeRecord
+            {
+                Id = Guid.NewGuid(),
+                OrderId = plan.OrderId,
+                Rank = (short)rank,
+                DistanceMeters = option.DistanceMeters,
+                DurationSeconds = option.DurationSeconds,
+                WaitingSeconds = option.WaitingSeconds,
+                Score = option.Score,
+                Chosen = option.Chosen,
+                Reason = Shorten(option.Reason, 64),
+            });
+        }
+    }
+
+    /// <summary>
+    /// Хеш параметров телеметрии и весов метрики. Параметры маршрутизации в этом слое не видны,
+    /// поэтому в хеш входит набор, который задает смысл записи: веса, предел альтернатив, сценарий.
+    /// </summary>
+    /// <returns>Шестнадцатеричный SHA-256, 64 символа.</returns>
+    private string ParametersHash()
+    {
+        var options = _options.Value;
+        var text = string.Join(
+            '|',
+            string.Join(',', options.MetricWeights.Select(weight => weight.ToString("R", CultureInfo.InvariantCulture))),
+            options.AlternativesLimit.ToString(CultureInfo.InvariantCulture),
+            options.RawRetentionDays.ToString(CultureInfo.InvariantCulture),
+            options.ScenarioId?.ToString("D") ?? "-")
+            + "|" + AlgorithmVersion;
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    private static TelemetryOrderRecord CopyOf(TelemetryOrderRecord source) => new()
+    {
+        Id = source.Id,
+        OrderId = source.OrderId,
+        TaskId = source.TaskId,
+        RobotId = source.RobotId,
+        ScenarioId = source.ScenarioId,
+        MapVersionId = source.MapVersionId,
+        StartNodeId = source.StartNodeId,
+        TargetNodeId = source.TargetNodeId,
+        PlannedDistanceMeters = source.PlannedDistanceMeters,
+        PlannedDurationSeconds = source.PlannedDurationSeconds,
+        PlannedWaitingSeconds = source.PlannedWaitingSeconds,
+        CalculationTimeMs = source.CalculationTimeMs,
+        ActualDurationSeconds = source.ActualDurationSeconds,
+        ActualWaitingSeconds = source.ActualWaitingSeconds,
+        ActualDistanceMeters = source.ActualDistanceMeters,
+        Stops = source.Stops,
+        Replans = source.Replans,
+        Conflicts = source.Conflicts,
+        Status = source.Status,
+        FailureReason = source.FailureReason,
+        AlgorithmVersion = source.AlgorithmVersion,
+        ParametersHash = source.ParametersHash,
+        CreatedAt = source.CreatedAt,
+        CompletedAt = source.CompletedAt,
+    };
+
+    private static TelemetrySegmentRecord CopyOf(TelemetrySegmentRecord source) => new()
+    {
+        Id = source.Id,
+        OrderId = source.OrderId,
+        RobotId = source.RobotId,
+        Sequence = source.Sequence,
+        FirstNodeSequenceId = source.FirstNodeSequenceId,
+        LastNodeSequenceId = source.LastNodeSequenceId,
+        PlannedStart = source.PlannedStart,
+        PlannedEnd = source.PlannedEnd,
+        ActualStart = source.ActualStart,
+        ActualEnd = source.ActualEnd,
+        WaitSeconds = source.WaitSeconds,
+        ResourceCount = source.ResourceCount,
+        Status = source.Status,
+        Reason = source.Reason,
+    };
+
+    private static string? Shorten(string? text, int length) =>
+        text is null || text.Length <= length ? text : text[..length];
+
+    private void Skip(string what, string orderId, Exception exception) =>
+        _logger?.LogWarning(
+            exception,
+            "Телеметрия: {What} заказа {OrderId} не записаны, поток заказа продолжается",
+            what,
+            orderId);
+
+    /// <summary>Плановые показатели заказа, участки и накопленные фактические величины.</summary>
+    private sealed class OrderState
+    {
+        public OrderState(TelemetryOrderRecord order, List<(int Sequence, Guid Id, TelemetrySegmentRecord Record)> segments)
+        {
+            Order = order;
+            Segments = segments;
+        }
+
+        public TelemetryOrderRecord Order { get; }
+
+        public List<(int Sequence, Guid Id, TelemetrySegmentRecord Record)> Segments { get; }
+
+        public double WaitingSeconds { get; set; }
+
+        public double DistanceMeters { get; set; }
+
+        public int Stops { get; set; }
+
+        public int Conflicts { get; set; }
+
+        public DateTimeOffset? LastObservedAt { get; set; }
+
+        public bool LastDriving { get; set; }
+
+        public double LastPositionX { get; set; }
+
+        public double LastPositionY { get; set; }
+    }
+}

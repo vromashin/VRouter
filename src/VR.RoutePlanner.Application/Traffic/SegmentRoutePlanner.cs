@@ -23,6 +23,24 @@ public enum SegmentRouteOutcome
 }
 
 /// <summary>
+/// Рассмотренный вариант маршрута: главный, ожидание в безопасной точке или обход.
+/// Служит источником строк <c>vrt_TelemetryAlternative</c>.
+/// </summary>
+/// <param name="DistanceMeters">Длина варианта, метры.</param>
+/// <param name="DurationSeconds">Время варианта, секунды.</param>
+/// <param name="WaitingSeconds">Ожидание в безопасных точках, секунды.</param>
+/// <param name="Score">Оценка варианта; 0, пока метрика <c>J</c> не посчитана.</param>
+/// <param name="Chosen">Вариант выбран к исполнению.</param>
+/// <param name="Reason">Причина выбора или отказа.</param>
+public sealed record RouteVariantOption(
+    double DistanceMeters,
+    double DurationSeconds,
+    double WaitingSeconds,
+    double Score,
+    bool Chosen,
+    string? Reason);
+
+/// <summary>
 /// Маршрут с временами и точками ожидания либо отказ <see cref="SegmentRouteOutcome.Blocked"/>.
 /// </summary>
 /// <param name="Outcome">Что получилось: свободный маршрут, ожидание, обход или отказ.</param>
@@ -33,6 +51,7 @@ public enum SegmentRouteOutcome
 /// <param name="BlockedByRobotId">Робот, удерживающий ресурс, при отказе.</param>
 /// <param name="BannedResourceIds">Ресурсы, запрещенные обходом.</param>
 /// <param name="Segments">Участки выдачи движения по горизонту; пусто при отказе.</param>
+/// <param name="Options">Рассмотренные варианты: выбранный первым, затем отклоненные.</param>
 public sealed record SegmentRoutePlan(
     SegmentRouteOutcome Outcome,
     RouteTimeline Timeline,
@@ -41,7 +60,8 @@ public sealed record SegmentRoutePlan(
     string? BlockedResourceCode = null,
     string? BlockedByRobotId = null,
     IReadOnlyCollection<Guid>? BannedResourceIds = null,
-    IReadOnlyList<RouteSegmentRange>? Segments = null)
+    IReadOnlyList<RouteSegmentRange>? Segments = null,
+    IReadOnlyList<RouteVariantOption>? Options = null)
 {
     /// <summary>Маршрут заблокирован: ни сдвиг, ни обход не помогли.</summary>
     public bool IsBlocked => Outcome == SegmentRouteOutcome.Blocked;
@@ -195,6 +215,18 @@ public sealed class SegmentRoutePlanner
         var waited = false;
         var timeline = _timelines.Calculate(legs, request.Start, request.HasLoad);
 
+        // Рассмотренные и отклоненные варианты: попадают в телеметрию альтернатив вместе
+        // с выбранным маршрутом (он всегда первый, ранг 1).
+        var considered = new List<RouteVariantOption>();
+
+        SegmentRoutePlan Result(SegmentRouteOutcome outcome, bool withBanned) => new(
+            outcome,
+            timeline,
+            CollectWaits(legs),
+            BannedResourceIds: withBanned ? banned : null,
+            Segments: Split(legs, request),
+            Options: WithChosen(legs, timeline, outcome, considered));
+
         // Каждый шаг либо снимает одно ожидание, либо берет один обход: число шагов ограничено
         // числом ресурсов и предельным числом обходов.
         var maxRounds = timeline.Entries.Count + MaxDetours + 2;
@@ -203,11 +235,7 @@ public sealed class SegmentRoutePlanner
         {
             if (timeline.Entries.Count == 0)
             {
-                return new SegmentRoutePlan(
-                    SegmentRouteOutcome.Planned,
-                    timeline,
-                    CollectWaits(legs),
-                    Segments: Split(legs, request));
+                return Result(SegmentRouteOutcome.Planned, withBanned: false);
             }
 
             var active = await LoadActiveAsync(request, timeline, ct).ConfigureAwait(false);
@@ -217,17 +245,12 @@ public sealed class SegmentRoutePlanner
                 var outcome = detours > 0
                     ? SegmentRouteOutcome.Detour
                     : waited ? SegmentRouteOutcome.Wait : SegmentRouteOutcome.Planned;
-                return new SegmentRoutePlan(
-                    outcome,
-                    timeline,
-                    CollectWaits(legs),
-                    BannedResourceIds: banned,
-                    Segments: Split(legs, request));
+                return Result(outcome, withBanned: true);
             }
 
             if (conflict.Outcome == ResourceWindowOutcome.Wait && detour is not null && detours < MaxDetours)
             {
-                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, ct)
+                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, considered, ct)
                     .ConfigureAwait(false);
                 if (alternative is not null)
                 {
@@ -254,7 +277,7 @@ public sealed class SegmentRoutePlanner
             // Ждать негде либо ожидание не помогает: остается обход, иначе отказ.
             if (detour is not null && detours < MaxDetours && conflict.Outcome != ResourceWindowOutcome.Wait)
             {
-                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, ct)
+                var alternative = await TryDetourAsync(request, detour, banned, conflict, legs, timeline, considered, ct)
                     .ConfigureAwait(false);
                 if (alternative is not null)
                 {
@@ -336,6 +359,7 @@ public sealed class SegmentRoutePlanner
         ResourceWindowDecision conflict,
         IReadOnlyList<RouteTimeLeg> legs,
         RouteTimeline timeline,
+        List<RouteVariantOption> considered,
         CancellationToken ct)
     {
         var resources = new HashSet<Guid>(banned) { conflict.Resource.ResourceId };
@@ -364,9 +388,46 @@ public sealed class SegmentRoutePlanner
             return result;
         }
 
-        return ResourceWindowPlanner.PreferDetour(conflict.Wait, result.ExtraSeconds, _segments.DetourPenaltySeconds)
-            ? result
-            : null;
+        if (ResourceWindowPlanner.PreferDetour(conflict.Wait, result.ExtraSeconds, _segments.DetourPenaltySeconds))
+        {
+            return result;
+        }
+
+        // Обход дороже ожидания: вариант отклонен, но в телеметрию попадает с причиной.
+        var candidate = _timelines.Calculate(result.Legs, request.Start, request.HasLoad);
+        considered.Add(new RouteVariantOption(
+            result.Legs.Sum(leg => leg.LengthMeters),
+            candidate.TotalSeconds,
+            result.Legs.Sum(leg => leg.WaitSeconds),
+            0,
+            false,
+            "DETOUR_TOO_EXPENSIVE"));
+
+        return null;
+    }
+
+    /// <summary>
+    /// Варианты для телеметрии: выбранный маршрут первым (ранг 1), затем отклоненные обходы.
+    /// </summary>
+    private static IReadOnlyList<RouteVariantOption> WithChosen(
+        IReadOnlyList<RouteTimeLeg> legs,
+        RouteTimeline timeline,
+        SegmentRouteOutcome outcome,
+        List<RouteVariantOption> considered)
+    {
+        var options = new List<RouteVariantOption>(considered.Count + 1)
+        {
+            new(
+                legs.Sum(leg => leg.LengthMeters),
+                timeline.TotalSeconds,
+                legs.Sum(leg => leg.WaitSeconds),
+                0,
+                true,
+                outcome.ToString()),
+        };
+
+        options.AddRange(considered);
+        return options;
     }
 
     /// <summary>

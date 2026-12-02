@@ -1,4 +1,4 @@
-namespace VR.RoutePlanner.Infrastructure.Telemetry;
+namespace VR.RoutePlanner.Application.Telemetry;
 
 /// <summary>
 /// Постановка записей телеметрии в очередь фонового писателя. Вызывающий код не ждет записи

@@ -5,6 +5,7 @@ using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Graph;
 using VR.RoutePlanner.Application.Planning;
+using VR.RoutePlanner.Application.Telemetry;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Planning;
 using VR.RoutePlanner.Domain.Graph;
@@ -86,6 +87,9 @@ public sealed class RobotOrderService
     /// Участки маршрута: <c>null</c>, если этап 4 выключен или не подключен.
     /// </summary>
     private readonly SegmentOrderFlow? _segmentFlow;
+
+    /// <summary>Наполнение телеметрии потока заказа; заглушка, когда писатель не подключен.</summary>
+    private readonly OrderTelemetryRecorder _telemetry;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotOrderService> _logger;
@@ -133,6 +137,9 @@ public sealed class RobotOrderService
     /// Участки маршрута в <c>vrt_RouteSegment</c> (этап 4, шаг 4); <c>null</c> — движение выдается
     /// всем маршрутом, как раньше.
     /// </param>
+    /// <param name="telemetry">
+    /// Наполнение телеметрии (этап 4.5); <c>null</c> — записи не собираются, поток заказа не меняется.
+    /// </param>
     public RobotOrderService(
         IPathPlanner planner,
         IVdaOrderComposer composer,
@@ -148,7 +155,8 @@ public sealed class RobotOrderService
         ITrafficCoordinator traffic,
         ISimulatorResetService? simulatorReset = null,
         SegmentOrderPlanner? segments = null,
-        SegmentOrderFlow? segmentFlow = null)
+        SegmentOrderFlow? segmentFlow = null,
+        OrderTelemetryRecorder? telemetry = null)
     {
         _ = simulatorReset;
         ArgumentNullException.ThrowIfNull(planner);
@@ -178,6 +186,7 @@ public sealed class RobotOrderService
         _logger = logger;
         _segments = segments;
         _segmentFlow = segmentFlow;
+        _telemetry = telemetry ?? OrderTelemetryRecorder.Disabled;
     }
 
     /// <summary>
@@ -352,6 +361,7 @@ public sealed class RobotOrderService
         }
 
         // При стоянке в цели планировщик не вызывается: маршрут пуст, узлы собирает сборщик заказа.
+        var calculationStarted = _time.GetTimestamp();
         var plan = stationary
             ? RoutePlanResult.Success(
                 new PlannedRoute([], 0, 0, 0, 0, double.PositiveInfinity, false, null),
@@ -517,10 +527,46 @@ public sealed class RobotOrderService
             }
         }
 
+        // Телеметрия этапа 4.5: плановые показатели заказа, участки, рассмотренные варианты
+        // и снимок склада на расчет. Записи идут только в очередь фонового писателя и никогда
+        // не влияют на выдачу заказа, поэтому вызов идет после сохранения и участков.
+        var calculationMs = (int)Math.Round(_time.GetElapsedTime(calculationStarted).TotalMilliseconds);
+        _telemetry.RecordOrderPlanned(
+            new OrderTelemetryPlan(
+                orderId,
+                orderId.StartsWith("TSK:", StringComparison.Ordinal) ? orderId : null,
+                serialNumber,
+                graph.MapKey,
+                from.NodeId,
+                finalTargetNodeId,
+                plan.Route.TotalLengthMeters,
+                plan.Route.TotalSeconds,
+                segmentPlan.Waits?.Values.Sum() ?? 0,
+                calculationMs,
+                now,
+                BuildTelemetrySegments(now, segmentPlan.Segments),
+                segmentPlan.Options ?? []));
+
+        // Снимок склада: активные роботы видны в этом слое. Занятые и зарезервированные ресурсы,
+        // глубина очереди задач, узкие секции, встречные потоки и интенсивность задач требуют
+        // чтения vrt_Reservation и очереди задач, которых у сервиса заказов нет: пишем 0.
+        var activeRobots = await _states.GetAllAsync(ct).ConfigureAwait(false);
+        _telemetry.RecordSnapshot(
+            new OrderTelemetrySnapshot(
+                orderId,
+                serialNumber,
+                now,
+                activeRobots.Count,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0));
+
         await _publisher
             .PublishAsync(options.Order.Manufacturer, serialNumber, orderJson, ct)
-            .ConfigureAwait(false);
-        LogPublication(orderId, 0, orderJson, to.NodeId, "заказ");
+            .ConfigureAwait(false);        LogPublication(orderId, 0, orderJson, to.NodeId, "заказ");
         _logger.LogInformation(
             "Заказ {OrderId} роботу {Serial}: узлов {Nodes} (в сообщении {Sent}, кусков {Chunks}), длина {Length:F2} м",
             orderId,
@@ -601,6 +647,38 @@ public sealed class RobotOrderService
         }
 
         return planned;
+    }
+
+    /// <summary>
+    /// Участки заказа для телеметрии: плановые метки считаются от времени постановки заказа,
+    /// число ресурсов берется по индексам плана (узлы и ребра участка).
+    /// </summary>
+    /// <param name="start">Время постановки заказа, UTC.</param>
+    /// <param name="ranges">Участки из расчета времен; <c>null</c>, если участки не выдаются.</param>
+    /// <returns>Участки для записи телеметрии; пусто, если участков нет.</returns>
+    private static IReadOnlyList<OrderTelemetrySegment> BuildTelemetrySegments(
+        DateTimeOffset start,
+        IReadOnlyList<RouteSegmentRange>? ranges)
+    {
+        if (ranges is null || ranges.Count == 0)
+        {
+            return [];
+        }
+
+        var segments = new List<OrderTelemetrySegment>(ranges.Count);
+        foreach (var range in ranges)
+        {
+            segments.Add(new OrderTelemetrySegment(
+                range.Sequence,
+                range.FirstNodeIndex,
+                range.LastNodeIndex,
+                start.AddSeconds(range.StartSeconds),
+                start.AddSeconds(range.EndSeconds),
+                range.LastNodeIndex - range.FirstNodeIndex + 2,
+                0));
+        }
+
+        return segments;
     }
 
     /// <summary>
@@ -941,6 +1019,8 @@ public sealed class RobotOrderService
             return null;
         }
 
+        _telemetry.ObserveOrderState(order, snapshot);
+
         var status = order.Status;
         var failure = order.FailureReason;
         DateTimeOffset? acceptedAt = order.AcceptedAt;
@@ -1061,6 +1141,10 @@ public sealed class RobotOrderService
         }
 
         await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
+
+        // Телеметрия этапа 4.5: фактические показатели, остановки, пробег и статус дописываются
+        // в строку, заведенную при создании заказа.
+        _telemetry.RecordOrderFinished(updated);
         return updated;
     }
 
@@ -1114,6 +1198,7 @@ public sealed class RobotOrderService
                 snapshot.LastNodeSequenceId ?? LastPublishedSequence(completed))
             .ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
+        _telemetry.RecordOrderFinished(completed);
         _logger.LogInformation(
             "Заказ {OrderId} закрыт по lastNodeId {Node}: робот очистил orderId",
             completed.OrderId,

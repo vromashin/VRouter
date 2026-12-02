@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using VR.RoutePlanner.Infrastructure.Telemetry;

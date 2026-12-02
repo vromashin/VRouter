@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
@@ -186,13 +187,12 @@ public sealed class TelemetryWriter : BackgroundService, ITelemetrySink
             await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
             await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-            AddRecords(context, batch);
+            await AddRecordsAsync(context, batch, ct).ConfigureAwait(false);
 
             await context.SaveChangesAsync(ct).ConfigureAwait(false);
             await transaction.CommitAsync(ct).ConfigureAwait(false);
 
-            _counters.RecordWritten(count);
-        }
+            _counters.RecordWritten(count);        }
         catch (Exception exception)
         {
             // База телеметрии недоступна или отменила запись: пачка потеряна, сервис рабочий.
@@ -223,17 +223,19 @@ public sealed class TelemetryWriter : BackgroundService, ITelemetrySink
         await FlushAsync(batch, timeout.Token).ConfigureAwait(false);
     }
 
-    private static void AddRecords(TelemetryDbContext context, List<object> batch)
+    private static async Task AddRecordsAsync(TelemetryDbContext context, List<object> batch, CancellationToken ct)
     {
         foreach (var record in batch)
         {
             switch (record)
             {
+                // Заказ и участок пишутся дважды: плановые показатели при создании и фактические
+                // при завершении. Ключ строки один и тот же, поэтому вторая запись обновляет первую.
                 case TelemetryOrderRecord order:
-                    context.Orders.Add(order);
+                    await UpsertAsync(context, context.Orders, order, ct).ConfigureAwait(false);
                     break;
                 case TelemetrySegmentRecord segment:
-                    context.Segments.Add(segment);
+                    await UpsertAsync(context, context.Segments, segment, ct).ConfigureAwait(false);
                     break;
                 case TelemetryAlternativeRecord alternative:
                     context.Alternatives.Add(alternative);
@@ -250,6 +252,39 @@ public sealed class TelemetryWriter : BackgroundService, ITelemetrySink
                         nameof(batch));
             }
         }
+    }
+
+    /// <summary>
+    /// Вставка или обновление строки по первичному ключу: запись с тем же ключом уже в базе
+    /// обновляется, иначе добавляется. Позволяет дописывать фактические показатели заказа.
+    /// </summary>
+    /// <param name="context">Контекст базы <c>vrp_telemetry</c>.</param>
+    /// <param name="set">Таблица.</param>
+    /// <param name="record">Строка.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private static async Task UpsertAsync<TEntity>(
+        TelemetryDbContext context,
+        DbSet<TEntity> set,
+        TEntity record,
+        CancellationToken ct)
+        where TEntity : class
+    {
+        var keyProperty = context.Model
+            .FindEntityType(typeof(TEntity))
+            ?.FindPrimaryKey()
+            ?.Properties[0]
+            .PropertyInfo
+            ?? throw new InvalidOperationException($"У таблицы {typeof(TEntity).Name} нет первичного ключа.");
+
+        var key = keyProperty.GetValue(record);
+        var existing = await set.FindAsync([key], ct).ConfigureAwait(false);
+        if (existing is null)
+        {
+            await set.AddAsync(record, ct).ConfigureAwait(false);
+            return;
+        }
+
+        context.Entry(existing).CurrentValues.SetValues(record);
     }
 
     private bool Enqueue(object record)

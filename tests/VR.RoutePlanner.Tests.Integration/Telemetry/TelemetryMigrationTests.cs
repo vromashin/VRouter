@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;

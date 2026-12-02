@@ -1,3 +1,4 @@
+using VR.RoutePlanner.Application.Telemetry;
 using Microsoft.EntityFrameworkCore;
 
 namespace VR.RoutePlanner.Infrastructure.Telemetry;
