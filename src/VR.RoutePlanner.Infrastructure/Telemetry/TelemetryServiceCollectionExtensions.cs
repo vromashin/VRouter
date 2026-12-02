@@ -1,0 +1,88 @@
+using System.Globalization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using VR.RoutePlanner.Application.Configuration;
+
+namespace VR.RoutePlanner.Infrastructure.Telemetry;
+
+/// <summary>
+/// Регистрация телеметрии в DI: секция <c>Telemetry</c> проверяется всегда, контекст базы
+/// <c>vrp_telemetry</c> регистрируется только при заданной строке подключения.
+/// Пустая строка означает выключенную телеметрию: сервис работает как раньше.
+/// </summary>
+public static class TelemetryServiceCollectionExtensions
+{
+    /// <summary>
+    /// Добавляет параметры телеметрии и, если строка подключения задана, фабрику контекста
+    /// базы <c>vrp_telemetry</c> со своей историей миграций.
+    /// </summary>
+    /// <param name="services">Коллекция сервисов.</param>
+    /// <param name="configuration">Конфигурация приложения.</param>
+    /// <returns>Та же коллекция сервисов.</returns>
+    public static IServiceCollection AddTelemetry(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        var section = configuration.GetSection(TelemetryOptions.SectionName);
+
+        services.AddOptions<TelemetryOptions>()
+            .Bind(section)
+            .ValidateOnStart();
+        services.TryAddEnumerable(
+            ServiceDescriptor.Singleton<IValidateOptions<TelemetryOptions>, TelemetryOptionsValidator>());
+
+        // Веса задаются двумя способами: строкой "1,1,1,1,1" и ключами MetricWeights:0..4.
+        // Связыватель дописывает значения к массиву по умолчанию, поэтому веса выставляются
+        // здесь целиком: неразобранное значение оставляет пустой массив, и проверка параметров
+        // падает на старте с понятным сообщением.
+        services.PostConfigure<TelemetryOptions>(options => ApplyMetricWeights(section, options));
+
+        var connectionString = section[nameof(TelemetryOptions.ConnectionString)];
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            return services;
+        }
+
+        services.AddDbContextFactory<TelemetryDbContext>((_, builder) => builder.UseNpgsql(
+            connectionString,
+            npgsql => npgsql.MigrationsHistoryTable(TelemetryMigrationRunner.HistoryTable)));
+
+        return services;
+    }
+
+    private static void ApplyMetricWeights(IConfigurationSection section, TelemetryOptions options)
+    {
+        var text = section[nameof(TelemetryOptions.MetricWeights)];
+        if (!string.IsNullOrWhiteSpace(text))
+        {
+            options.MetricWeights = TelemetryOptions.TryParseMetricWeights(text, out var parsed)
+                ? parsed
+                : Array.Empty<double>();
+            return;
+        }
+
+        var children = section.GetSection(nameof(TelemetryOptions.MetricWeights)).GetChildren().ToList();
+        if (children.Count == 0)
+        {
+            return;
+        }
+
+        var weights = new double[children.Count];
+        for (var index = 0; index < children.Count; index++)
+        {
+            if (!double.TryParse(children[index].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out weights[index]))
+            {
+                options.MetricWeights = Array.Empty<double>();
+                return;
+            }
+        }
+
+        options.MetricWeights = weights;
+    }
+}

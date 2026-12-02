@@ -17,6 +17,7 @@ using VR.RoutePlanner.Infrastructure.Legacy;
 using VR.RoutePlanner.Infrastructure.Mqtt;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Startup;
+using VR.RoutePlanner.Infrastructure.Telemetry;
 using VR.RoutePlanner.Infrastructure.Traffic;
 
 namespace VR.RoutePlanner.Infrastructure;
@@ -187,6 +188,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWarmupStateRepository, WarmupStateRepository>();
         services.AddSingleton<IGraphWarmupService, GraphWarmupService>();
         services.AddHostedService<DatabaseStartupService>();
+
+        // Этап 4.5: телеметрия в отдельной базе vrp_telemetry. Контекст регистрируется только
+        // при заданной строке подключения, пустая строка оставляет сервис без телеметрии.
+        services.AddTelemetry(configuration);
 
         return services;
     }
