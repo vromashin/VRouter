@@ -38,6 +38,21 @@ public static class ReservationRules
             return null;
         }
 
+        // Встречное движение запрещено на любом реберном ресурсе и проверяется без учета
+        // пересечения окон: робот, который уже занял коридор, держит его до фактического выезда.
+        // Иначе два робота с разными прогнозами времени оба получают разрешение и встречаются.
+        var onResource = active
+            .Where(row => row.ResourceId == window.ResourceId
+                && IsActive(row)
+                && !IsOwn(row, robotId, orderId))
+            .ToList();
+
+        var opposite = Opposite(window, onResource);
+        if (opposite.Count > 0)
+        {
+            return Earliest(opposite);
+        }
+
         var candidates = active
             .Where(row => IsActive(row)
                 && !IsOwn(row, robotId, orderId)
@@ -47,14 +62,6 @@ public static class ReservationRules
         if (candidates.Count == 0)
         {
             return null;
-        }
-
-        // Встречное движение запрещено на любом реберном ресурсе: вид и вместимость
-        // разрешают только попутное движение, но не проезд навстречу.
-        var opposite = Opposite(window, candidates);
-        if (opposite.Count > 0)
-        {
-            return Earliest(opposite);
         }
 
         return window.Kind switch
