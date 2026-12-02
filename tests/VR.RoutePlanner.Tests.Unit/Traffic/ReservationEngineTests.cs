@@ -307,15 +307,51 @@ public sealed class ReservationEngineTests
 
         await fixture.SeedReservationAsync(
             "AGV-P1", "ORD_P1", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
-            kind: TrafficResourceKind.PARALLEL);
+            kind: TrafficResourceKind.PARALLEL, direction: ReservationDirections.AlongAxis);
 
         var result = await fixture.Engine.TryReserveAsync(
             new ReservationRequest("AGV-P2", "ORD_P2", Guid.NewGuid(), [
-                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(40), TrafficResourceKind.PARALLEL, Capacity: 2),
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.PARALLEL,
+                    Capacity: 2,
+                    ReservationDirections.AlongAxis),
             ]),
             CancellationToken.None);
 
         Assert.True(result.Accepted, $"Вместимость параллельного ресурса не исчерпана: {result.BlockedRobotId}.");
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_ParallelOppositeDirection_BlockedDespiteCapacity()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+
+        // Вместимость больше единицы разрешает только попутное движение: встречный резерв блокирует.
+        await fixture.SeedReservationAsync(
+            "AGV-P6", "ORD_P6", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
+            kind: TrafficResourceKind.PARALLEL, direction: ReservationDirections.AlongAxis);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-P7", "ORD_P7", Guid.NewGuid(), [
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.PARALLEL,
+                    Capacity: 3,
+                    ReservationDirections.AgainstAxis),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(resource, result.BlockedResourceId);
+        Assert.Equal("AGV-P6", result.BlockedRobotId);
+        Assert.Equal("ORD_P6", result.BlockedOrderId);
+        Assert.Single(await fixture.ReadReservationsAsync());
     }
 
     [Fact]
@@ -326,14 +362,20 @@ public sealed class ReservationEngineTests
 
         await fixture.SeedReservationAsync(
             "AGV-P3", "ORD_P3", resource, ReservationStatus.Reserved, Start, Start.AddMinutes(1),
-            kind: TrafficResourceKind.PARALLEL);
+            kind: TrafficResourceKind.PARALLEL, direction: ReservationDirections.AlongAxis);
         await fixture.SeedReservationAsync(
             "AGV-P4", "ORD_P4", resource, ReservationStatus.Reserved, Start.AddSeconds(5), Start.AddMinutes(1),
-            kind: TrafficResourceKind.PARALLEL);
+            kind: TrafficResourceKind.PARALLEL, direction: ReservationDirections.AlongAxis);
 
         var result = await fixture.Engine.TryReserveAsync(
             new ReservationRequest("AGV-P5", "ORD_P5", Guid.NewGuid(), [
-                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(40), TrafficResourceKind.PARALLEL, Capacity: 2),
+                new ReservationWindow(
+                    resource,
+                    Start.AddSeconds(10),
+                    Start.AddSeconds(40),
+                    TrafficResourceKind.PARALLEL,
+                    Capacity: 2,
+                    ReservationDirections.AlongAxis),
             ]),
             CancellationToken.None);
 

@@ -43,12 +43,21 @@ public sealed class ReservationDirectionsTests
         Assert.Null(ReservationDirections.Resolve(TrafficResourceKind.DIRECTIONAL, 90, legDirection: null));
     }
 
-    [Theory]
-    [InlineData(TrafficResourceKind.EXCLUSIVE)]
-    [InlineData(TrafficResourceKind.PARALLEL)]
-    public void Resolve_OtherKinds_ReturnsNull(TrafficResourceKind kind)
+    [Fact]
+    public void Resolve_ExclusiveResource_ReturnsNull()
     {
-        Assert.Null(ReservationDirections.Resolve(kind, 90, RouteEdgeDirection.Forward));
+        Assert.Null(ReservationDirections.Resolve(TrafficResourceKind.EXCLUSIVE, 90, RouteEdgeDirection.Forward));
+    }
+
+    [Theory]
+    [InlineData(RouteEdgeDirection.Forward, ReservationDirections.AlongAxis)]
+    [InlineData(RouteEdgeDirection.Backward, ReservationDirections.AgainstAxis)]
+    public void Resolve_Parallel_ComparesAxisLikeDirectional(RouteEdgeDirection leg, short expected)
+    {
+        // Встречное движение запрещено и на параллельном ресурсе, поэтому направление нужно и ему.
+        var direction = ReservationDirections.Resolve(TrafficResourceKind.PARALLEL, 90, leg);
+
+        Assert.Equal(expected, direction);
     }
 
     [Theory]

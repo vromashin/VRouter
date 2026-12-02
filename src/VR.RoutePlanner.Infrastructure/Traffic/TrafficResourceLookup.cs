@@ -147,14 +147,16 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 continue;
             }
 
-            var direction = string.Equals(link.Direction, TrafficDirections.Backward, StringComparison.Ordinal)
-                ? RouteEdgeDirection.Backward
-                : RouteEdgeDirection.Forward;
-
             // Старые строки без классификации (Kind = 0) считаются эксклюзивными, как в миграции.
             var kind = link.Kind is >= 1 and <= 3
                 ? (TrafficResourceKind)link.Kind
                 : TrafficResourceKind.EXCLUSIVE;
+
+            // В таблице одна строка на пару (ребро, профиль): обратное направление
+            // двустороннего ребра достраивается здесь, направление перегона задаёт план заказа.
+            var stored = string.Equals(link.Direction, TrafficDirections.Backward, StringComparison.Ordinal)
+                ? RouteEdgeDirection.Backward
+                : RouteEdgeDirection.Forward;
 
             if (!edges.TryGetValue(edge.EdgeId, out var list))
             {
@@ -162,19 +164,44 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 edges[edge.EdgeId] = list;
             }
 
-            list.Add(new EdgeLink(
-                new TrafficEdgeResource(
-                    resource.ResourceId,
-                    resource.ResourceCode,
-                    resource.ResourceType,
-                    resource.Capacity,
-                    direction,
-                    kind,
-                    link.AxisDirection),
-                edge));
+            AddLink(list, edge, resource, stored, kind, link.AxisDirection);
+
+            if (stored == RouteEdgeDirection.Forward && edge.Bidirectional)
+            {
+                AddLink(list, edge, resource, RouteEdgeDirection.Backward, kind, link.AxisDirection);
+            }
         }
 
         return new TrafficResourceMap(mapVersionId, agvProfile, nodes, edges);
+    }
+
+    /// <summary>
+    /// Добавляет ребро ресурса в направлении проезда: направления двустороннего ребра
+    /// отличаются только знаком, поэтому ось ребра хранится одна.
+    /// </summary>
+    private static void AddLink(
+        List<EdgeLink> list,
+        WarehouseEdge edge,
+        TrafficResourceRef resource,
+        RouteEdgeDirection direction,
+        TrafficResourceKind kind,
+        double? axisDirection)
+    {
+        if (list.Exists(existing => existing.Resource.Direction == direction))
+        {
+            return;
+        }
+
+        list.Add(new EdgeLink(
+            new TrafficEdgeResource(
+                resource.ResourceId,
+                resource.ResourceCode,
+                resource.ResourceType,
+                resource.Capacity,
+                direction,
+                kind,
+                axisDirection),
+            edge));
     }
 
     private sealed record CachedMap(string GraphVersion, ITrafficResourceMap Map);

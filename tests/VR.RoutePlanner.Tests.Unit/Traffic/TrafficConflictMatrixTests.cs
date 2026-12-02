@@ -177,14 +177,13 @@ public sealed class TrafficConflictMatrixTests
         var resource = Assert.Single(set.Resources, item => item.ResourceType == TrafficResourceType.DIRECTIONAL);
         Assert.Equal(1, resource.Capacity);
 
-        var forward = Assert.Single(set.ResourceEdges, link => link.Direction == TrafficDirections.Forward);
-        var backward = Assert.Single(set.ResourceEdges, link => link.Direction == TrafficDirections.Backward);
+        // Одна строка на пару (ребро, профиль): встречное направление задаётся планом заказа.
+        var forward = Assert.Single(set.ResourceEdges);
+        Assert.Equal(TrafficDirections.Forward, forward.Direction);
         Assert.Equal(TrafficResourceKind.DIRECTIONAL, forward.Kind);
-        Assert.Equal(1.4, forward.ClearanceMeters!.Value, 3);
+        Assert.Null(forward.ClearanceMeters);
         Assert.Equal("wa145", forward.WaitPointNodeId);
-        Assert.Equal("wa146", backward.WaitPointNodeId);
         Assert.Equal(0.0, forward.AxisDirection!.Value, 3);
-        Assert.Equal(180.0, backward.AxisDirection!.Value, 3);
 
         var opposite = Assert.Single(
             set.TrafficConflicts!,
@@ -241,9 +240,12 @@ public sealed class TrafficConflictMatrixTests
             .Where(conflict => conflict.Kind == TrafficConflictKind.NarrowSection)
             .ToList();
         Assert.NotEmpty(narrow);
-        Assert.All(narrow, conflict => Assert.Contains(
-            crossing.Id,
-            new[] { conflict.FirstResourceId, conflict.SecondResourceId }));
+
+        // Перекрёсток конфликтует с каждым входящим в него коридором: узкое место на общем узле.
+        var withCrossing = narrow
+            .Where(conflict => conflict.FirstResourceId == crossing.Id || conflict.SecondResourceId == crossing.Id)
+            .ToList();
+        Assert.Equal(3, withCrossing.Count);
     }
 
     [Fact]

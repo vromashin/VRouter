@@ -122,10 +122,12 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             throw new InvalidOperationException(configError);
         }
 
-        var widthByEdge = new Dictionary<Guid, double>(widths.Count);
+        var widthByEdge = new Dictionary<Guid, (double Width, bool Known)>(widths.Count);
         foreach (var width in widths)
         {
-            widthByEdge[width.EdgeId] = width.WidthMeters;
+            // Ширина, посчитанная в режиме Default, не измерена по карте: ресурс остаётся узким.
+            var known = width.WidthMeters > 0 && width.WidthSource != Domain.Traffic.WidthSource.Default;
+            widthByEdge[width.EdgeId] = (width.WidthMeters, known);
         }
 
         if (TryGetCached(_widthCache, mapVersionId, out var cached))
@@ -201,7 +203,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         RoutePlannerOptions options,
         AgvProfile profile,
         MapRaster? raster,
-        IReadOnlyDictionary<Guid, double>? widthByEdge = null)
+        IReadOnlyDictionary<Guid, (double Width, bool Known)>? widthByEdge = null)
     {
 
         var edges = EdgesOf(graph);
@@ -215,6 +217,12 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             .Select(edge => BuildEdgeInfo(graph, edge, raster, options, widthByEdge))
             .Select(info =>
             {
+                // Ширина не измерена по данным карты: класс не шире C1, коридор считается узким.
+                if (!info.WidthKnown)
+                {
+                    return info with { Nmax = 1, Class = CorridorClass.C1 };
+                }
+
                 var nmax = CorridorClassifier.ComputeNmax(info.Width, profile.WidthMeters, options.SideMargin);
                 var corridorClass = CorridorClassifier.Classify(nmax, options.CorridorClassThresholds);
                 return info with { Nmax = nmax, Class = corridorClass };
@@ -264,7 +272,8 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             var resourceId = DeterministicId.FromString(mapVersionId, code);
 
             // Ширина проезда ресурса - самая узкая точка его ребер: классификация идет по ней.
-            var passageWidth = group.Min(info => info.Width);
+            // Если ширина хотя бы одного ребра не измерена, ресурс считается узким.
+            double? passageWidth = group.All(info => info.WidthKnown) ? group.Min(info => info.Width) : null;
             var kind = ResourceClassifier.ClassifyCorridor(passageWidth, traffic, out var capacity);
 
             resources.Add(new TrafficResource(
@@ -289,6 +298,9 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                 sequence++;
                 resourceByEdge[info.Edge.Id] = resourceId;
                 var axis = ResourceClassifier.AxisDirection(info.Points);
+
+                // Одна строка на пару (ребро, профиль): направление обхода по ребру выводится
+                // из плана заказа, вторая строка BACKWARD дублирует ту же пару.
                 resourceEdges.Add(new TrafficResourceEdge(
                     resourceId,
                     info.Edge.Id,
@@ -298,22 +310,11 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                     kind,
                     capacity,
                     axis,
-                    info.Width,
+                    info.WidthKnown ? info.Width : null,
                     NodeCode(graph, info.Edge.FromNodeId)));
                 if (info.Edge.Bidirectional)
                 {
                     hasOppositeDirections = true;
-                    resourceEdges.Add(new TrafficResourceEdge(
-                        resourceId,
-                        info.Edge.Id,
-                        TrafficDirections.Backward,
-                        sequence,
-                        profile.Name,
-                        kind,
-                        capacity,
-                        ResourceClassifier.OppositeAxisDirection(axis),
-                        info.Width,
-                        NodeCode(graph, info.Edge.ToNodeId)));
                 }
 
                 AddNodeId(memberNodeIds, info.Edge.FromNodeId);
@@ -530,12 +531,13 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         WarehouseEdge edge,
         MapRaster? raster,
         RoutePlannerOptions options,
-        IReadOnlyDictionary<Guid, double>? widthByEdge = null)
+        IReadOnlyDictionary<Guid, (double Width, bool Known)>? widthByEdge = null)
     {
         var points = edge.TrajectoryPoints;
-        var width = widthByEdge is not null && widthByEdge.TryGetValue(edge.Id, out var presetWidth)
+        var resolved = widthByEdge is not null && widthByEdge.TryGetValue(edge.Id, out var presetWidth)
             ? presetWidth
             : ResolveWidth(edge, points, raster, options);
+        var width = resolved.Width;
 
         var lengthMeters = points.Count > 0
             ? NurbsDiscretizer.PolylineLength(points)
@@ -556,10 +558,15 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             }
         }
 
-        return new EdgeInfo(edge, width, lengthMeters, points);
+        return new EdgeInfo(edge, width, resolved.Known, lengthMeters, points);
     }
 
-    private double ResolveWidth(
+    /// <summary>
+    /// Ширина проезда ребра и признак того, что она измерена по данным карты. Режимы, где ширина
+    /// берётся из настройки по умолчанию, дают <c>Known = false</c>: классифицировать такой проезд
+    /// как широкий нельзя.
+    /// </summary>
+    private (double Width, bool Known) ResolveWidth(
         WarehouseEdge edge,
         IReadOnlyList<MapPoint> points,
         MapRaster? raster,
@@ -582,7 +589,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                     && options.ManualCorridorWidths.TryGetValue(corridor, out var manualWidth)
                     && manualWidth > 0)
                 {
-                    return manualWidth;
+                    return (manualWidth, true);
                 }
 
                 if (!string.IsNullOrWhiteSpace(corridor))
@@ -594,17 +601,17 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                         options.ManualCorridorWidth);
                 }
 
-                return options.ManualCorridorWidth;
+                return (options.ManualCorridorWidth, false);
 
             case Domain.Traffic.WidthSource.Default:
-                return options.DefaultCorridorWidth;
+                return (options.DefaultCorridorWidth, false);
 
             default:
                 throw new InvalidOperationException($"Неизвестный WidthSource: {options.WidthSource}.");
         }
     }
 
-    private double WidthFromRaster(
+    private (double Width, bool Known) WidthFromRaster(
         WarehouseEdge edge,
         IReadOnlyList<MapPoint> points,
         MapRaster raster,
@@ -616,7 +623,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                 "Траектория ребра {EdgeId} недоступна, ширина коридора взята из Routing:DefaultCorridorWidth {Width}.",
                 edge.EdgeId,
                 options.DefaultCorridorWidth);
-            return options.DefaultCorridorWidth;
+            return (options.DefaultCorridorWidth, false);
         }
 
         var narrowest = double.MaxValue;
@@ -631,10 +638,10 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
 
         if (narrowest == double.MaxValue)
         {
-            return options.DefaultCorridorWidth;
+            return (options.DefaultCorridorWidth, false);
         }
 
-        return 2.0 * (narrowest + options.InflationRadius);
+        return (2.0 * (narrowest + options.InflationRadius), true);
     }
 
     private static double DistanceByNodes(WarehouseGraph graph, WarehouseEdge edge)
@@ -759,16 +766,16 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         List<TrafficResourceNode> resourceNodes)
     {
         var duplicateEdges = resourceEdges
-            .GroupBy(link => (link.EdgeId, link.Direction))
+            .GroupBy(link => link.EdgeId)
             .Where(group => group.Count() > 1)
-            .Select(group => $"{group.Key.EdgeId}/{group.Key.Direction}")
+            .Select(group => $"{group.Key}/{group.First().AgvProfile}")
             .OrderBy(text => text, StringComparer.Ordinal)
             .ToList();
 
         if (duplicateEdges.Count > 0)
         {
             throw new InvalidOperationException(
-                "Ребро в одном направлении попало в несколько ресурсов: " + string.Join(", ", duplicateEdges) + ".");
+                "На ребро и профиль построено больше одной строки ресурса: " + string.Join(", ", duplicateEdges) + ".");
         }
 
         // Узел с степенью больше двух получает и NODE-ресурс, и CONFLICT_ZONE,
@@ -1007,6 +1014,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
     private sealed record EdgeInfo(
         WarehouseEdge Edge,
         double Width,
+        bool WidthKnown,
         double LengthMeters,
         IReadOnlyList<MapPoint> Points)
     {

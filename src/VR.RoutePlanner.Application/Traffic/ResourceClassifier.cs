@@ -17,23 +17,31 @@ public static class ResourceClassifier
 
     /// <summary>
     /// Вид коридора по фактической ширине проезда: уже <c>RobotWidth + Clearance</c> -
-    /// направленный, иначе параллельный с расчётной вместимостью.
+    /// направленный, иначе параллельный с расчётной вместимостью. Неизвестная ширина
+    /// (не измерена по данным карты) даёт направленный ресурс с вместимостью 1: широким
+    /// коридором он считается только по посчитанной ширине.
     /// </summary>
-    /// <param name="passageWidthMeters">Фактическая ширина проезда, метры.</param>
+    /// <param name="passageWidthMeters">Фактическая ширина проезда, метры; <c>null</c> - ширина неизвестна.</param>
     /// <param name="options">Параметры <c>Routing:Traffic</c>.</param>
     /// <param name="capacity">Вместимость ресурса: 1 для направленного, расчётная для параллельного.</param>
     /// <returns>Вид ресурса.</returns>
-    public static TrafficResourceKind ClassifyCorridor(double passageWidthMeters, TrafficOptions options, out int capacity)
+    public static TrafficResourceKind ClassifyCorridor(double? passageWidthMeters, TrafficOptions options, out int capacity)
     {
         ArgumentNullException.ThrowIfNull(options);
 
-        if (passageWidthMeters < options.RequiredPassageWidthMeters)
+        if (passageWidthMeters is not { } width || !double.IsFinite(width) || width <= 0)
         {
             capacity = 1;
             return TrafficResourceKind.DIRECTIONAL;
         }
 
-        capacity = ParallelCapacity(passageWidthMeters, options);
+        if (width < options.RequiredPassageWidthMeters)
+        {
+            capacity = 1;
+            return TrafficResourceKind.DIRECTIONAL;
+        }
+
+        capacity = ParallelCapacity(width, options);
         return TrafficResourceKind.PARALLEL;
     }
 

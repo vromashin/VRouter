@@ -275,7 +275,8 @@ public sealed class ReservationEngineTests
             start,
             start + Window,
             TrafficResourceKind.PARALLEL,
-            Capacity: 2);
+            Capacity: 2,
+            ReservationDirections.AlongAxis);
 
         try
         {

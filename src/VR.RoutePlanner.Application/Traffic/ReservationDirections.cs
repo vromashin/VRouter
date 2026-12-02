@@ -17,15 +17,17 @@ public static class ReservationDirections
     public const short AgainstAxis = 2;
 
     /// <summary>
-    /// Направление резерва: сравнение оси ребра с направлением перегона. Направление нужно только
-    /// направленному ресурсу; для эксклюзивного и параллельного возвращается <c>null</c>.
+    /// Направление резерва: сравнение оси ребра с направлением перегона. Направление нужно
+    /// направленному и параллельному ресурсу: встречное движение на параллельном запрещено,
+    /// вместимость больше единицы разрешает только попутное движение. Для эксклюзивного
+    /// ресурса возвращается <c>null</c>.
     /// </summary>
     /// <param name="kind">Вид ресурса.</param>
     /// <param name="axisDirection">Ось ребра из <c>vrt_TrafficResourceEdge.AxisDirection</c>, градусы.</param>
     /// <param name="legDirection">
     /// Направление перегона внутри ребра: <c>FORWARD</c> - вдоль хранения ребра, <c>BACKWARD</c> - против.
     /// </param>
-    /// <returns>1 или 2; <c>null</c>, если ресурс ненаправленный или направление перегона неизвестно.</returns>
+    /// <returns>1 или 2; <c>null</c>, если ресурс эксклюзивный или направление перегона неизвестно.</returns>
     public static short? Resolve(
         TrafficResourceKind kind,
         double? axisDirection,
@@ -38,7 +40,7 @@ public static class ReservationDirections
 
         var along = direction == RouteEdgeDirection.Forward;
 
-        if (kind != TrafficResourceKind.DIRECTIONAL)
+        if (kind == TrafficResourceKind.EXCLUSIVE)
         {
             return null;
         }

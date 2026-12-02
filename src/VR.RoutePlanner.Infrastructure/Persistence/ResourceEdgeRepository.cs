@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using VR.RoutePlanner.Application.Planning;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 
@@ -47,16 +48,60 @@ public sealed class ResourceEdgeRepository : IResourceEdgeRepository
                 edge => edge.TrafficResourceId,
                 resource => resource.Id,
                 (edge, _) => edge)
+            .Select(edge => new
+            {
+                edge.TrafficResourceId,
+                edge.EdgeId,
+                edge.Direction,
+                edge.Sequence,
+                edge.AgvProfile,
+            })
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
-        return rows
-            .Select(row => new TrafficResourceEdge(
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        var edgeIds = rows.Select(row => row.EdgeId).Distinct().ToList();
+        var bidirectional = await context.Edges
+            .AsNoTracking()
+            .Where(edge => edgeIds.Contains(edge.Id) && edge.Bidirectional)
+            .Select(edge => edge.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var bothWays = bidirectional.ToHashSet();
+        var stored = rows
+            .Select(row => (row.EdgeId, row.Direction))
+            .ToHashSet();
+
+        var result = new List<TrafficResourceEdge>(rows.Count * 2);
+        foreach (var row in rows)
+        {
+            result.Add(new TrafficResourceEdge(
                 row.TrafficResourceId,
                 row.EdgeId,
                 row.Direction,
                 row.Sequence,
-                row.AgvProfile))
-            .ToList();
+                row.AgvProfile));
+
+            // В таблице одна строка на пару (ребро, профиль): обратное направление
+            // двустороннего ребра достраивается здесь, направление перегона задаёт план заказа.
+            if (bothWays.Contains(row.EdgeId)
+                && string.Equals(row.Direction, TrafficDirections.Forward, StringComparison.Ordinal)
+                && !stored.Contains((row.EdgeId, TrafficDirections.Backward)))
+            {
+                result.Add(new TrafficResourceEdge(
+                    row.TrafficResourceId,
+                    row.EdgeId,
+                    TrafficDirections.Backward,
+                    row.Sequence,
+                    row.AgvProfile));
+            }
+        }
+
+        return result;
     }
 }
