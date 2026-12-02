@@ -20,6 +20,9 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
     private readonly IMapRasterProvider _rasterProvider;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly ILogger<TrafficResourceBuilder> _logger;
+    private readonly object _cacheLock = new();
+    private readonly Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> _rasterCache = new();
+    private readonly Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> _widthCache = new();
 
     /// <summary>
     /// Создает построитель ресурсов.
@@ -69,6 +72,11 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             throw new InvalidOperationException(configError);
         }
 
+        if (TryGetCached(_rasterCache, mapVersionId, out var cached))
+        {
+            return cached;
+        }
+
         var raster = await LoadRasterAsync(graph.MapId, options, ct).ConfigureAwait(false);
         WarnAboutInflationRadius(raster, options);
 
@@ -79,6 +87,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             sets.Add(BuildProfileSet(graph, mapVersionId, options, profile, raster));
         }
 
+        StoreCached(_rasterCache, mapVersionId, sets);
         return sets;
     }
 
@@ -119,6 +128,11 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             widthByEdge[width.EdgeId] = width.WidthMeters;
         }
 
+        if (TryGetCached(_widthCache, mapVersionId, out var cached))
+        {
+            return Task.FromResult(cached);
+        }
+
         var profiles = CreateProfiles(options);
         var sets = new List<ProfileResourceSet>(profiles.Count);
         foreach (var profile in profiles)
@@ -127,7 +141,43 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             sets.Add(BuildProfileSet(graph, mapVersionId, options, profile, raster: null, widthByEdge));
         }
 
+        StoreCached(_widthCache, mapVersionId, sets);
         return Task.FromResult<IReadOnlyList<ProfileResourceSet>>(sets);
+    }
+
+    /// <summary>
+    /// Сбрасывает кэш ресурсов версии карты: вызывается, когда состав карты пересчитан заново.
+    /// </summary>
+    /// <param name="mapVersionId">Идентификатор версии карты.</param>
+    public void InvalidateCache(Guid mapVersionId)
+    {
+        lock (_cacheLock)
+        {
+            _rasterCache.Remove(mapVersionId);
+            _widthCache.Remove(mapVersionId);
+        }
+    }
+
+    private bool TryGetCached(
+        Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> cache,
+        Guid mapVersionId,
+        out IReadOnlyList<ProfileResourceSet> sets)
+    {
+        lock (_cacheLock)
+        {
+            return cache.TryGetValue(mapVersionId, out sets!);
+        }
+    }
+
+    private void StoreCached(
+        Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> cache,
+        Guid mapVersionId,
+        IReadOnlyList<ProfileResourceSet> sets)
+    {
+        lock (_cacheLock)
+        {
+            cache[mapVersionId] = sets;
+        }
     }
 
     /// <summary>
@@ -198,6 +248,8 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
 
         var groups = GroupEdges(passableInfos);
 
+        var traffic = options.Traffic;
+        var classified = new List<ClassifiedResource>();
         var sequenceByClass = new Dictionary<CorridorClass, int>();
         foreach (var group in groups)
         {
@@ -210,38 +262,73 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                 $"{graph.MapId}-{profile.Name}-{corridorClass}-{number}");
 
             var resourceId = DeterministicId.FromString(mapVersionId, code);
+
+            // Ширина проезда ресурса - самая узкая точка его ребер: классификация идет по ней.
+            var passageWidth = group.Min(info => info.Width);
+            var kind = ResourceClassifier.ClassifyCorridor(passageWidth, traffic, out var capacity);
+
             resources.Add(new TrafficResource(
                 resourceId,
                 mapVersionId,
                 code,
                 profile.Name,
-                CorridorClassifier.ResourceTypeOf(corridorClass),
-                Math.Max(1, group[0].Nmax),
+                kind == TrafficResourceKind.DIRECTIONAL
+                    ? TrafficResourceType.DIRECTIONAL
+                    : TrafficResourceType.PARALLEL,
+                capacity,
                 MinEntryInterval: 0,
                 MaxOccupancyTime: 0,
                 IsActive: true));
 
             var sequence = 0;
+            var hasOppositeDirections = false;
+            var memberNodeIds = new List<Guid>();
+            var memberPoints = new List<MapPoint>();
             foreach (var info in group)
             {
                 sequence++;
                 resourceByEdge[info.Edge.Id] = resourceId;
+                var axis = ResourceClassifier.AxisDirection(info.Points);
                 resourceEdges.Add(new TrafficResourceEdge(
                     resourceId,
                     info.Edge.Id,
                     TrafficDirections.Forward,
                     sequence,
-                    profile.Name));
+                    profile.Name,
+                    kind,
+                    capacity,
+                    axis,
+                    info.Width,
+                    NodeCode(graph, info.Edge.FromNodeId)));
                 if (info.Edge.Bidirectional)
                 {
+                    hasOppositeDirections = true;
                     resourceEdges.Add(new TrafficResourceEdge(
                         resourceId,
                         info.Edge.Id,
                         TrafficDirections.Backward,
                         sequence,
-                        profile.Name));
+                        profile.Name,
+                        kind,
+                        capacity,
+                        ResourceClassifier.OppositeAxisDirection(axis),
+                        info.Width,
+                        NodeCode(graph, info.Edge.ToNodeId)));
                 }
+
+                AddNodeId(memberNodeIds, info.Edge.FromNodeId);
+                AddNodeId(memberNodeIds, info.Edge.ToNodeId);
+                memberPoints.AddRange(info.Points);
             }
+
+            classified.Add(new ClassifiedResource(
+                resourceId,
+                kind,
+                IsNodeResource: false,
+                IsConflictPoint: false,
+                hasOppositeDirections,
+                memberNodeIds,
+                memberPoints));
         }
 
         var resourceNodes = new List<TrafficResourceNode>();
@@ -249,11 +336,12 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         foreach (var node in nodes)
         {
             var degree = degreeByNode.TryGetValue(node.Id, out var value) ? value : 0;
+            var nodeClassification = ResourceClassifier.ClassifyNode(node.NodeType, degree);
 
             // Узел принадлежит ровно одному ресурсу на профиль
             // (UQ_vrt_TrafficResourceNode_Node_Profile), поэтому узел со степенью больше двух
             // получает только CONFLICT_ZONE и не получает NODE-ресурс.
-            var isConflictZone = degree > 2;
+            var isConflictZone = nodeClassification.IsConflictPoint;
             var kind = isConflictZone ? "CZ" : "NODE";
 
             var code = string.Create(
@@ -261,17 +349,33 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                 $"{graph.MapId}-{profile.Name}-{kind}-{node.NodeId}");
 
             var resourceId = DeterministicId.FromString(mapVersionId, code);
+
+            // Рабочие точки, парковка, зарядка и перекрёстки всегда эксклюзивны с вместимостью 1.
             resources.Add(new TrafficResource(
                 resourceId,
                 mapVersionId,
                 code,
                 profile.Name,
                 isConflictZone ? TrafficResourceType.CONFLICT_ZONE : TrafficResourceType.EXCLUSIVE,
-                Capacity: 1,
+                nodeClassification.Capacity,
                 MinEntryInterval: 0,
                 MaxOccupancyTime: 0,
                 IsActive: true));
-            resourceNodes.Add(new TrafficResourceNode(resourceId, node.Id, profile.Name));
+            resourceNodes.Add(new TrafficResourceNode(
+                resourceId,
+                node.Id,
+                profile.Name,
+                nodeClassification.Kind,
+                nodeClassification.Capacity,
+                node.NodeId));
+            classified.Add(new ClassifiedResource(
+                resourceId,
+                nodeClassification.Kind,
+                IsNodeResource: true,
+                nodeClassification.IsConflictPoint,
+                HasOppositeDirections: false,
+                new[] { node.Id },
+                Array.Empty<MapPoint>()));
         }
 
         EnsureUniqueMembership(resourceEdges, resourceNodes);
@@ -281,6 +385,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             .ToDictionary(group => group.Key, group => group.First().TrafficResourceId);
 
         var conflicts = BuildConflicts(passableInfos, edges, resourceByEdge, profile, nodeResourceIds);
+        var trafficConflicts = ConflictMatrix.Build(classified, mapVersionId, traffic.RobotWidthMeters);
 
         resources.Sort((left, right) => string.CompareOrdinal(left.Code, right.Code));
         resourceEdges.Sort(CompareResourceEdges);
@@ -288,16 +393,36 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
 
         _logger.LogInformation(
             "Ресурсы карты {MapId} для профиля {AgvProfile} построены: {ResourceCount} ресурсов, "
-            + "{EdgeLinkCount} связей с ребрами, {NodeLinkCount} связей с узлами, {ConflictCount} конфликтов.",
+            + "{EdgeLinkCount} связей с ребрами, {NodeLinkCount} связей с узлами, {ConflictCount} конфликтов, "
+            + "{TrafficConflictCount} строк матрицы конфликтов.",
             graph.MapId,
             profile.Name,
             resources.Count,
             resourceEdges.Count,
             resourceNodes.Count,
-            conflicts.Count);
+            conflicts.Count,
+            trafficConflicts.Count);
 
-        return new ProfileResourceSet(profile, resources, resourceEdges, resourceNodes, conflicts, passability);
+        return new ProfileResourceSet(
+            profile,
+            resources,
+            resourceEdges,
+            resourceNodes,
+            conflicts,
+            passability,
+            trafficConflicts);
     }
+
+    private static void AddNodeId(List<Guid> nodeIds, Guid nodeId)
+    {
+        if (!nodeIds.Contains(nodeId))
+        {
+            nodeIds.Add(nodeId);
+        }
+    }
+
+    private static string? NodeCode(WarehouseGraph graph, Guid nodeId) =>
+        graph.Nodes.TryGetValue(nodeId, out var node) ? node.NodeId : null;
 
     private async Task<MapRaster?> LoadRasterAsync(string mapId, RoutePlannerOptions options, CancellationToken ct)
     {

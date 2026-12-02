@@ -31,6 +31,9 @@ public sealed class RoutePlannerDbContext : DbContext
     /// <summary>Конфликты ресурсов.</summary>
     public DbSet<ResourceConflictRecord> ResourceConflicts => Set<ResourceConflictRecord>();
 
+    /// <summary>Матрица конфликтов с направлениями и видами.</summary>
+    public DbSet<TrafficConflictRecord> TrafficConflicts => Set<TrafficConflictRecord>();
+
     /// <summary>Ширины ребер по версиям карт.</summary>
     public DbSet<EdgeWidthRecord> EdgeWidths => Set<EdgeWidthRecord>();
 
@@ -100,6 +103,11 @@ public sealed class RoutePlannerDbContext : DbContext
             builder.HasKey(record => new { record.TrafficResourceId, record.EdgeId, record.Direction });
             builder.Property(record => record.Direction).HasMaxLength(16).IsRequired();
             builder.Property(record => record.AgvProfile).HasMaxLength(128).IsRequired();
+            builder.Property(record => record.Kind).HasColumnType("smallint");
+            builder.Property(record => record.Capacity).IsRequired();
+            builder.Property(record => record.AxisDirection).HasColumnType("double precision");
+            builder.Property(record => record.ClearanceMeters).HasColumnType("double precision");
+            builder.Property(record => record.WaitPointNodeId).HasMaxLength(64);
             builder.HasIndex(record => new { record.EdgeId, record.Direction, record.AgvProfile }).IsUnique().HasDatabaseName("UQ_vrt_TrafficResourceEdge_Edge_Direction_Profile");
         });
 
@@ -220,7 +228,24 @@ public sealed class RoutePlannerDbContext : DbContext
             builder.ToTable("vrt_TrafficResourceNode", "public");
             builder.HasKey(record => new { record.TrafficResourceId, record.NodeId });
             builder.Property(record => record.AgvProfile).HasMaxLength(128).IsRequired();
+            builder.Property(record => record.Kind).HasColumnType("smallint");
+            builder.Property(record => record.Capacity).IsRequired();
+            builder.Property(record => record.WaitPointNodeId).HasMaxLength(64);
             builder.HasIndex(record => new { record.NodeId, record.AgvProfile }).IsUnique().HasDatabaseName("UQ_vrt_TrafficResourceNode_Node_Profile");
+        });
+
+        modelBuilder.Entity<TrafficConflictRecord>(builder =>
+        {
+            builder.ToTable("vrt_TrafficConflict", "public");
+            builder.HasKey(record => record.Id);
+            builder.Property(record => record.FirstResourceId).HasColumnType("uuid");
+            builder.Property(record => record.SecondResourceId).HasColumnType("uuid");
+            builder.Property(record => record.Kind).HasColumnType("smallint");
+            builder.Property(record => record.CreatedAt).HasColumnType("timestamp with time zone");
+            builder.HasIndex(record => new { record.FirstResourceId, record.SecondResourceId, record.Kind })
+                .IsUnique()
+                .HasDatabaseName("UQ_vrt_TrafficConflict_Pair_Kind");
+            builder.HasIndex(record => record.SecondResourceId).HasDatabaseName("IX_vrt_TrafficConflict_Second");
         });
 
         modelBuilder.Entity<ResourceConflictRecord>(builder =>
@@ -468,6 +493,21 @@ public sealed class TrafficResourceEdgeRecord
 
     /// <summary>Профиль робота.</summary>
     public string AgvProfile { get; set; } = string.Empty;
+
+    /// <summary>Вид ресурса: 1 <c>EXCLUSIVE</c>, 2 <c>DIRECTIONAL</c>, 3 <c>PARALLEL</c>.</summary>
+    public short Kind { get; set; } = 1;
+
+    /// <summary>Сколько роботов одновременно допускает ребро.</summary>
+    public int Capacity { get; set; } = 1;
+
+    /// <summary>Направление оси ребра в градусах.</summary>
+    public double? AxisDirection { get; set; }
+
+    /// <summary>Фактическая ширина проезда по траектории ребра, метры.</summary>
+    public double? ClearanceMeters { get; set; }
+
+    /// <summary>Узел, в котором робот ждёт перед входом на ребро.</summary>
+    public string? WaitPointNodeId { get; set; }
 }
 
 /// <summary>Строка таблицы <c>public."vrt_EdgePassability"</c>.</summary>
@@ -503,6 +543,34 @@ public sealed class TrafficResourceNodeRecord
 
     /// <summary>Профиль робота.</summary>
     public string AgvProfile { get; set; } = string.Empty;
+
+    /// <summary>Вид ресурса: для узлов всегда 1 (<c>EXCLUSIVE</c>).</summary>
+    public short Kind { get; set; } = 1;
+
+    /// <summary>Вместимость: для узлов всегда 1.</summary>
+    public int Capacity { get; set; } = 1;
+
+    /// <summary>Узел ожидания перед входом на ресурс.</summary>
+    public string? WaitPointNodeId { get; set; }
+}
+
+/// <summary>Строка таблицы <c>public."vrt_TrafficConflict"</c>: пара ресурсов и вид конфликта.</summary>
+public sealed class TrafficConflictRecord
+{
+    /// <summary>Идентификатор строки.</summary>
+    public Guid Id { get; set; }
+
+    /// <summary>Первый ресурс пары.</summary>
+    public Guid FirstResourceId { get; set; }
+
+    /// <summary>Второй ресурс пары.</summary>
+    public Guid SecondResourceId { get; set; }
+
+    /// <summary>Вид конфликта: 1 встречные потоки, 2 пересечение, 3 узкое место.</summary>
+    public short Kind { get; set; }
+
+    /// <summary>Момент записи.</summary>
+    public DateTimeOffset CreatedAt { get; set; }
 }
 
 /// <summary>Строка таблицы <c>public."vrt_EdgeWidth"</c>.</summary>

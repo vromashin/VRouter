@@ -30,16 +30,24 @@ public sealed class TrafficResourceBuilderTests
     }
 
     [Fact]
-    public async Task BuildAsync_DefaultWidth_GivesC2DirectionalResource()
+    public async Task BuildAsync_DefaultWidth_GivesParallelResourceWithOneSlot()
     {
         var graph = TwoNodeGraph();
         var builder = CreateBuilder(FakeMapRasterProvider.WithError(new InvalidOperationException("нет растра")));
 
         var result = await BuildAsync(builder, graph);
 
-        var edgeResource = Assert.Single(result.Resources, resource => resource.ResourceType == TrafficResourceType.DIRECTIONAL);
+        // Ширина по умолчанию 2.0 м: больше RobotWidth + Clearance (1.5), но вмещает только одного робота.
+        var edgeResource = Assert.Single(result.Resources, resource => resource.ResourceType == TrafficResourceType.PARALLEL);
         Assert.Contains("-C2-", edgeResource.Code, StringComparison.Ordinal);
-        Assert.Equal(2, edgeResource.Capacity);
+        Assert.Equal(1, edgeResource.Capacity);
+
+        var link = Assert.Single(
+            result.ResourceEdges,
+            item => item.TrafficResourceId == edgeResource.Id && item.Direction == "FORWARD");
+        Assert.Equal(TrafficResourceKind.PARALLEL, link.Kind);
+        Assert.Equal(1, link.Capacity);
+        Assert.Equal(2.0, link.ClearanceMeters!.Value, 3);
     }
 
     [Fact]
@@ -52,8 +60,14 @@ public sealed class TrafficResourceBuilderTests
         var result = await BuildAsync(builder, graph);
 
         var edgeResource = Assert.Single(result.Resources, resource => resource.ResourceType == TrafficResourceType.PARALLEL);
-        Assert.Equal(3, edgeResource.Capacity);
         Assert.Contains("-C3-", edgeResource.Code, StringComparison.Ordinal);
+
+        var link = Assert.Single(
+            result.ResourceEdges,
+            item => item.TrafficResourceId == edgeResource.Id && item.Direction == "FORWARD");
+        var expectedCapacity = ResourceClassifier.ParallelCapacity(link.ClearanceMeters!.Value, new TrafficOptions());
+        Assert.Equal(expectedCapacity, edgeResource.Capacity);
+        Assert.Equal(expectedCapacity, link.Capacity);
     }
 
     [Fact]
@@ -82,7 +96,7 @@ public sealed class TrafficResourceBuilderTests
         var result = await BuildAsync(builder, graph);
 
         var edgeResource = Assert.Single(result.Resources, resource => resource.ResourceType != TrafficResourceType.EXCLUSIVE);
-        Assert.Equal(4, edgeResource.Capacity);
+        Assert.Equal(2, edgeResource.Capacity);
         Assert.Contains("-C4-", edgeResource.Code, StringComparison.Ordinal);
     }
 
@@ -376,7 +390,7 @@ public sealed class TrafficResourceBuilderTests
     }
 
     [Fact]
-    public async Task BuildAsync_TwoProfilesOnSameGraph_ProduceDifferentCapacityAndClass()
+    public async Task BuildAsync_TwoProfilesOnSameGraph_KeepOwnClassAndCapacity()
     {
         var builder = CreateBuilder(
             FakeMapRasterProvider.WithError(new InvalidOperationException("нет растра")),
@@ -405,10 +419,13 @@ public sealed class TrafficResourceBuilderTests
         var wideResource = Assert.Single(wide.Resources, resource => resource.Code.Contains("-C1-", StringComparison.Ordinal));
         Assert.Equal(CorridorClass.C2, Assert.Single(narrow.Passability).Class);
         Assert.Equal(CorridorClass.C1, Assert.Single(wide.Passability).Class);
-        Assert.Equal(2, narrowResource.Capacity);
+
+        // Классификация идет по консервативным габаритам из Routing:Traffic, а не по профилю робота:
+        // ширина 2.0 м на 1.5 м требуемой дает одно место у обоих профилей.
+        Assert.Equal(1, narrowResource.Capacity);
         Assert.Equal(1, wideResource.Capacity);
-        Assert.Equal(TrafficResourceType.DIRECTIONAL, narrowResource.ResourceType);
-        Assert.Equal(TrafficResourceType.EXCLUSIVE, wideResource.ResourceType);
+        Assert.Equal(TrafficResourceType.PARALLEL, narrowResource.ResourceType);
+        Assert.Equal(TrafficResourceType.PARALLEL, wideResource.ResourceType);
     }
 
     [Fact]

@@ -107,6 +107,9 @@ public sealed class RoutePlannerOptions
     /// <summary>Параметры выдачи движения участками из секции <c>Routing:Segments</c>.</summary>
     public SegmentOptions Segments { get; set; } = new();
 
+    /// <summary>Параметры движения из секции <c>Routing:Traffic</c>: габариты, окна и веса.</summary>
+    public TrafficOptions Traffic { get; set; } = new();
+
     /// <summary>
     /// Проверяет параметры на старте сервиса.
     /// </summary>
@@ -190,6 +193,17 @@ public sealed class RoutePlannerOptions
         if (segmentsError is not null)
         {
             return segmentsError;
+        }
+
+        if (Traffic is null)
+        {
+            return "Routing:Traffic не задан.";
+        }
+
+        var trafficError = Traffic.Validate();
+        if (trafficError is not null)
+        {
+            return trafficError;
         }
 
         var values = new[] { thresholds.C1, thresholds.C2, thresholds.C3, thresholds.C4, thresholds.C5 };

@@ -524,6 +524,22 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                     b.Property<int>("Sequence")
                         .HasColumnType("integer");
 
+                    b.Property<short>("Kind")
+                        .HasColumnType("smallint");
+
+                    b.Property<int>("Capacity")
+                        .HasColumnType("integer");
+
+                    b.Property<double?>("AxisDirection")
+                        .HasColumnType("double precision");
+
+                    b.Property<double?>("ClearanceMeters")
+                        .HasColumnType("double precision");
+
+                    b.Property<string>("WaitPointNodeId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.HasKey("TrafficResourceId", "EdgeId", "Direction");
 
                     b.HasIndex("EdgeId", "Direction", "AgvProfile")
@@ -531,6 +547,36 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                         .HasDatabaseName("UQ_vrt_TrafficResourceEdge_Edge_Direction_Profile");
 
                     b.ToTable("vrt_TrafficResourceEdge", "public");
+                });
+
+            modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.TrafficConflictRecord", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("FirstResourceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<short>("Kind")
+                        .HasColumnType("smallint");
+
+                    b.Property<Guid>("SecondResourceId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SecondResourceId")
+                        .HasDatabaseName("IX_vrt_TrafficConflict_Second");
+
+                    b.HasIndex("FirstResourceId", "SecondResourceId", "Kind")
+                        .IsUnique()
+                        .HasDatabaseName("UQ_vrt_TrafficConflict_Pair_Kind");
+
+                    b.ToTable("vrt_TrafficConflict", "public");
                 });
 
             modelBuilder.Entity("VR.RoutePlanner.Infrastructure.Persistence.TrafficResourceNodeRecord", b =>
@@ -545,6 +591,16 @@ namespace VR.RoutePlanner.Infrastructure.Migrations
                         .IsRequired()
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
+
+                    b.Property<short>("Kind")
+                        .HasColumnType("smallint");
+
+                    b.Property<int>("Capacity")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("WaitPointNodeId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
 
                     b.HasKey("TrafficResourceId", "NodeId");
 

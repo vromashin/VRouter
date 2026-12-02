@@ -49,6 +49,11 @@ public sealed class ResourceRepository : IResourceRepository
                     EdgeId = link.EdgeId,
                     Direction = link.Direction,
                     Sequence = link.Sequence,
+                    Kind = (short)link.Kind,
+                    Capacity = link.Capacity,
+                    AxisDirection = link.AxisDirection,
+                    ClearanceMeters = link.ClearanceMeters,
+                    WaitPointNodeId = link.WaitPointNodeId,
                 });
             }
         }
@@ -122,6 +127,11 @@ public sealed class ResourceRepository : IResourceRepository
                 || versionResourceIds.Contains(row.ConflictingResourceId))
             .ExecuteDeleteAsync(ct)
             .ConfigureAwait(false);
+        await context.TrafficConflicts
+            .Where(row => versionResourceIds.Contains(row.FirstResourceId)
+                || versionResourceIds.Contains(row.SecondResourceId))
+            .ExecuteDeleteAsync(ct)
+            .ConfigureAwait(false);
         await context.TrafficResourceEdges
             .Where(row => versionResourceIds.Contains(row.TrafficResourceId))
             .ExecuteDeleteAsync(ct)
@@ -172,6 +182,9 @@ public sealed class ResourceRepository : IResourceRepository
                     TrafficResourceId = node.TrafficResourceId,
                     NodeId = node.NodeId,
                     AgvProfile = set.AgvProfile,
+                    Kind = (short)node.Kind,
+                    Capacity = node.Capacity,
+                    WaitPointNodeId = node.WaitPointNodeId,
                 });
             }
 
@@ -182,6 +195,18 @@ public sealed class ResourceRepository : IResourceRepository
                     ResourceId = conflict.ResourceId,
                     ConflictingResourceId = conflict.ConflictingResourceId,
                     ConflictType = conflict.ConflictType,
+                });
+            }
+
+            foreach (var conflict in set.TrafficConflicts ?? Array.Empty<TrafficConflict>())
+            {
+                context.TrafficConflicts.Add(new TrafficConflictRecord
+                {
+                    Id = conflict.Id,
+                    FirstResourceId = conflict.FirstResourceId,
+                    SecondResourceId = conflict.SecondResourceId,
+                    Kind = (short)conflict.Kind,
+                    CreatedAt = conflict.CreatedAt ?? DateTimeOffset.UtcNow,
                 });
             }
         }

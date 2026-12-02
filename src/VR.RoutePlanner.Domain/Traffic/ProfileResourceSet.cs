@@ -12,13 +12,15 @@ namespace VR.RoutePlanner.Domain.Traffic;
 /// <param name="ResourceNodes">Связи с узлами.</param>
 /// <param name="Conflicts">Конфликты между коридорными ресурсами этого профиля.</param>
 /// <param name="Passability">Проходимость всех активных рёбер карты для профиля.</param>
+/// <param name="TrafficConflicts">Матрица конфликтов с направлениями и видами (таблица <c>vrt_TrafficConflict</c>).</param>
 public sealed record ProfileResourceSet(
     AgvProfile Profile,
     IReadOnlyList<TrafficResource> Resources,
     IReadOnlyList<TrafficResourceEdge> ResourceEdges,
     IReadOnlyList<TrafficResourceNode> ResourceNodes,
     IReadOnlyList<ResourceConflict> Conflicts,
-    IReadOnlyList<EdgePassability> Passability)
+    IReadOnlyList<EdgePassability> Passability,
+    IReadOnlyList<TrafficConflict>? TrafficConflicts = null)
 {
     /// <summary>Имя профиля, дублирует <c>Profile.Name</c> для удобства запросов.</summary>
     public string AgvProfile => Profile.Name;
