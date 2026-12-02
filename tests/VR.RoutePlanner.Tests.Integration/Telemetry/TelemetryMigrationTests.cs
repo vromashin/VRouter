@@ -119,6 +119,16 @@ public sealed class TelemetryMigrationTests
         {
             Assert.True(await TableExistsAsync(context, table), $"таблица {table} не восстановлена");
         }
+
+        // Представления снимаются вместе с таблицами, поэтому возвращаются тем же накатом.
+        foreach (var statement in Stage45_TelemetryViews.UpSql)
+        {
+            await context.Database.ExecuteSqlRawAsync(statement);
+        }
+
+        Assert.True(
+            await TableExistsAsync(context, "vw_TelemetryScenarioSummary"),
+            "представление vw_TelemetryScenarioSummary не восстановлено");
     }
 
     private static TelemetryDbContext CreateContext() => new(

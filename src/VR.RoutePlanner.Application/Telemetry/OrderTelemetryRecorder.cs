@@ -1,7 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
@@ -113,6 +110,8 @@ public sealed class OrderTelemetryRecorder
     private readonly ILogger<OrderTelemetryRecorder>? _logger;
     private readonly ITelemetryWarehouseState? _warehouse;
     private readonly IRouteSegmentRepository? _segments;
+    private readonly IOptions<RoutePlannerOptions>? _routing;
+    private readonly IOptions<ReservationOptions>? _reservation;
     private readonly ConcurrentDictionary<string, OrderState> _states = new(StringComparer.Ordinal);
 
     /// <summary>Создает наполнитель телеметрии потока заказа.</summary>
@@ -126,13 +125,21 @@ public sealed class OrderTelemetryRecorder
     /// <param name="segments">
     /// Участки заказа <c>vrt_RouteSegment</c> для фактических меток; <c>null</c> — метки плановые.
     /// </param>
+    /// <param name="routing">
+    /// Параметры <c>Routing</c> для хеша <c>ParametersHash</c>; <c>null</c> — значения по умолчанию.
+    /// </param>
+    /// <param name="reservation">
+    /// Параметры <c>Routing:Reservation</c> для хеша <c>ParametersHash</c>; <c>null</c> — значения по умолчанию.
+    /// </param>
     public OrderTelemetryRecorder(
         ITelemetrySink sink,
         IOptions<TelemetryOptions> options,
         TimeProvider time,
         ILogger<OrderTelemetryRecorder>? logger = null,
         ITelemetryWarehouseState? warehouse = null,
-        IRouteSegmentRepository? segments = null)
+        IRouteSegmentRepository? segments = null,
+        IOptions<RoutePlannerOptions>? routing = null,
+        IOptions<ReservationOptions>? reservation = null)
     {
         ArgumentNullException.ThrowIfNull(sink);
         ArgumentNullException.ThrowIfNull(options);
@@ -144,6 +151,8 @@ public sealed class OrderTelemetryRecorder
         _logger = logger;
         _warehouse = warehouse;
         _segments = segments;
+        _routing = routing;
+        _reservation = reservation;
     }
 
     /// <summary>
@@ -493,24 +502,12 @@ public sealed class OrderTelemetryRecorder
     }
 
     /// <summary>
-    /// Хеш параметров телеметрии и весов метрики. Параметры маршрутизации в этом слое не видны,
-    /// поэтому в хеш входит набор, который задает смысл записи: веса, предел альтернатив, сценарий.
+    /// Хеш параметров маршрутизации и версии сборки. Параметры телеметрии в хеш не входят:
+    /// он отвечает на вопрос, какими параметрами посчитан маршрут, а не как записана телеметрия.
     /// </summary>
     /// <returns>Шестнадцатеричный SHA-256, 64 символа.</returns>
-    private string ParametersHash()
-    {
-        var options = _options.Value;
-        var text = string.Join(
-            '|',
-            string.Join(',', options.MetricWeights.Select(weight => weight.ToString("R", CultureInfo.InvariantCulture))),
-            options.AlternativesLimit.ToString(CultureInfo.InvariantCulture),
-            options.RawRetentionDays.ToString(CultureInfo.InvariantCulture),
-            options.ScenarioId?.ToString("D") ?? "-")
-            + "|" + AlgorithmVersion;
-
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(hash).ToLowerInvariant();
-    }
+    private string ParametersHash() =>
+        RoutingParametersFingerprint.Compute(_routing?.Value, _reservation?.Value, AlgorithmVersion);
 
     private static TelemetryOrderRecord CopyOf(TelemetryOrderRecord source) => new()
     {

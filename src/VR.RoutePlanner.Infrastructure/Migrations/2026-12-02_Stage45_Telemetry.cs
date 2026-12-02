@@ -245,6 +245,12 @@ public sealed class Stage45_Telemetry : Migration
                 END IF;
             END LOOP;
 
+            -- Представления выгрузки зависят от таблиц и снимаются вместе с ними.
+            -- Проверка на данные идет выше: непустые таблицы не трогаются.
+            DROP VIEW IF EXISTS public."vw_TelemetryMetric";
+            DROP VIEW IF EXISTS public."vw_TelemetryScenarioSummary";
+            DROP VIEW IF EXISTS public."vw_TelemetrySegment";
+            DROP VIEW IF EXISTS public."vw_TelemetryOrder";
             DROP TABLE IF EXISTS public."vrt_TelemetryDaily";
             DROP TABLE IF EXISTS public."vrt_TelemetryScenario";
             DROP TABLE IF EXISTS public."vrt_TelemetrySnapshot";

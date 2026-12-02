@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
@@ -81,6 +82,17 @@ public static class TelemetryServiceCollectionExtensions
         services.TryAddSingleton<TelemetryWriter>();
         services.TryAddSingleton<ITelemetrySink>(provider => provider.GetRequiredService<TelemetryWriter>());
         services.AddSingleton<IHostedService>(provider => provider.GetRequiredService<TelemetryWriter>());
+
+        // Суточные агрегаты: расчет за день и ручной пересчет за период поверх той же базы.
+        services.TryAddSingleton<ITelemetryDailyStore, TelemetryDailyStore>();
+        services.TryAddSingleton(provider => new TelemetryDailyRecalculator(
+            provider.GetRequiredService<ITelemetryDailyStore>(),
+            provider.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.AddHostedService(provider => new TelemetryAggregateService(
+            provider.GetRequiredService<TelemetryDailyRecalculator>(),
+            provider.GetRequiredService<IOptions<TelemetryOptions>>(),
+            provider.GetService<TimeProvider>() ?? TimeProvider.System,
+            provider.GetRequiredService<ILogger<TelemetryAggregateService>>()));
 
         return services;
     }
