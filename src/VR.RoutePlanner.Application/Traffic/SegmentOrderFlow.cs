@@ -263,16 +263,20 @@ public sealed class SegmentOrderFlow
     }
 
     /// <summary>
-    /// Закрывает участки завершенного заказа: участки, чей последний узел робот прошел,
-    /// получают <c>COMPLETED</c>, невыданные и непройденные освобождаются. <c>RELEASED</c> для
-    /// пройденного участка не используется: этот статус остается отмене до начала движения
-    /// и отмене заказа.
+    /// Закрывает участки завершенного заказа: выданные роботу участки (<c>RESERVED</c>,
+    /// <c>IN_PROGRESS</c>) получают <c>COMPLETED</c>, невыданные (<c>PLANNED</c>) освобождаются.
+    /// Заказ закрывается как <c>Completed</c> только после прохода цели, поэтому выданный участок
+    /// пройден: номер последнего узла из <c>state</c> к этому моменту может быть пустым или меньше
+    /// границы участка (стенд: TSK:1H699C6F, участки 0..12 и 12..42 остались <c>RELEASED</c>
+    /// без <c>StartedAt</c>/<c>CompletedAt</c>). <c>RELEASED</c> остается только невыданному
+    /// участку, отмена заказа по-прежнему освобождает участки через <see cref="ReleaseAsync"/>.
     /// </summary>
     /// <param name="orderId">Заказ.</param>
     /// <param name="reason">Причина закрытия для журнала.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <param name="reachedNodeSequenceId">
-    /// Номер последнего пройденного узла плана. <c>null</c> - прежнее поведение по статусу участка.
+    /// Номер последнего пройденного узла плана. Подтверждает проход участка, если он есть;
+    /// при пустом или отставшем номере выданный участок все равно считается пройденным.
     /// </param>
     /// <returns>Сколько участков закрыто.</returns>
     public async Task<int> CompleteAsync(
@@ -295,17 +299,25 @@ public sealed class SegmentOrderFlow
 
             try
             {
-                // Без номера пройденного узла действует прежнее правило по статусу участка.
-                var passed = reachedNodeSequenceId is { } reached
-                    ? reached >= segment.LastNodeSequenceId
-                    : segment.Status == RouteSegmentStatus.InProgress;
+                // Выданный участок был опубликован роботу: резерв выдается прямо перед публикацией.
+                var issued = segment.Status is RouteSegmentStatus.Reserved or RouteSegmentStatus.InProgress;
+
+                // Пройденным считается выданный участок: завершенный заказ означает, что робот
+                // проехал опубликованный план, а номер узла из state может отставать от границы
+                // участка. Номер из state дополнительно подтверждает проход невыданного участка.
+                var passed = issued
+                    || (reachedNodeSequenceId is { } reached && reached >= segment.LastNodeSequenceId);
 
                 // Пройденный участок завершается, а не освобождается: RELEASED с причиной
                 // "Completed" терял факт проезда. RESERVED идет через IN_PROGRESS, потому что
-                // перехода RESERVED -> COMPLETED в автомате нет.
+                // перехода RESERVED -> COMPLETED в автомате нет. Началом движения берется время
+                // публикации участка (последнее изменение строки - выдача резерва), завершением -
+                // момент закрытия заказа.
                 if (passed && segment.Status == RouteSegmentStatus.Reserved)
                 {
-                    var started = await _manager.MarkInProgressAsync(segment, ct).ConfigureAwait(false);
+                    var started = await _manager
+                        .MarkInProgressAsync(segment, ct, segment.UpdatedAt)
+                        .ConfigureAwait(false);
                     await _manager.MarkCompletedAsync(started, ct).ConfigureAwait(false);
                 }
                 else if (passed && segment.Status == RouteSegmentStatus.InProgress)

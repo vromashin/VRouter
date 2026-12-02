@@ -83,12 +83,13 @@ public sealed class SegmentOrderFlowCompletionTests
     }
 
     [Fact]
-    public async Task Complete_ReservedSegment_LastNodeNotPassed_IsReleased()
+    public async Task Complete_ReservedSegment_LastNodeBehindBoundary_BecomesCompletedWithMarks()
     {
         var fixture = Create();
-        await fixture.ReservedSegmentAsync();
+        var reserved = await fixture.ReservedSegmentAsync();
 
-        // Робот не доехал до последнего узла участка: участок освобождается, а не завершается.
+        // Стенд: state робота отдает номер последнего узла (0..2) меньше границы участка (4),
+        // хотя заказ закрылся как Completed. Выданный участок все равно пройден.
         var closed = await fixture.Flow.CompleteAsync(
             "ORD_00321",
             "Completed",
@@ -96,7 +97,42 @@ public sealed class SegmentOrderFlowCompletionTests
             reachedNodeSequenceId: 2);
 
         Assert.Equal(1, closed);
-        Assert.Equal(RouteSegmentStatus.Released, Assert.Single(fixture.Repository.Rows).Status);
+        var row = Assert.Single(fixture.Repository.Rows);
+        Assert.Equal(RouteSegmentStatus.Completed, row.Status);
+        Assert.Equal(reserved.UpdatedAt, row.StartedAt);
+        Assert.NotNull(row.CompletedAt);
+    }
+
+    [Fact]
+    public async Task Complete_WithoutLastNode_IssuedSegmentsCompleted_UnissuedReleased()
+    {
+        // Стенд: заказ TSK: закрылся Completed без lastNodeSequenceId, робот прошел маршрут,
+        // а оба выданных участка остались RELEASED без StartedAt/CompletedAt.
+        var fixture = Create();
+        var reserved = await fixture.ReservedSegmentAsync();
+        var created = await fixture.Flow.CreateAsync(
+            [
+                new RouteSegmentDraft("ORD_00321", "98001", 2, 4, 8, "ORD_00321:2"),
+                new RouteSegmentDraft("ORD_00321", "98001", 3, 8, 12, "ORD_00321:3"),
+            ],
+            CancellationToken.None);
+        var second = await fixture.Flow.ReserveAsync(created[0], CancellationToken.None);
+
+        var closed = await fixture.Flow.CompleteAsync("ORD_00321", "Completed", CancellationToken.None);
+
+        Assert.Equal(3, closed);
+        var rows = fixture.Repository.Rows.OrderBy(row => row.Sequence).ToList();
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Completed, RouteSegmentStatus.Released],
+            rows.Select(row => row.Status).ToList());
+
+        // Время публикации участка и время завершения заказа заполнены у выданных участков.
+        Assert.Equal(reserved.UpdatedAt, rows[0].StartedAt);
+        Assert.Equal(second.UpdatedAt, rows[1].StartedAt);
+        Assert.NotNull(rows[0].CompletedAt);
+        Assert.NotNull(rows[1].CompletedAt);
+        Assert.Null(rows[2].StartedAt);
+        Assert.Null(rows[2].CompletedAt);
     }
 
     private static Fixture Create()

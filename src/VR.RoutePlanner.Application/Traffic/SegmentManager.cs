@@ -127,9 +127,16 @@ public sealed class SegmentManager
     /// </summary>
     /// <param name="segment">Текущий участок.</param>
     /// <param name="ct">Токен отмены.</param>
+    /// <param name="startedAt">
+    /// Момент начала движения, если он известен до перехода: закрытие завершенного заказа
+    /// проставляет время публикации участка, а не время перехода.
+    /// </param>
     /// <returns>Участок в статусе <see cref="RouteSegmentStatus.InProgress"/>.</returns>
-    public Task<RouteSegmentEntry> MarkInProgressAsync(RouteSegmentEntry segment, CancellationToken ct) =>
-        TransitionAsync(segment, RouteSegmentStatus.InProgress, start: true, complete: false, ct);
+    public Task<RouteSegmentEntry> MarkInProgressAsync(
+        RouteSegmentEntry segment,
+        CancellationToken ct,
+        DateTimeOffset? startedAt = null) =>
+        TransitionAsync(segment, RouteSegmentStatus.InProgress, start: true, complete: false, ct, startedAt: startedAt);
 
     /// <summary>
     /// Помечает проход последнего узла участка.
@@ -179,6 +186,7 @@ public sealed class SegmentManager
     /// <param name="complete">Проставить время завершения.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <param name="reason">Причина перехода для журнала.</param>
+    /// <param name="startedAt">Момент начала движения вместо текущего, если он известен заранее.</param>
     /// <returns>Обновленный участок.</returns>
     /// <exception cref="InvalidOperationException">Переход из текущего статуса запрещен.</exception>
     private async Task<RouteSegmentEntry> TransitionAsync(
@@ -187,7 +195,8 @@ public sealed class SegmentManager
         bool start,
         bool complete,
         CancellationToken ct,
-        string? reason = null)
+        string? reason = null,
+        DateTimeOffset? startedAt = null)
     {
         ArgumentNullException.ThrowIfNull(segment);
 
@@ -207,7 +216,7 @@ public sealed class SegmentManager
         var updated = segment with
         {
             Status = target,
-            StartedAt = start ? now : segment.StartedAt,
+            StartedAt = start ? startedAt ?? now : segment.StartedAt,
             CompletedAt = complete ? now : segment.CompletedAt,
             UpdatedAt = now,
         };
