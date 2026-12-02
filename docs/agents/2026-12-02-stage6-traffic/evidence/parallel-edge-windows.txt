@@ -1,0 +1,12 @@
+Test: TryReserveForOrder_ParallelEdge_WindowsCarryKindAndCapacity
+
+Setup:
+- Plan: wa0 -> wa2 -> wa4
+- Edge 801-e1: wa0 -> wa2, Kind=PARALLEL, AxisDirection=1, Capacity=3
+- Edge 801-e2: wa2 -> wa4, Kind=PARALLEL, AxisDirection=2, Capacity=2
+
+Expected ReservationWindow properties:
+- window for 801-e1: Kind=PARALLEL(3), Capacity=3, Direction=1 (AlongAxis)
+- window for 801-e2: Kind=PARALLEL(3), Capacity=2, Direction=2 (AlongAxis)
+
+Result: passed.

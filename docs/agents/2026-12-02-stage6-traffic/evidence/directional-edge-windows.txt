@@ -1,0 +1,12 @@
+Test: TryReserveForOrder_DirectionalEdge_WindowsCarryKindAndDirection
+
+Setup:
+- Plan: wa0 -> wa2 -> wa4
+- Edge 801-e1: wa0 -> wa2, Kind=DIRECTIONAL, Direction=ALONG_AXIS(1), Capacity=1
+- Edge 801-e2: wa2 -> wa4, Kind=DIRECTIONAL, Direction=AGAINST_AXIS(2), Capacity=1
+
+Expected ReservationWindow properties:
+- window for 801-e1: Kind=DIRECTIONAL(2), Direction=1
+- window for 801-e2: Kind=DIRECTIONAL(2), Direction=2
+
+Result: passed.
