@@ -153,7 +153,7 @@ internal sealed class TaskOrderStand
     /// <summary>Отступ точки остановки у рабочего узла (длина корпуса).</summary>
     public const double StopOffset = 1.475;
 
-    public TaskOrderStand(OrderOptions? order = null)
+    public TaskOrderStand(OrderOptions? order = null, Application.Traffic.SegmentOrderFlow? segmentFlow = null)
     {
         Start = OrderFixtures.Node("wa500", 0, 0);
         Pick = OrderFixtures.Node("wo-5-1", 4, 0, "LOADING");
@@ -174,7 +174,8 @@ internal sealed class TaskOrderStand
             composer: new VdaOrderComposer(),
             publisher: Publisher,
             planner: Planner,
-            numbers: Numbers);
+            numbers: Numbers,
+            segmentFlow: segmentFlow);
         Service = created.Service;
         Orders = created.Orders;
         Time = created.Time;

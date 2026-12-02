@@ -974,8 +974,20 @@ public sealed class RobotOrderService
         // Сначала сохранение, затем публикация: плечо уходит роботу только после того, как заказ
         // с новым orderUpdateId записан в vrt_RobotOrder. Иначе при ошибке записи робот получил бы
         // продолжение заказа, которого нет в базе.
-        // Участки прошлого плана освобождаются: смена плеча заменяет маршрут целиком.
-        await ReleaseSegmentsAsync(order.OrderId, "смена плеча", ct).ConfigureAwait(false);
+        // Участки прошлого плана закрываются по тому же правилу, что и при завершении заказа:
+        // смена плеча заменяет маршрут целиком, но проеханный участок не должен освобождаться.
+        // Опубликованные участки (последний узел не дальше последнего опубликованного узла)
+        // получают COMPLETED с метками проезда, RELEASED остаются только невыданные, чей первый
+        // узел больше последнего опубликованного (стенд: TSK:DZHMB18QH45MSA0ZMDBM99VGRM, средний
+        // участок 14..24 освобождался при смене плеча и остался RELEASED без фактических меток,
+        // хотя робот его проехал). Резервы снимает диспетчер трафика, как и раньше.
+        await CompleteSegmentsAsync(
+                order.OrderId,
+                "смена плеча",
+                ct,
+                reachedNodeSequenceId: null,
+                publishedThroughNodeSequenceId: LastPublishedSequence(order))
+            .ConfigureAwait(false);
         await _orders.SaveAsync(updated, ct).ConfigureAwait(false);
 
         await _publisher
