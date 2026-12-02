@@ -135,6 +135,90 @@ public sealed class SegmentOrderFlowCompletionTests
         Assert.Null(rows[2].CompletedAt);
     }
 
+    [Fact]
+    public async Task Complete_AllSegmentsPublished_AllCompletedWithMarks()
+    {
+        // Стенд: заказ TSK:ZV8SWJAAZSNMNB5E8XHTQDA34G, маршрут 54 узла, робот проехал весь маршрут,
+        // продолжения опубликованы, а строки участков 2 и 3 остались PLANNED без фактических меток.
+        var fixture = Create();
+        var created = await CreateThreeSegmentsAsync(fixture);
+
+        // Опубликован последний узел плана: робот получил все три участка.
+        var closed = await fixture.Flow.CompleteAsync(
+            "ORD_00321",
+            "Completed",
+            CancellationToken.None,
+            publishedThroughNodeSequenceId: 54);
+
+        Assert.Equal(3, closed);
+        var rows = fixture.Repository.Rows.OrderBy(row => row.Sequence).ToList();
+        Assert.All(rows, row => Assert.Equal(RouteSegmentStatus.Completed, row.Status));
+        Assert.All(rows, row => Assert.NotNull(row.StartedAt));
+        Assert.All(rows, row => Assert.NotNull(row.CompletedAt));
+        Assert.All(rows, row => Assert.Equal(Now, row.StartedAt));
+        Assert.DoesNotContain(rows, row => row.Status == RouteSegmentStatus.Released);
+        Assert.Equal(24, rows[2].FirstNodeSequenceId);
+        Assert.Equal(created[2].Id, rows[2].Id);
+    }
+
+    [Fact]
+    public async Task Complete_TwoSegmentsPublished_ThirdReleased()
+    {
+        // Опубликованы первый и второй участки: последний опубликованный узел - граница второго
+        // участка (24). Третий участок (24..54) роботу не приходил, он освобождается.
+        var fixture = Create();
+        await CreateThreeSegmentsAsync(fixture);
+
+        var closed = await fixture.Flow.CompleteAsync(
+            "ORD_00321",
+            "Completed",
+            CancellationToken.None,
+            publishedThroughNodeSequenceId: 24);
+
+        Assert.Equal(3, closed);
+        var rows = fixture.Repository.Rows.OrderBy(row => row.Sequence).ToList();
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Completed, RouteSegmentStatus.Released],
+            rows.Select(row => row.Status).ToList());
+        Assert.NotNull(rows[0].CompletedAt);
+        Assert.NotNull(rows[1].CompletedAt);
+        Assert.Null(rows[2].StartedAt);
+        Assert.Null(rows[2].CompletedAt);
+    }
+
+    [Fact]
+    public async Task Complete_PlannedNotPublished_IsReleased()
+    {
+        // Участок создан, но роботу не публиковался: последний опубликованный узел (14) меньше
+        // последнего узла участка (54).
+        var fixture = Create();
+        await CreateThreeSegmentsAsync(fixture);
+
+        var closed = await fixture.Flow.CompleteAsync(
+            "ORD_00321",
+            "Completed",
+            CancellationToken.None,
+            publishedThroughNodeSequenceId: 14);
+
+        Assert.Equal(3, closed);
+        var rows = fixture.Repository.Rows.OrderBy(row => row.Sequence).ToList();
+        Assert.Equal(
+            [RouteSegmentStatus.Completed, RouteSegmentStatus.Released, RouteSegmentStatus.Released],
+            rows.Select(row => row.Status).ToList());
+        Assert.Null(rows[1].StartedAt);
+        Assert.Null(rows[2].StartedAt);
+    }
+
+    /// <summary>Три участка стенда: 0..14, 14..24, 24..54 (соседние делят граничный узел).</summary>
+    private static async Task<IReadOnlyList<RouteSegmentEntry>> CreateThreeSegmentsAsync(Fixture fixture) =>
+        await fixture.Flow.CreateAsync(
+            [
+                new RouteSegmentDraft("ORD_00321", "98001", 1, 0, 14, "ORD_00321:1"),
+                new RouteSegmentDraft("ORD_00321", "98001", 2, 14, 24, "ORD_00321:2"),
+                new RouteSegmentDraft("ORD_00321", "98001", 3, 24, 54, "ORD_00321:3"),
+            ],
+            CancellationToken.None);
+
     private static Fixture Create()
     {
         var repository = new InMemoryRouteSegmentRepository();

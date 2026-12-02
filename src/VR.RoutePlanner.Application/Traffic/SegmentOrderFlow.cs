@@ -264,7 +264,8 @@ public sealed class SegmentOrderFlow
 
     /// <summary>
     /// Закрывает участки завершенного заказа: выданные роботу участки (<c>RESERVED</c>,
-    /// <c>IN_PROGRESS</c>) получают <c>COMPLETED</c>, невыданные (<c>PLANNED</c>) освобождаются.
+    /// <c>IN_PROGRESS</c>, а также опубликованные до последнего выданного узла) получают
+    /// <c>COMPLETED</c>, невыданные (<c>PLANNED</c>) освобождаются.
     /// Заказ закрывается как <c>Completed</c> только после прохода цели, поэтому выданный участок
     /// пройден: номер последнего узла из <c>state</c> к этому моменту может быть пустым или меньше
     /// границы участка (стенд: TSK:1H699C6F, участки 0..12 и 12..42 остались <c>RELEASED</c>
@@ -278,12 +279,19 @@ public sealed class SegmentOrderFlow
     /// Номер последнего пройденного узла плана. Подтверждает проход участка, если он есть;
     /// при пустом или отставшем номере выданный участок все равно считается пройденным.
     /// </param>
+    /// <param name="publishedThroughNodeSequenceId">
+    /// Номер последнего опубликованного роботу узла заказа (<c>publishedThrough</c> при продлении).
+    /// Участок, последний узел которого не позже этого номера, робот получил, даже если строка не
+    /// успела пройти <c>RESERVED</c>/<c>IN_PROGRESS</c> (стенд: TSK:ZV8SWJAAZSNMNB5E8XHTQDA34G, участки 2 и 3
+    /// остались <c>PLANNED</c> и ушли в <c>RELEASED</c> без фактических меток, хотя робот их проехал).
+    /// </param>
     /// <returns>Сколько участков закрыто.</returns>
     public async Task<int> CompleteAsync(
         string orderId,
         string reason,
         CancellationToken ct,
-        int? reachedNodeSequenceId = null)
+        int? reachedNodeSequenceId = null,
+        int? publishedThroughNodeSequenceId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
 
@@ -300,7 +308,15 @@ public sealed class SegmentOrderFlow
             try
             {
                 // Выданный участок был опубликован роботу: резерв выдается прямо перед публикацией.
-                var issued = segment.Status is RouteSegmentStatus.Reserved or RouteSegmentStatus.InProgress;
+                // Участок, созданный под продолжение и целиком попавший в опубликованный диапазон,
+                // тоже считается выданным, даже если его строку не успели перевести в
+                // RESERVED/IN_PROGRESS. Сравнивается последний узел участка: соседние участки делят
+                // граничный узел (продолжение начинается с последнего узла предыдущего), поэтому
+                // первый узел следующего участка уже равен publishedThrough, хотя сам участок
+                // роботу не приходил.
+                var issued = segment.Status is RouteSegmentStatus.Reserved or RouteSegmentStatus.InProgress
+                    || (publishedThroughNodeSequenceId is { } publishedThrough
+                        && segment.LastNodeSequenceId <= publishedThrough);
 
                 // Пройденным считается выданный участок: завершенный заказ означает, что робот
                 // проехал опубликованный план, а номер узла из state может отставать от границы
@@ -312,8 +328,17 @@ public sealed class SegmentOrderFlow
                 // "Completed" терял факт проезда. RESERVED идет через IN_PROGRESS, потому что
                 // перехода RESERVED -> COMPLETED в автомате нет. Началом движения берется время
                 // публикации участка (последнее изменение строки - выдача резерва), завершением -
-                // момент закрытия заказа.
-                if (passed && segment.Status == RouteSegmentStatus.Reserved)
+                // момент закрытия заказа. Опубликованный, но не переведенный участок проходит
+                // ту же цепочку PLANNED -> RESERVED -> IN_PROGRESS -> COMPLETED.
+                if (passed && segment.Status == RouteSegmentStatus.Planned)
+                {
+                    var reserved = await _manager.MarkReservedAsync(segment, ct).ConfigureAwait(false);
+                    var started = await _manager
+                        .MarkInProgressAsync(reserved, ct, segment.UpdatedAt)
+                        .ConfigureAwait(false);
+                    await _manager.MarkCompletedAsync(started, ct).ConfigureAwait(false);
+                }
+                else if (passed && segment.Status == RouteSegmentStatus.Reserved)
                 {
                     var started = await _manager
                         .MarkInProgressAsync(segment, ct, segment.UpdatedAt)

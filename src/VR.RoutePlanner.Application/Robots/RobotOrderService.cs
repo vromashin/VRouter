@@ -1139,7 +1139,12 @@ public sealed class RobotOrderService
         // освобождаются. Отмена и провал идут прежним путем освобождения.
         if (string.Equals(updated.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
         {
-            await CompleteSegmentsAsync(updated.OrderId, updated.Status, ct, LastReachedSequence(updated, snapshot))
+            await CompleteSegmentsAsync(
+                    updated.OrderId,
+                    updated.Status,
+                    ct,
+                    LastReachedSequence(updated, snapshot),
+                    LastPublishedSequence(updated))
                 .ConfigureAwait(false);
         }
         else
@@ -1202,7 +1207,8 @@ public sealed class RobotOrderService
                 completed.OrderId,
                 RobotOrderStatuses.Completed,
                 ct,
-                snapshot.LastNodeSequenceId ?? LastPublishedSequence(completed))
+                snapshot.LastNodeSequenceId ?? LastPublishedSequence(completed),
+                LastPublishedSequence(completed))
             .ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
         await _telemetry.RecordOrderFinishedAsync(completed, ct).ConfigureAwait(false);
@@ -1679,12 +1685,14 @@ public sealed class RobotOrderService
     /// <param name="reason">Причина закрытия для журнала.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <param name="reachedNodeSequenceId">Номер последнего пройденного узла плана.</param>
+    /// <param name="publishedThroughNodeSequenceId">Номер последнего опубликованного роботу узла плана.</param>
     /// <returns>Задача закрытия.</returns>
     private async Task CompleteSegmentsAsync(
         string orderId,
         string reason,
         CancellationToken ct,
-        int? reachedNodeSequenceId = null)
+        int? reachedNodeSequenceId = null,
+        int? publishedThroughNodeSequenceId = null)
     {
         if (_segmentFlow is null || !_segmentFlow.IsEnabled || string.IsNullOrWhiteSpace(orderId))
         {
@@ -1694,7 +1702,7 @@ public sealed class RobotOrderService
         try
         {
             await _segmentFlow
-                .CompleteAsync(orderId, reason, ct, reachedNodeSequenceId)
+                .CompleteAsync(orderId, reason, ct, reachedNodeSequenceId, publishedThroughNodeSequenceId)
                 .ConfigureAwait(false);
         }
         catch (InvalidOperationException error)
