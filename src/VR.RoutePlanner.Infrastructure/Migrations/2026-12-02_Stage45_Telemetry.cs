@@ -216,7 +216,11 @@ public sealed class Stage45_Telemetry : Migration
     /// <summary>SQL наката: объекты создаются идемпотентно, повтор не ломает схему.</summary>
     public static IReadOnlyList<string> UpSql => UpStatements;
 
-    /// <summary>SQL отката: таблицы удаляются только пустыми.</summary>
+    /// <summary>
+    /// SQL отката: данные не удаляются. Если хотя бы в одной таблице есть строки, таблицы
+    /// остаются, пишется предупреждение <c>RAISE NOTICE</c>, и миграция считается откатанной.
+    /// Удаление выполняется только для пустых таблиц.
+    /// </summary>
     public static IReadOnlyList<string> DownSql => DownStatements;
 
     private static readonly string[] DownStatements =
@@ -226,6 +230,7 @@ public sealed class Stage45_Telemetry : Migration
         DECLARE
             target_table text;
             has_rows boolean;
+            kept_tables text[] := ARRAY[]::text[];
         BEGIN
             FOREACH target_table IN ARRAY ARRAY[
                 'vrt_TelemetryOrder',
@@ -241,9 +246,15 @@ public sealed class Stage45_Telemetry : Migration
 
                 EXECUTE format('SELECT EXISTS (SELECT 1 FROM public.%I)', target_table) INTO has_rows;
                 IF has_rows THEN
-                    RAISE EXCEPTION 'Откат 20261202100000_Stage45_Telemetry отменен: в таблице % есть данные, телеметрия не удаляется', target_table;
+                    kept_tables := kept_tables || target_table;
                 END IF;
             END LOOP;
+
+            -- Есть данные: откат не удаляет их и не прерывается, история телеметрии сохраняется.
+            IF array_length(kept_tables, 1) > 0 THEN
+                RAISE NOTICE 'Откат 20261202100000_Stage45_Telemetry: в таблицах % есть данные, таблицы остаются, миграция считается откатанной', array_to_string(kept_tables, ', ');
+                RETURN;
+            END IF;
 
             -- Представления выгрузки зависят от таблиц и снимаются вместе с ними.
             -- Проверка на данные идет выше: непустые таблицы не трогаются.

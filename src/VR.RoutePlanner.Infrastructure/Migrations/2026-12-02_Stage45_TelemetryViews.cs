@@ -47,6 +47,8 @@ public sealed class Stage45_TelemetryViews : Migration
     /// <summary>
     /// SQL наката. <c>Day</c> это день <c>CreatedAt</c> в UTC; <c>Completed</c>, <c>Incomplete</c>
     /// и <c>Blocked</c> это признаки заказа: завершен, не завершен, имел конфликты резервов.
+    /// <c>ThroughputPerHour</c> считается по фактической длительности периода: от создания первого
+    /// завершенного заказа до завершения последнего в границах суток, минимум одна минута.
     /// Веса <c>J</c> в <c>vw_TelemetryMetric</c> берутся из <c>vrt_TelemetryScenario.Parameters</c>
     /// по ключу <c>MetricWeights</c>, а без сценария или без этого ключа равны единице, как
     /// значение по умолчанию <c>Telemetry:MetricWeights</c>.
@@ -141,7 +143,19 @@ public sealed class Stage45_TelemetryViews : Migration
             COALESCE(sum(COALESCE(o."ActualDistanceMeters", 0)), 0) AS "DistanceMeters",
             COALESCE(sum(o."Replans"), 0)::integer AS "Replans",
             COALESCE(sum(o."Conflicts"), 0)::integer AS "Conflicts",
-            (count(*) FILTER (WHERE o."Status" = 'Completed')::double precision / 24.0) AS "ThroughputPerHour",
+            (count(*) FILTER (WHERE o."Status" = 'Completed')::double precision
+                / (GREATEST(
+                    EXTRACT(EPOCH FROM (
+                        LEAST(
+                            max(o."CompletedAt") FILTER (WHERE o."Status" = 'Completed'),
+                            ((((o."CreatedAt" AT TIME ZONE 'UTC')::date) + 1)::timestamp AT TIME ZONE 'UTC')
+                        )
+                        - GREATEST(
+                            min(o."CreatedAt") FILTER (WHERE o."Status" = 'Completed'),
+                            (((o."CreatedAt" AT TIME ZONE 'UTC')::date)::timestamp AT TIME ZONE 'UTC')
+                        )
+                    )),
+                    60) / 3600.0)) AS "ThroughputPerHour",
             (count(*) FILTER (WHERE o."CompletedAt" IS NULL)::double precision / count(*)::double precision) AS "IncompleteShare",
             (count(*) FILTER (WHERE o."Conflicts" > 0)::double precision / count(*)::double precision) AS "BlockedShare"
         FROM public."vrt_TelemetryOrder" AS o

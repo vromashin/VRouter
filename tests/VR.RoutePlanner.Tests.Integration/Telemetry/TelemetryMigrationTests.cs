@@ -1,7 +1,6 @@
 using VR.RoutePlanner.Application.Telemetry;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
-using Npgsql;
 using VR.RoutePlanner.Infrastructure.Migrations;
 using VR.RoutePlanner.Infrastructure.Telemetry;
 using VR.RoutePlanner.Tests.Integration.Support;
@@ -70,11 +69,17 @@ public sealed class TelemetryMigrationTests
 
         try
         {
-            // Откат непустых таблиц прерывается: сырая телеметрия не удаляется.
-            var error = await Assert.ThrowsAsync<PostgresException>(() => RunDownAsync(context));
-            Assert.Contains("vrt_Telemetry", error.MessageText, StringComparison.Ordinal);
+            // Откат непустых таблиц не падает и не удаляет сырую телеметрию: пишется предупреждение,
+            // миграция считается откатанной, таблицы остаются на месте.
+            await RunDownAsync(context);
 
             Assert.True(await TableExistsAsync(context, "vrt_TelemetryOrder"), "таблица заказов удалена с данными");
+            Assert.Equal(1, await ScalarAsync(
+                context,
+                $"""SELECT count(*)::int AS "Value" FROM public."vrt_TelemetryOrder" WHERE "Id" = '{id}'"""));
+
+            // Повторный откат ведет себя так же: данные не теряются и ошибок нет.
+            await RunDownAsync(context);
             Assert.Equal(1, await ScalarAsync(
                 context,
                 $"""SELECT count(*)::int AS "Value" FROM public."vrt_TelemetryOrder" WHERE "Id" = '{id}'"""));

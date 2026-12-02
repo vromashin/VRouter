@@ -136,7 +136,9 @@ public sealed class TelemetryModelMappingTests
             Assert.Contains($"DROP TABLE IF EXISTS public.\"{table}\"", down, StringComparison.Ordinal);
         }
 
-        Assert.Contains("RAISE EXCEPTION", down, StringComparison.Ordinal);
+        // Откат не падает и не удаляет данные: при строках в таблицах пишется предупреждение.
+        Assert.Contains("RAISE NOTICE", down, StringComparison.Ordinal);
+        Assert.DoesNotContain("RAISE EXCEPTION", down, StringComparison.Ordinal);
 
         foreach (var foreign in new[] { "Maps", "Nodes", "Edges", "vrt_Reservation", "vrt_RouteSegment" })
         {

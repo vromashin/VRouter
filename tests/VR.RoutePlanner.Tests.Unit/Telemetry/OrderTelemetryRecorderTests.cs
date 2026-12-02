@@ -286,6 +286,55 @@ public sealed class OrderTelemetryRecorderTests
         Assert.False(recorder.RecordOrderFinished(Order(RobotOrderStatuses.Completed, Start)));
     }
 
+    [Fact]
+    public void ЗавершениеБезПлановойЗаписиСоздаетСтрокуСФактическимиПоказателями()
+    {
+        var sink = new CapturingSink();
+        var recorder = Recorder(sink);
+
+        // Плановой записи нет: заказ создан до рестарта сервиса или при выключенной телеметрии.
+        var finished = Order(RobotOrderStatuses.Completed, Start.AddSeconds(30));
+
+        Assert.True(recorder.RecordOrderFinished(finished));
+
+        var order = Assert.Single(sink.Orders);
+        Assert.Equal(OrderId, order.OrderId);
+        Assert.Equal(RobotId, order.RobotId);
+        Assert.Equal(Start, order.CreatedAt);
+        Assert.Equal(RobotOrderStatuses.Completed, order.Status);
+        Assert.Equal(30d, order.ActualDurationSeconds!.Value, 3);
+        Assert.Equal(finished.CompletedAt, order.CompletedAt);
+        Assert.Empty(sink.Segments);
+    }
+
+    [Fact]
+    public void ПовторноеЗавершениеОбновляетТуЖеСтроку()
+    {
+        var sink = new CapturingSink();
+        var recorder = Recorder(sink);
+        var finished = Order(RobotOrderStatuses.Completed, Start.AddSeconds(20));
+
+        recorder.RecordOrderFinished(finished);
+        recorder.RecordOrderFinished(finished);
+
+        // Ключ строки один и тот же, поэтому писатель обновляет строку, а не вставляет вторую.
+        Assert.Equal(2, sink.Orders.Count);
+        Assert.Single(sink.Orders.Select(order => order.Id).Distinct());
+    }
+
+    [Fact]
+    public void КлючСтрокиЗаказаНеЗависитОтПамятиПроцесса()
+    {
+        var plannedSink = new CapturingSink();
+        Recorder(plannedSink).RecordOrderPlanned(Plan(segments: 1, alternatives: []));
+
+        // Второй наполнитель не знает о плановой записи: так выглядит поток после рестарта.
+        var finishedSink = new CapturingSink();
+        Recorder(finishedSink).RecordOrderFinished(Order(RobotOrderStatuses.Completed, Start.AddSeconds(25)));
+
+        Assert.Equal(plannedSink.Orders[0].Id, Assert.Single(finishedSink.Orders).Id);
+    }
+
     private static OrderTelemetryRecorder Recorder(
         CapturingSink sink,
         int limit = 3,

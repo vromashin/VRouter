@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
@@ -92,9 +94,10 @@ public sealed record OrderTelemetrySnapshot(
 /// при завершении, участки, альтернативы и снимок склада на расчет маршрута.
 ///
 /// Записи ставятся только в <see cref="ITelemetrySink"/>: контекст базы <c>vrp_telemetry</c>
-/// из доменных сервисов не виден, а ошибка телеметрии не покидает этот класс. Фактические
-/// ожидание и пробег считаются по потоку <c>state</c>: простой при <c>driving = false</c>
-/// и сумма смещений позиции между сообщениями.
+/// из доменных сервисов не виден, а ошибка телеметрии не покидает этот класс. Ключ строки заказа
+/// выводится из <c>OrderId</c>, поэтому плановая и фактическая записи обновляют одну строку
+/// и после рестарта сервиса. Фактические ожидание и пробег считаются по потоку <c>state</c>:
+/// простой при <c>driving = false</c> и сумма смещений позиции между сообщениями.
 /// </summary>
 public sealed class OrderTelemetryRecorder
 {
@@ -177,7 +180,7 @@ public sealed class OrderTelemetryRecorder
             var parametersHash = ParametersHash();
             var order = new TelemetryOrderRecord
             {
-                Id = Guid.NewGuid(),
+                Id = OrderRowId(plan.OrderId),
                 OrderId = plan.OrderId,
                 TaskId = plan.TaskId,
                 RobotId = plan.RobotId,
@@ -366,7 +369,8 @@ public sealed class OrderTelemetryRecorder
     /// <summary>
     /// Дописывает фактические показатели заказа и статус участков, читая фактические метки
     /// участков из <c>vrt_RouteSegment</c>. Строка заказа пишется с тем же ключом, что и при
-    /// создании: писатель обновляет ее, а не вставляет вторую.
+    /// создании: ключ выводится из <c>OrderId</c>, поэтому писатель обновляет ее, а не вставляет
+    /// вторую, и после рестарта сервиса.
     ///
     /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают
     /// <c>StartedAt</c>/<c>CompletedAt</c> и статус из <c>vrt_RouteSegment</c>, а ожидание
@@ -386,7 +390,9 @@ public sealed class OrderTelemetryRecorder
 
     /// <summary>
     /// Дописывает фактические показатели заказа и статус участков. Строка заказа пишется
-    /// с тем же ключом, что и при создании: писатель обновляет ее, а не вставляет вторую.
+    /// с тем же ключом, что и при создании: ключ выводится из <c>OrderId</c>, поэтому писатель
+    /// обновляет ее, а не вставляет вторую. Если плановой записи нет (заказ создан до рестарта
+    /// сервиса или при выключенной телеметрии), строка создается с тем, что известно из заказа.
     ///
     /// Фактическое ожидание и остановки взяты из потока <c>state</c>. Участки получают статус
     /// и причину заказа, а плановые метки остаются как есть: фактические метки берет
@@ -411,28 +417,23 @@ public sealed class OrderTelemetryRecorder
 
         try
         {
-            if (!_states.TryRemove(order.OrderId, out var state))
-            {
-                // Заказ создан до рестарта сервиса: ключа строки нет, дописывать некуда.
-                _logger?.LogDebug(
-                    "Телеметрия: фактических показателей заказа {OrderId} нет, заказ создан до рестарта",
-                    order.OrderId);
-                return false;
-            }
+            // Ключ строки заказа выводится из OrderId, поэтому он не зависит от памяти процесса:
+            // заказ, начатый до рестарта сервиса, дописывается в ту же строку, что и при создании.
+            _states.TryRemove(order.OrderId, out var state);
 
             var finishedAt = order.CompletedAt ?? _time.GetUtcNow();
-            var record = CopyOf(state.Order);
-            record.ActualDurationSeconds = Math.Max(0, (finishedAt - state.Order.CreatedAt).TotalSeconds);
-            record.ActualWaitingSeconds = state.WaitingSeconds;
-            record.ActualDistanceMeters = state.DistanceMeters;
-            record.Stops = state.Stops;
+            var record = state is null ? BaseRecord(order) : CopyOf(state.Order);
+            record.ActualDurationSeconds = Math.Max(0, (finishedAt - record.CreatedAt).TotalSeconds);
+            record.ActualWaitingSeconds = state?.WaitingSeconds ?? 0;
+            record.ActualDistanceMeters = state?.DistanceMeters ?? 0;
+            record.Stops = state?.Stops ?? 0;
             record.Replans = order.OrderUpdateId;
-            record.Conflicts = state.Conflicts;
+            record.Conflicts = state?.Conflicts ?? 0;
             record.Status = TerminalStatus(order.Status);
             record.FailureReason = Shorten(order.FailureReason, 64);
             record.CompletedAt = finishedAt;
 
-            foreach (var segment in state.Segments)
+            foreach (var segment in state?.Segments ?? new List<(int Sequence, Guid Id, TelemetrySegmentRecord Record)>())
             {
                 var updated = CopyOf(segment.Record);
                 updated.Status = record.Status;
@@ -458,6 +459,54 @@ public sealed class OrderTelemetryRecorder
             Skip("фактические показатели заказа", order.OrderId, exception);
             return false;
         }
+    }
+
+    /// <summary>
+    /// Строка заказа без плановых показателей: собирается при завершении, когда плановой записи
+    /// нет (заказ создан до рестарта сервиса или при выключенной телеметрии). Плановые величины
+    /// остаются нулями, ключ строки тот же, что у плановой записи.
+    /// </summary>
+    /// <param name="order">Заказ в терминальном статусе.</param>
+    /// <returns>Строка заказа с тем, что известно из <c>vrt_RobotOrder</c>.</returns>
+    private TelemetryOrderRecord BaseRecord(RobotOrder order) => new()
+    {
+        Id = OrderRowId(order.OrderId),
+        OrderId = order.OrderId,
+        TaskId = order.OrderId.StartsWith("TSK:", StringComparison.Ordinal) ? order.OrderId : null,
+        RobotId = order.AgvSerialNumber,
+        ScenarioId = _options.Value.ScenarioId,
+        MapVersionId = Guid.Empty,
+        StartNodeId = order.Nodes.Count > 0 ? order.Nodes[0].NodeId : string.Empty,
+        TargetNodeId = order.TargetNodeId ?? string.Empty,
+        PlannedDistanceMeters = 0,
+        PlannedDurationSeconds = 0,
+        PlannedWaitingSeconds = 0,
+        CalculationTimeMs = 0,
+        Replans = 0,
+        Conflicts = 0,
+        Status = "Planned",
+        AlgorithmVersion = AlgorithmVersion,
+        ParametersHash = ParametersHash(),
+        CreatedAt = order.CreatedAt,
+    };
+
+    /// <summary>
+    /// Ключ строки заказа: <c>Guid</c> из SHA-256 строки <c>OrderId</c>. Один и тот же заказ
+    /// всегда дает один и тот же ключ, поэтому плановая и фактическая записи обновляют одну
+    /// строку и после рестарта сервиса.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <returns>Ключ строки <c>vrt_TelemetryOrder</c>.</returns>
+    private static Guid OrderRowId(string orderId)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"vrp:telemetry:order:{orderId}"));
+        var bytes = new byte[16];
+        Array.Copy(hash, bytes, bytes.Length);
+
+        // Версия 5 и вариант RFC 4122: ключ выглядит как UUID и остается стабильным.
+        bytes[7] = (byte)((bytes[7] & 0x0F) | 0x50);
+        bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+        return new Guid(bytes);
     }
 
     /// <summary>

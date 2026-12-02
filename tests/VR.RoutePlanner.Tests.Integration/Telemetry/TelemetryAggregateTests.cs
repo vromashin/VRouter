@@ -67,7 +67,10 @@ public sealed class TelemetryAggregateTests
             Assert.Equal(40, first.DistanceMeters, 6);
             Assert.Equal(1, first.Replans);
             Assert.Equal(0, first.Conflicts);
-            Assert.Equal(4d / 24, first.ThroughputPerHour, 6);
+
+            // Заказы созданы в 12:00:00, последний завершился за 40 с: период не меньше минуты,
+            // поэтому 4 / (60 / 3600) в час, а не 4 / 24.
+            Assert.Equal(240, first.ThroughputPerHour, 6);
 
             // Второй расчет того же дня: строка обновляется, а не дублируется.
             await using (var context = new TelemetryDbContext(contextOptions))
@@ -81,7 +84,7 @@ public sealed class TelemetryAggregateTests
 
             Assert.Equal(first.Id, second.Id);
             Assert.Equal(5, second.OrdersCompleted);
-            Assert.Equal(5d / 24, second.ThroughputPerHour, 6);
+            Assert.Equal(300, second.ThroughputPerHour, 6);
             Assert.Equal(
                 1d,
                 await ScalarAsync(
@@ -128,7 +131,9 @@ public sealed class TelemetryAggregateTests
             Assert.Equal(30, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"MedianDurationSeconds\"")), 6);
             Assert.Equal(48, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"P95DurationSeconds\"")), 6);
             Assert.Equal(49.6, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"P99DurationSeconds\"")), 6);
-            Assert.Equal(5d / 24, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"ThroughputPerHour\"")), 6);
+            // Пропускная способность представления считается по тому же фактическому периоду:
+            // пять заказов за 50 с, но не меньше минуты, то есть 300 в час.
+            Assert.Equal(300, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"ThroughputPerHour\"")), 6);
             Assert.Equal(0, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"IncompleteShare\"")), 6);
             Assert.Equal(0, await ScalarAsync(contextOptions, string.Format(CultureInfo.InvariantCulture, summary, "\"BlockedShare\"")), 6);
 

@@ -31,7 +31,8 @@ public sealed class TelemetryDailyRecalculatorTests
         Assert.Equal(ScenarioId, first.ScenarioId);
         Assert.Equal(2, first.OrdersCompleted);
         Assert.Equal(15, first.AverageDurationSeconds, 6);
-        Assert.Equal(2d / 24, first.ThroughputPerHour, 6);
+        // Оба заказа созданы в 12:00:00 и завершились за 20 с, период не меньше минуты.
+        Assert.Equal(120, first.ThroughputPerHour, 6);
     }
 
     [Fact]

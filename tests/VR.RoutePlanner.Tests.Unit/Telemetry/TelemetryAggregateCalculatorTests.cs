@@ -55,8 +55,9 @@ public sealed class TelemetryAggregateCalculatorTests
         Assert.Equal(1, aggregate.AverageReplans, 6);
         Assert.Equal(0, aggregate.AverageConflicts, 6);
 
-        // Пропускная способность: десять завершенных заказов за сутки это 10 / 24 в час.
-        Assert.Equal(10d / 24, aggregate.ThroughputPerHour, 6);
+        // Пропускная способность: десять завершенных заказов за фактический период выборки.
+        // Заказы созданы в 12:00:00, последний завершился через 100 с, поэтому 10 / (100 / 3600).
+        Assert.Equal(360, aggregate.ThroughputPerHour, 6);
         Assert.Equal(0, aggregate.IncompleteShare, 6);
         Assert.Equal(0, aggregate.BlockedShare, 6);
     }
@@ -86,7 +87,48 @@ public sealed class TelemetryAggregateCalculatorTests
 
         Assert.Equal(0.25, aggregate.IncompleteShare, 6);
         Assert.Equal(0.25, aggregate.BlockedShare, 6);
-        Assert.Equal(2d / 24, aggregate.ThroughputPerHour, 6);
+
+        // Два завершенных заказа за 20 с выборки, но период не меньше минуты: 2 / (60 / 3600).
+        Assert.Equal(120, aggregate.ThroughputPerHour, 6);
+    }
+
+    [Fact]
+    public void Throughput_UsesActualPeriodOfSample()
+    {
+        var start = new DateTimeOffset(Day.ToDateTime(new TimeOnly(12, 0)), TimeSpan.Zero);
+        var orders = new List<TelemetryOrderRecord>();
+        for (var index = 0; index < 6; index++)
+        {
+            var created = start.AddSeconds(index * 100);
+            var order = Order($"ORD-{index}", durationSeconds: 100, waitingSeconds: 0, distanceMeters: 5,
+                replans: 0, conflicts: 0, status: RobotOrderStatuses.Completed);
+            order.CreatedAt = created;
+            order.CompletedAt = created.AddSeconds(100);
+            orders.Add(order);
+        }
+
+        // Шесть завершенных заказов ровно за десять минут: 6 / (10 минут) = 36 в час, а не 6 / 24.
+        var aggregate = Assert.Single(TelemetryAggregateCalculator.Calculate(orders));
+
+        Assert.Equal(6, aggregate.OrdersCompleted);
+        Assert.Equal(36, aggregate.ThroughputPerHour, 6);
+    }
+
+    [Fact]
+    public void Throughput_ClipsPeriodToDayBoundaries()
+    {
+        var dayStart = new DateTimeOffset(Day.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+
+        // Заказ создан в 23:55 и завершился в 00:05 следующего дня. Он относится к своему дню
+        // создания, а период обрезается границей суток: пять минут, а не сутки.
+        var order = Order("ORD-NIGHT", durationSeconds: 600, waitingSeconds: 0, distanceMeters: 5,
+            replans: 0, conflicts: 0, status: RobotOrderStatuses.Completed);
+        order.CreatedAt = dayStart.AddMinutes(23 * 60 + 55);
+        order.CompletedAt = dayStart.AddDays(1).AddMinutes(5);
+
+        var aggregate = Assert.Single(TelemetryAggregateCalculator.Calculate([order]));
+
+        Assert.Equal(12, aggregate.ThroughputPerHour, 6);
     }
 
     [Fact]

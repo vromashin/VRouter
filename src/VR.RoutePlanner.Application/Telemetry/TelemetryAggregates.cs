@@ -61,7 +61,7 @@ public sealed record TelemetryDailyAggregate
     /// <summary>Суммарное число конфликтов резервов.</summary>
     public int Conflicts { get; init; }
 
-    /// <summary>Пропускная способность: завершенных заказов в час за сутки.</summary>
+    /// <summary>Пропускная способность: завершенных заказов в час за фактический период выборки.</summary>
     public double ThroughputPerHour { get; init; }
 
     /// <summary>Доля заказов без завершения.</summary>
@@ -141,8 +141,65 @@ public static class TelemetryMetricScore
 /// </summary>
 public static class TelemetryAggregateCalculator
 {
-    /// <summary>Часов в сутках: база пропускной способности суточного агрегата.</summary>
+    /// <summary>Часов в сутках: границы суточного агрегата.</summary>
     public const double HoursPerDay = 24;
+
+    /// <summary>
+    /// Наименьший период пропускной способности, секунды. Без этого предела выборка за секунды
+    /// давала бы нереальные сотни заказов в час.
+    /// </summary>
+    public const double MinimumPeriodSeconds = 60;
+
+    /// <summary>
+    /// Пропускная способность за день: завершенные заказы в час по фактической длительности
+    /// периода, от создания первого завершенного заказа до завершения последнего, в границах
+    /// суток UTC и не меньше <see cref="MinimumPeriodSeconds"/>.
+    /// </summary>
+    /// <param name="items">Заказы одного дня и сценария.</param>
+    /// <param name="day">День агрегата, UTC.</param>
+    /// <returns>Завершенных заказов в час; ноль, если завершенных заказов нет.</returns>
+    public static double ThroughputPerHour(IReadOnlyList<TelemetryOrderRecord> items, DateOnly day)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+
+        var completed = 0;
+        DateTimeOffset? firstCreatedAt = null;
+        DateTimeOffset? lastCompletedAt = null;
+
+        foreach (var item in items)
+        {
+            if (!string.Equals(item.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            completed++;
+            if (firstCreatedAt is not { } first || item.CreatedAt < first)
+            {
+                firstCreatedAt = item.CreatedAt;
+            }
+
+            if (item.CompletedAt is { } completedAt && (lastCompletedAt is not { } last || completedAt > last))
+            {
+                lastCompletedAt = completedAt;
+            }
+        }
+
+        if (completed == 0 || firstCreatedAt is not { } created)
+        {
+            return 0;
+        }
+
+        // Границы суток: период выборки обрезается ими, поэтому сутки из одних коротких
+        // заказов дают не 24 часа, а фактическую длительность работы.
+        var dayStart = new DateTimeOffset(day.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+        var dayEnd = dayStart.AddHours(HoursPerDay);
+        var start = created > dayStart ? created : dayStart;
+        var end = lastCompletedAt is { } finished && finished < dayEnd ? finished : dayEnd;
+        var seconds = Math.Max(MinimumPeriodSeconds, (end - start).TotalSeconds);
+
+        return completed / (seconds / 3600);
+    }
 
     /// <summary>
     /// Группирует заказы по дню создания (UTC) и сценарию и считает агрегаты каждой группы.
@@ -255,7 +312,7 @@ public static class TelemetryAggregateCalculator
             DistanceMeters = items.Sum(order => order.ActualDistanceMeters ?? 0),
             Replans = items.Sum(order => order.Replans),
             Conflicts = items.Sum(order => order.Conflicts),
-            ThroughputPerHour = completed / HoursPerDay,
+            ThroughputPerHour = ThroughputPerHour(items, day),
             IncompleteShare = items.Count == 0
                 ? 0
                 : (double)items.Count(order => order.CompletedAt is null) / items.Count,
