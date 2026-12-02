@@ -634,7 +634,7 @@ public sealed class ReservationEngine : IReservationEngine
     /// Порядок ресурса в плане заказа: номер узла из <c>vrt_RobotOrderNode</c> для ресурса-узла,
     /// иначе <c>Sequence</c> ребра из <c>vrt_TrafficResourceEdge</c>. <c>null</c>, если порядка нет.
     /// </summary>
-    private static async Task<Dictionary<Guid, (int? Position, bool IsEdge)>> ResolvePositionsAsync(
+    private async Task<Dictionary<Guid, (int? Position, bool IsEdge)>> ResolvePositionsAsync(
         RoutePlannerDbContext context,
         IReadOnlyList<ReservationRecord> active,
         CancellationToken ct)
@@ -658,11 +658,10 @@ public sealed class ReservationEngine : IReservationEngine
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
-        var edgeSequences = await context.TrafficResourceEdges
+        var edgeLinks = await context.TrafficResourceEdges
             .AsNoTracking()
             .Where(link => resourceIds.Contains(link.TrafficResourceId))
-            .GroupBy(link => link.TrafficResourceId)
-            .Select(group => new { ResourceId = group.Key, Sequence = group.Min(link => link.Sequence) })
+            .Select(link => new { link.TrafficResourceId, link.EdgeId })
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
@@ -681,9 +680,46 @@ public sealed class ReservationEngine : IReservationEngine
             .GroupBy(row => (row.OrderId, row.TrafficResourceId))
             .ToDictionary(group => group.Key, group => group.Min(row => row.SequenceId));
 
-        var edgeByResource = edgeSequences.ToDictionary(row => row.ResourceId, row => row.Sequence);
-
         var positions = new Dictionary<Guid, (int? Position, bool IsEdge)>(active.Count);
+        var edgeRecords = active.Where(record => !nodePositions.ContainsKey((record.OrderId, record.ResourceId))).ToList();
+        if (edgeRecords.Count > 0)
+        {
+            var edgeResourceIds = edgeRecords.Select(record => record.ResourceId).Distinct().ToList();
+            var edgeLinksForActive = await context.TrafficResourceEdges
+                .AsNoTracking()
+                .Where(link => edgeResourceIds.Contains(link.TrafficResourceId))
+                .Select(link => new { link.TrafficResourceId, link.EdgeId })
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+            var ids = edgeLinksForActive.Select(link => link.EdgeId).Distinct().ToList();
+            var graphEdges = await context.Edges.AsNoTracking()
+                .Where(edge => ids.Contains(edge.Id))
+                .Select(edge => new { edge.Id, edge.EdgeId })
+                .ToListAsync(ct).ConfigureAwait(false);
+            var orderPlans = await context.RobotOrders.AsNoTracking()
+                .Where(order => edgeRecords.Select(record => record.OrderId).Distinct().Contains(order.OrderId))
+                .Select(order => new { order.OrderId, order.PlanJson })
+                .ToListAsync(ct).ConfigureAwait(false);
+            var graphEdgeIds = graphEdges.ToDictionary(edge => edge.Id, edge => edge.EdgeId);
+            var planEdgeSequences = orderPlans.ToDictionary(order => order.OrderId, order => ParsePlanEdgeSequences(order.PlanJson));
+            foreach (var record in edgeRecords)
+            {
+                var matchingIds = edgeLinksForActive.Where(link => link.TrafficResourceId == record.ResourceId)
+                    .Select(link => link.EdgeId).Where(graphEdgeIds.ContainsKey).ToList();
+                int? sequence = null;
+                if (planEdgeSequences.TryGetValue(record.OrderId, out var planSequences))
+                {
+                    var sequences = matchingIds.Where(id => planSequences.ContainsKey(graphEdgeIds[id]))
+                        .Select(id => planSequences[graphEdgeIds[id]]).ToList();
+                    if (sequences.Count > 0) sequence = sequences.Min();
+                }
+
+                if (!sequence.HasValue)
+                    _logger.LogWarning("Не найдена позиция реберного ресурса {ResourceId} в плане заказа {OrderId}; резерв останется активным до отмены или завершения заказа.", record.ResourceId, record.OrderId);
+                positions[record.Id] = (sequence, true);
+            }
+        }
+
         foreach (var record in active)
         {
             if (nodePositions.TryGetValue((record.OrderId, record.ResourceId), out var nodeSequence))
@@ -692,12 +728,45 @@ public sealed class ReservationEngine : IReservationEngine
                 continue;
             }
 
-            positions[record.Id] = edgeByResource.TryGetValue(record.ResourceId, out var edgeSequence)
-                ? (edgeSequence, true)
-                : (null, false);
+            positions[record.Id] = (null, false);
         }
 
         return positions;
+    }
+
+    private static Dictionary<string, int> ParsePlanEdgeSequences(string? planJson)
+    {
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(planJson))
+        {
+            return result;
+        }
+
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(planJson);
+            if (!document.RootElement.TryGetProperty("edges", out var edges)
+                || edges.ValueKind != System.Text.Json.JsonValueKind.Array)
+            {
+                return result;
+            }
+
+            foreach (var edge in edges.EnumerateArray())
+            {
+                if (edge.TryGetProperty("edgeId", out var edgeId)
+                    && edgeId.ValueKind == System.Text.Json.JsonValueKind.String
+                    && edge.TryGetProperty("sequenceId", out var sequenceId)
+                    && sequenceId.TryGetInt32(out var sequence))
+                {
+                    result[edgeId.GetString()!] = sequence;
+                }
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+        }
+
+        return result;
     }
 
     private void AppendHistory(

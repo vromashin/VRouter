@@ -103,4 +103,19 @@ public sealed class ReservationProgressTests
 
         Assert.Empty(decisions);
     }
+
+    [Fact]
+    public void Resolve_EdgePositionsAreOrderSpecific()
+    {
+        var sharedResource = Guid.NewGuid();
+        var firstOrderEdge = new ReservationProgressItem(sharedResource, 7, Start, Start.AddSeconds(1), IsEdge: true);
+        var secondOrderEdge = new ReservationProgressItem(sharedResource, 21, Start, Start.AddSeconds(1), IsEdge: true);
+
+        Assert.Empty(ReservationProgress.Resolve([firstOrderEdge], lastNodeSequenceId: 6, now: Start.AddDays(1)));
+        Assert.Empty(ReservationProgress.Resolve([secondOrderEdge], lastNodeSequenceId: 20, now: Start.AddDays(1)));
+
+        Assert.Equal(ReservationStatus.Released,
+            Assert.Single(ReservationProgress.Resolve([firstOrderEdge], lastNodeSequenceId: 8, now: Start.AddDays(1))).Status);
+        Assert.Empty(ReservationProgress.Resolve([secondOrderEdge], lastNodeSequenceId: 8, now: Start.AddDays(1)));
+    }
 }
