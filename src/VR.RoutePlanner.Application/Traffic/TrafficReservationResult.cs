@@ -8,18 +8,23 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="BlockedBySerial">Робот, который держит мешающий ресурс.</param>
 /// <param name="BlockedResourceId">Мешающий ресурс <c>vrt_TrafficResource.Id</c>.</param>
 /// <param name="BlockedResourceCode">Код мешающего ресурса.</param>
+/// <param name="QueuePosition">Место в очереди направления: только для <see cref="ReasonDirectionQueue"/>.</param>
 public sealed record TrafficReservationResult(
     bool Accepted,
     string? ReasonCode = null,
     string? BlockedBySerial = null,
     Guid? BlockedResourceId = null,
-    string? BlockedResourceCode = null)
+    string? BlockedResourceCode = null,
+    int? QueuePosition = null)
 {
     /// <summary>Код причины: ресурс занят другим роботом.</summary>
     public const string ReasonBlocked = "TRAFFIC_BLOCKED";
 
     /// <summary>Код причины: ресурсов трафика для карты и профиля нет.</summary>
     public const string ReasonNoResource = "TRAFFIC_NO_RESOURCE";
+
+    /// <summary>Код причины: очередь направленного ресурса не выдала разрешение проезда.</summary>
+    public const string ReasonDirectionQueue = DirectionalQueueReasons.DirectionQueue;
 
     /// <summary>Ресурсы свободны.</summary>
     /// <returns>Принятый итог.</returns>
@@ -41,4 +46,14 @@ public sealed record TrafficReservationResult(
     /// <returns>Отказ с кодом <see cref="ReasonNoResource"/>.</returns>
     public static TrafficReservationResult NoResource(string? resourceCode = null) =>
         new(false, ReasonNoResource, null, null, resourceCode);
+
+    /// <summary>
+    /// Очередь направления не выдала разрешение: робот ждет проезда по направленному ресурсу.
+    /// </summary>
+    /// <param name="resourceId">Направленный ресурс, на котором ждет робот.</param>
+    /// <param name="resourceCode">Код ресурса для журнала и текста отказа.</param>
+    /// <param name="position">Место в очереди направления начиная с 1.</param>
+    /// <returns>Отказ с кодом <see cref="ReasonDirectionQueue"/>.</returns>
+    public static TrafficReservationResult DirectionQueue(Guid resourceId, string resourceCode, int position) =>
+        new(false, ReasonDirectionQueue, null, resourceId, resourceCode, position);
 }

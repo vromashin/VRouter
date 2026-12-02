@@ -2,6 +2,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Domain.Traffic;
 
 namespace VR.RoutePlanner.Application.Traffic;
 
@@ -18,8 +20,12 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <summary>Владелец в отказе, если движок не назвал робота-владельца ресурса.</summary>
     private const string UnknownOwner = "неизвестен";
 
+    /// <summary>Префикс идентификатора задачи WMS: по нему определяется источник для приоритета.</summary>
+    private const string WmsOrderPrefix = "TSK:";
+
     private readonly ITrafficResourceLookup _lookup;
     private readonly IReservationEngine _engine;
+    private readonly IDirectionalQueue _queue;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly IOptions<ReservationOptions> _reservation;
     private readonly IOptions<SegmentOptions> _segments;
@@ -32,6 +38,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// </summary>
     /// <param name="lookup">Разрешение ресурсов карты и профиля.</param>
     /// <param name="engine">Движок резервов на PostgreSQL.</param>
+    /// <param name="queue">Очередь направленных ресурсов: арбитраж направления проезда.</param>
     /// <param name="options">Параметры <c>Routing</c>.</param>
     /// <param name="reservation">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="segments">Параметры <c>Routing:Segments</c>: выключатель посчитанных окон.</param>
@@ -41,6 +48,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     public TrafficCoordinator(
         ITrafficResourceLookup lookup,
         IReservationEngine engine,
+        IDirectionalQueue queue,
         IOptions<RoutePlannerOptions> options,
         IOptions<ReservationOptions> reservation,
         IOptions<SegmentOptions> segments,
@@ -50,6 +58,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     {
         ArgumentNullException.ThrowIfNull(lookup);
         ArgumentNullException.ThrowIfNull(engine);
+        ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(segments);
@@ -59,6 +68,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         _lookup = lookup;
         _engine = engine;
+        _queue = queue;
         _options = options;
         _reservation = reservation;
         _segments = segments;
@@ -82,10 +92,20 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             return TrafficReservationResult.NoResource(snapshot.MapId);
         }
 
-        var windows = BuildWindows(value.Horizon, value.Map, snapshot, _time.GetUtcNow(), timeline);
+        var now = _time.GetUtcNow();
+        var windows = BuildWindows(value.Horizon, value.Map, snapshot, now, timeline);
         if (windows.Count == 0)
         {
             return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
+        }
+
+        // Направленные ресурсы проходят арбитраж очереди до резерва: пока разрешение не выдано,
+        // окна в движок не уходят и робот получает отказ с местом в очереди направления.
+        var directional = DirectionalWindows(windows);
+        var directionRefusal = AskDirectionQueue(snapshot, value.Horizon, directional, now);
+        if (directionRefusal is not null)
+        {
+            return directionRefusal;
         }
 
         var request = new ReservationRequest(
@@ -109,6 +129,12 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                 result.BlockedRobotId ?? UnknownOwner,
                 result.BlockedResourceId ?? Guid.Empty,
                 resourceCode);
+        }
+
+        // Резерв выдан: робот снят с очередей направлений и держит направление до освобождения.
+        foreach (var (window, _) in directional)
+        {
+            _queue.Confirm(snapshot.SerialNumber, window.ResourceId, now);
         }
 
         return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -150,6 +176,17 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     public async Task<int> ReleaseAsync(string agvSerialNumber, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agvSerialNumber);
+
+        // Очередь направления снимается всегда: и при завершении, и при отмене робот не держит
+        // разрешение проезда, а ожидающие противоположного направления получают ход.
+        var left = _queue.Leave(agvSerialNumber);
+        if (left > 0)
+        {
+            _logger.LogInformation(
+                "Робот {Serial}: снят с очередей направлений, записей {Count}",
+                agvSerialNumber,
+                left);
+        }
 
         // У интерфейса нет причины освобождения: любой вызов ReleaseAsync - это завершение
         // работы робота с заказом (терминальный статус, провал по таймауту, смена заказа).
@@ -220,6 +257,87 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         return WithRules(horizon, HorizonWindows(horizon, now));
     }
+
+    /// <summary>
+    /// Окна направленных ресурсов: только они проходят арбитраж очереди направления. Окно без
+    /// направления (направление перегона в плане не определилось) остается на усмотрение движка.
+    /// </summary>
+    /// <param name="windows">Окна резервов горизонта.</param>
+    /// <returns>Пары «окно, направление» в порядке вставки.</returns>
+    private static List<(ReservationWindow Window, short Direction)> DirectionalWindows(
+        IReadOnlyList<ReservationWindow> windows)
+    {
+        var directional = new List<(ReservationWindow Window, short Direction)>();
+
+        foreach (var window in windows)
+        {
+            if (window.Kind == TrafficResourceKind.DIRECTIONAL && window.Direction is { } direction)
+            {
+                directional.Add((window, direction));
+            }
+        }
+
+        return directional;
+    }
+
+    /// <summary>
+    /// Спрашивает очередь по каждому направленному окну: пока разрешение не выдано, резерв не ставится.
+    /// </summary>
+    /// <param name="snapshot">Снимок робота.</param>
+    /// <param name="horizon">Горизонт ресурсов: коды ресурсов для журнала и отказа.</param>
+    /// <param name="directional">Окна направленных ресурсов.</param>
+    /// <param name="now">Текущий момент: время постановки в очередь и приоритет.</param>
+    /// <returns>Отказ <c>direction-queue</c> с местом в очереди либо <c>null</c>, если проезд разрешен.</returns>
+    private TrafficReservationResult? AskDirectionQueue(
+        RobotSnapshot snapshot,
+        TrafficHorizon horizon,
+        IReadOnlyList<(ReservationWindow Window, short Direction)> directional,
+        DateTimeOffset now)
+    {
+        if (directional.Count == 0)
+        {
+            return null;
+        }
+
+        var source = SourceOf(OrderId(snapshot));
+
+        foreach (var (window, direction) in directional)
+        {
+            var decision = _queue.Acquire(
+                new DirectionalQueueRequest(window.ResourceId, snapshot.SerialNumber, direction, source),
+                now);
+
+            if (decision.Granted)
+            {
+                continue;
+            }
+
+            var code = ResourceCode(horizon, window.ResourceId);
+
+            _logger.LogInformation(
+                "Робот {Serial}: разрешение по направленному ресурсу {Resource} не выдано, направление {Direction}, "
+                + "позиция в очереди {Position}",
+                snapshot.SerialNumber,
+                code,
+                direction,
+                decision.Position);
+
+            return TrafficReservationResult.DirectionQueue(window.ResourceId, code, decision.Position);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Источник задачи для базы приоритета: задача WMS приходит с префиксом <c>TSK:</c>,
+    /// остальные заказы считаются операторскими.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <returns>Источник задачи.</returns>
+    private static RobotTaskSource SourceOf(string orderId) =>
+        orderId.StartsWith(WmsOrderPrefix, StringComparison.Ordinal)
+            ? RobotTaskSource.Wms
+            : RobotTaskSource.Operator;
 
     /// <summary>
     /// Дополняет окна видом ресурса, вместимостью и направлением: без них движок не применит

@@ -129,6 +129,10 @@ public static class ServiceCollectionExtensions
         // Движок резервов этапа 3: таблица vrt_Reservation и ограничение БД. TrafficCoordinator
         // работает только через него, резервов в памяти процесса больше нет.
         services.TryAddSingleton<IReservationEngine, ReservationEngine>();
+
+        // Этап 6 шаг 3: очередь направленных ресурсов в памяти процесса. Резервы ведутся в БД,
+        // а арбитраж направления и приоритет ожидания живут только в памяти Workers.
+        services.TryAddSingleton<IDirectionalQueue, DirectionalQueue>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
 
         // Этап 4: безопасные интервалы. Параметры Routing:Segments уже внутри RoutePlannerOptions,

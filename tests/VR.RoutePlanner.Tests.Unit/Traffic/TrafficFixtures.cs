@@ -139,7 +139,9 @@ internal sealed class FakeTrafficResourceMap : ITrafficResourceMap
         TrafficResourceType type = TrafficResourceType.EXCLUSIVE,
         RouteEdgeDirection direction = RouteEdgeDirection.Forward,
         string fromNodeId = "wa0",
-        int capacity = 1)
+        int capacity = 1,
+        TrafficResourceKind kind = TrafficResourceKind.EXCLUSIVE,
+        double? axisDirection = null)
     {
         if (!_edges.TryGetValue(edgeId, out var list))
         {
@@ -147,7 +149,14 @@ internal sealed class FakeTrafficResourceMap : ITrafficResourceMap
             _edges[edgeId] = list;
         }
 
-        list.Add((fromNodeId, new TrafficEdgeResource(resourceId, $"C-{edgeId}", type, capacity, direction)));
+        list.Add((fromNodeId, new TrafficEdgeResource(
+            resourceId,
+            $"C-{edgeId}",
+            type,
+            capacity,
+            direction,
+            kind,
+            axisDirection)));
         return this;
     }
 

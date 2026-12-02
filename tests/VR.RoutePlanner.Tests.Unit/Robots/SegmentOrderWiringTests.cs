@@ -195,6 +195,7 @@ public sealed class SegmentOrderWiringTests
         var traffic = new TrafficCoordinator(
             new FakeTrafficResourceLookup(map),
             engine,
+            new DirectionalQueue(routingOptions),
             routingOptions,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             segmentOptions,

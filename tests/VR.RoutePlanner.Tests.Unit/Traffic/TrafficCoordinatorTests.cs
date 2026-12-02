@@ -219,6 +219,7 @@ public sealed class TrafficCoordinatorTests
         var coordinator = new TrafficCoordinator(
             new FakeTrafficResourceLookup(map),
             engine,
+            new DirectionalQueue(options),
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),
