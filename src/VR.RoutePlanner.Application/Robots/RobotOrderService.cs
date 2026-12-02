@@ -1541,6 +1541,21 @@ public sealed class RobotOrderService
             // Частично взятых резервов у этого участка нет: TryReserveAsync выдает все окна
             // одной транзакцией и откатывает ее на конфликте (ReservationEngine.TryReserveAsync),
             // поэтому резервы текущего участка не снимаются - робот еще едет по нему.
+            // Отказ очереди направления это не провал: робот ждёт разрешения, участок остается
+            // в очереди и будет выдан на следующем state. Проваливать его нельзя, иначе
+            // заказ теряет участок и не доезжает.
+            if (string.Equals(reserved.ReasonCode, TrafficReservationResult.ReasonDirectionQueue, StringComparison.Ordinal))
+            {
+                _logger.LogInformation(
+                    "Заказ {OrderId}: участок {Sequence} ждёт очередь направления на ресурсе {Resource} (робот {Owner}), участок остается в очереди",
+                    order.OrderId,
+                    next.Sequence,
+                    reserved.BlockedResourceCode,
+                    reserved.BlockedBySerial);
+
+                return order;
+            }
+
             _logger.LogWarning(
                 "Заказ {OrderId}: участок {Sequence} не зарезервирован, ресурс {Resource} занят роботом {Owner}: продолжение не выдано, участок помечен FAILED, робот доедет до узла {Node} текущего участка и будет ждать там",
                 order.OrderId,

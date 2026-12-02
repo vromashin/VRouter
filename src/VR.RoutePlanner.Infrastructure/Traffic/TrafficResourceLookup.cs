@@ -201,6 +201,7 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
         }
 
         var fromCode = nodeCodeById.TryGetValue(edge.FromNodeId, out var code) ? code : null;
+        var toCode = nodeCodeById.TryGetValue(edge.ToNodeId, out var toNodeCode) ? toNodeCode : null;
 
         list.Add(new EdgeLink(
             new TrafficEdgeResource(
@@ -212,12 +213,17 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 kind,
                 axisDirection),
             edge,
-            fromCode));
+            fromCode,
+            toCode));
     }
 
     private sealed record CachedMap(string GraphVersion, ITrafficResourceMap Map);
 
-    private sealed record EdgeLink(TrafficEdgeResource Resource, WarehouseEdge Edge, string? FromNodeCode);
+    private sealed record EdgeLink(
+        TrafficEdgeResource Resource,
+        WarehouseEdge Edge,
+        string? FromNodeCode,
+        string? ToNodeCode);
 
     private sealed class TrafficResourceMap(
         Guid mapVersionId,
@@ -244,13 +250,25 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 return links[0].Resource;
             }
 
-            // Направление перегона задает узел входа плана. Сравнивать нужно с кодом узла
-            // (wa104), а не с Guid: сравнение с Guid всегда ложно, и тогда оба встречных
-            // перегона получают Backward, из-за чего встреча не различается.
+            // Направление перегона задает узел входа плана. Сравнение идет с кодом узла (wa104),
+            // иначе оно всегда ложно. Вход со стороны начального узла - прямое направление,
+            // со стороны конечного - обратное: только так встречные перегоны различаются.
             var forward = links.Find(link =>
                 string.Equals(link.FromNodeCode, startNodeId, StringComparison.OrdinalIgnoreCase));
+            if (forward is not null)
+            {
+                return forward.Resource;
+            }
 
-            return forward is not null ? forward.Resource : links[0].Resource;
+            var backward = links.Find(link =>
+                string.Equals(link.ToNodeCode, startNodeId, StringComparison.OrdinalIgnoreCase)
+                && link.Resource.Direction == RouteEdgeDirection.Backward);
+            if (backward is not null)
+            {
+                return backward.Resource;
+            }
+
+            return links[0].Resource;
         }
     }
 }
