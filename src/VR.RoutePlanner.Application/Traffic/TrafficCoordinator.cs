@@ -115,6 +115,19 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             value.Map.MapVersionId,
             windows);
 
+        // Диагностика: сколько окон и какого вида уходит в резерв. Эксклюзивные это узлы,
+        // направленные и параллельные - рёбра. Нужна, чтобы видеть, доходят ли рёбра до резерва.
+        var exclusiveCount = windows.Count(window => window.Kind == TrafficResourceKind.EXCLUSIVE);
+        var edgeCount = windows.Count - exclusiveCount;
+        _logger.LogInformation(
+            "Робот {Serial}: окна резерва {Total} (узлы {Nodes}, рёбра {Edges}), горизонт {Horizon}, расчет {Timeline}",
+            snapshot.SerialNumber,
+            windows.Count,
+            exclusiveCount,
+            edgeCount,
+            value.Horizon.Entries.Count,
+            timeline?.Entries.Count ?? 0);
+
         var result = await _engine.TryReserveAsync(request, ct).ConfigureAwait(false);
         if (!result.Accepted)
         {
