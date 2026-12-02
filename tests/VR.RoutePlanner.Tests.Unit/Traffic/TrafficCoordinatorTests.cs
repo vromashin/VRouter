@@ -1,6 +1,9 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Planning;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
 using Xunit;
@@ -210,8 +213,67 @@ public sealed class TrafficCoordinatorTests
         }
     }
 
+    [Fact]
+    public async Task TryReserveForOrder_DirectionalEdge_WindowsCarryKindAndDirection()
+    {
+        var edgeId = Guid.NewGuid();
+        var map = new FakeTrafficResourceMap()
+            .Node("wa0", Guid.NewGuid())
+            .Node("wa2", Guid.NewGuid())
+            .Node("wa4", Guid.NewGuid())
+            .Edge("801-e0", edgeId, kind: TrafficResourceKind.DIRECTIONAL, direction: RouteEdgeDirection.Forward, axisDirection: 90.0, fromNodeId: "wa0")
+            .Edge("801-e1", Guid.NewGuid(), kind: TrafficResourceKind.DIRECTIONAL, direction: RouteEdgeDirection.Forward, axisDirection: 90.0, fromNodeId: "wa2");
+
+        var (coordinator, engine, _) = Create(map);
+
+        var result = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(3),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+        Assert.NotEmpty(request.Windows);
+
+        // Окна горизонта несут Kind и Direction из ресурса.
+        var edgeWindow = request.Windows.FirstOrDefault(window => window.ResourceId == edgeId);
+        Assert.NotNull(edgeWindow);
+        Assert.Equal(TrafficResourceKind.DIRECTIONAL, edgeWindow.Kind);
+        Assert.Equal(1, edgeWindow.Capacity);
+        Assert.Equal(ReservationDirections.AlongAxis, edgeWindow.Direction);
+    }
+
+    [Fact]
+    public async Task TryReserveForOrder_ParallelEdge_WindowsCarryKindAndCapacity()
+    {
+        var edgeId = Guid.NewGuid();
+        var map = new FakeTrafficResourceMap()
+            .Node("wa0", Guid.NewGuid())
+            .Node("wa2", Guid.NewGuid())
+            .Node("wa4", Guid.NewGuid())
+            .Edge("801-e0", edgeId, kind: TrafficResourceKind.PARALLEL, capacity: 3, direction: RouteEdgeDirection.Forward, axisDirection: 180.0, fromNodeId: "wa0")
+            .Edge("801-e1", Guid.NewGuid(), fromNodeId: "wa2");
+
+        var (coordinator, engine, _) = Create(map);
+
+        var result = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot(lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(3),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var request = Assert.Single(engine.Requests);
+
+        var edgeWindow = request.Windows.FirstOrDefault(window => window.ResourceId == edgeId);
+        Assert.NotNull(edgeWindow);
+        Assert.Equal(TrafficResourceKind.PARALLEL, edgeWindow.Kind);
+        Assert.Equal(3, edgeWindow.Capacity);
+        // Параллельный ресурс несет направление, чтобы запретить встречное движение.
+        Assert.Equal(ReservationDirections.AlongAxis, edgeWindow.Direction);
+    }
+
     private static (TrafficCoordinator Coordinator, FakeReservationEngine Engine, TestTimeProvider Time)
-        Create(ITrafficResourceMap? map, SegmentOptions? segments = null, ISegmentTimelineCache? cache = null)
+        Create(ITrafficResourceMap? map, SegmentOptions? segments = null, ISegmentTimelineCache? cache = null, ILogger<TrafficCoordinator>? logger = null)
     {
         var options = new FixedOptions<RoutePlannerOptions>(TrafficFixtures.Options());
         var engine = new FakeReservationEngine();
@@ -225,7 +287,7 @@ public sealed class TrafficCoordinatorTests
             new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),
             cache ?? new SegmentTimelineCache(),
             time,
-            NullLogger<TrafficCoordinator>.Instance);
+            logger ?? NullLogger<TrafficCoordinator>.Instance);
 
         return (coordinator, engine, time);
     }
@@ -271,5 +333,24 @@ public sealed class TrafficCoordinatorTests
         }
 
         return map;
+    }
+}
+
+internal sealed class FakeLogger<T> : ILogger<T>
+{
+    public List<(LogLevel Level, string Message)> Logs { get; } = [];
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(
+        LogLevel logLevel,
+        EventId eventId,
+        TState state,
+        Exception? exception,
+        Func<TState, Exception?, string> formatter)
+    {
+        Logs.Add((logLevel, formatter(state, exception)));
     }
 }

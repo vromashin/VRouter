@@ -360,12 +360,13 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
     /// <summary>
     /// Дополняет окна видом ресурса, вместимостью и направлением: без них движок не применит
-    /// правила направленных и параллельных ресурсов.
+    /// правила направленных и параллельных ресурсов. Если ресурс не найден в горизонте,
+    /// применяется консервативное правило (направленный, вместимость 1) и выводится предупреждение.
     /// </summary>
     /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
     /// <param name="windows">Окна ресурсов в порядке вставки.</param>
     /// <returns>Окна с правилами ресурса.</returns>
-    private static IReadOnlyList<ReservationWindow> WithRules(
+    private IReadOnlyList<ReservationWindow> WithRules(
         TrafficHorizon horizon,
         IReadOnlyList<ReservationWindow> windows)
     {
@@ -377,14 +378,29 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         var entries = horizon.Entries.ToDictionary(entry => entry.ResourceId);
 
         return windows
-            .Select(window => entries.TryGetValue(window.ResourceId, out var entry)
-                ? window with
+            .Select(window =>
+            {
+                if (entries.TryGetValue(window.ResourceId, out var entry))
                 {
-                    Kind = entry.Kind,
-                    Capacity = entry.Capacity,
-                    Direction = ReservationDirections.Resolve(entry.Kind, entry.AxisDirection, entry.Direction),
+                    return window with
+                    {
+                        Kind = entry.Kind,
+                        Capacity = entry.Capacity,
+                        Direction = ReservationDirections.Resolve(entry.Kind, entry.AxisDirection, entry.Direction),
+                    };
                 }
-                : window)
+
+                _logger.LogWarning(
+                    "Ресурс {ResourceId} не найден в горизонте: применяется консервативное правило (DIRECTIONAL, capacity=1)",
+                    window.ResourceId);
+
+                return window with
+                {
+                    Kind = TrafficResourceKind.DIRECTIONAL,
+                    Capacity = 1,
+                    Direction = window.Direction ?? ReservationDirections.AlongAxis,
+                };
+            })
             .ToList();
     }
 
@@ -408,7 +424,13 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         var seconds = _options.Value.ReservationHorizonSeconds;
         var departure = now.AddSeconds(seconds > 0 ? seconds : 1);
         var sources = horizon.Entries
-            .Select(entry => new ReservationWindowSource(entry.ResourceId, now, departure));
+            .Select(entry => new ReservationWindowSource(
+                entry.ResourceId,
+                now,
+                departure,
+                entry.Kind,
+                entry.Capacity,
+                ReservationDirections.Resolve(entry.Kind, entry.AxisDirection, entry.Direction)));
 
         return ReservationWindows.Build(sources, _reservation.Value.HeadwaySeconds);
     }
