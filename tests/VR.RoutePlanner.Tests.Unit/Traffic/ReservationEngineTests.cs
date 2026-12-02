@@ -1,5 +1,8 @@
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Options;
+using Npgsql;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
@@ -167,6 +170,140 @@ public sealed class ReservationEngineTests
         Assert.All(history, row => Assert.Equal((short)ReservationStatus.Expired, row.ToStatus));
     }
 
+    [Fact]
+    public async Task TryReserveAsync_DeadlockThenResourceReleased_RetriesAndReserves()
+    {
+        // Первая вставка прерывается взаимной блокировкой, к моменту повтора конкурент ушел.
+        var injector = new ReservationConflictInjector(failures: 1);
+        using var fixture = Fixture.Create(options => options.DeadlockRetryDelayMs = 0, injector);
+        var resource = Guid.NewGuid();
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(resource, Start, Start.AddSeconds(10)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        Assert.Null(result.Reason);
+        Assert.Equal(2, injector.InsertAttempts);
+        Assert.Equal(1, injector.InjectedConflicts);
+        Assert.Single(await fixture.ReadReservationsAsync());
+        Assert.Single(await fixture.ReadHistoryAsync());
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_DeadlockExhausted_ReturnsBlockedWithDeadlockReason()
+    {
+        var injector = new ReservationConflictInjector(failures: int.MaxValue);
+        using var fixture = Fixture.Create(
+            options =>
+            {
+                options.DeadlockRetryCount = 3;
+                options.DeadlockRetryDelayMs = 0;
+            },
+            injector);
+        var resource = Guid.NewGuid();
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(resource, Start, Start.AddSeconds(10)),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(ReservationResult.ReasonDeadlock, result.Reason);
+        Assert.Equal(resource, result.BlockedResourceId);
+        Assert.Equal(3, injector.InsertAttempts);
+        Assert.Empty(await fixture.ReadReservationsAsync());
+        Assert.Empty(await fixture.ReadHistoryAsync());
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_ScheduleConflict_IsNotRetried()
+    {
+        // Нарушение ограничения расписания осталось конфликтом, а не поводом для повтора.
+        var injector = new ReservationConflictInjector(
+            failures: int.MaxValue,
+            sqlState: ReservationConflictDetector.ExclusionViolationSqlState);
+        using var fixture = Fixture.Create(options => options.DeadlockRetryDelayMs = 0, injector);
+
+        var thrown = await Record.ExceptionAsync(() => fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(Guid.NewGuid(), Start, Start.AddSeconds(10)),
+            ]),
+            CancellationToken.None));
+
+        Assert.NotNull(thrown);
+        Assert.Equal(1, injector.InsertAttempts);
+        Assert.Empty(await fixture.ReadReservationsAsync());
+    }
+
+    /// <summary>
+    /// Подмена ошибки сервера при вставке окон: <c>40P01</c> для проверки повторов
+    /// и <c>23P01</c> для проверки прежнего поведения на конфликте расписания.
+    /// </summary>
+    private sealed class ReservationConflictInjector : DbCommandInterceptor
+    {
+        private readonly string _sqlState;
+        private int _remaining;
+
+        public ReservationConflictInjector(
+            int failures,
+            string sqlState = ReservationConflictDetector.DeadlockDetectedSqlState)
+        {
+            _remaining = failures;
+            _sqlState = sqlState;
+        }
+
+        public int InsertAttempts { get; private set; }
+
+        public int InjectedConflicts { get; private set; }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            FailIfNeeded(command);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            FailIfNeeded(command);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private void FailIfNeeded(DbCommand command)
+        {
+            // Отбор именно вставки окон: история пишется в vrt_ReservationHistory,
+            // а чтение владельца после отката - запрос SELECT.
+            if (!command.CommandText.Contains("INSERT INTO", StringComparison.OrdinalIgnoreCase)
+                || !command.CommandText.Contains("vrt_Reservation\"", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            InsertAttempts++;
+
+            if (_remaining <= 0)
+            {
+                return;
+            }
+
+            _remaining--;
+            InjectedConflicts++;
+
+            throw new PostgresException("deadlock detected", "ERROR", "ERROR", _sqlState);
+        }
+    }
+
     private sealed class Fixture : IDisposable
     {
         private Fixture(
@@ -189,9 +326,11 @@ public sealed class ReservationEngineTests
 
         public TestTimeProvider Time { get; }
 
-        public static Fixture Create(Action<ReservationOptions>? configure = null)
+        public static Fixture Create(
+            Action<ReservationOptions>? configure = null,
+            params IInterceptor[] interceptors)
         {
-            var factory = SqliteContextFactory.Create();
+            var factory = SqliteContextFactory.Create(interceptors);
             var options = new ReservationOptions();
             configure?.Invoke(options);
 

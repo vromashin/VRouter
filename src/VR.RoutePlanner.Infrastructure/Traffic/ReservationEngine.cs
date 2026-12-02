@@ -58,6 +58,57 @@ public sealed class ReservationEngine : IReservationEngine
 
         // Порядок вставки один для всех процессов: ресурсы по возрастанию идентификатора.
         var windows = ReservationWindows.Sort(request.Windows);
+        var options = _options.Value;
+        var attempts = options.DeadlockRetryCount > 0 ? options.DeadlockRetryCount : 1;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            var outcome = await TryReserveOnceAsync(request, windows, ct).ConfigureAwait(false);
+
+            if (outcome.Kind == ReservationAttemptKind.Reserved)
+            {
+                return ReservationResult.Reserved();
+            }
+
+            if (outcome.Kind == ReservationAttemptKind.Blocked)
+            {
+                return outcome.Result!;
+            }
+
+            // Deadlock: транзакция откачена сервером, ресурс мог освободиться. Повторяем
+            // с нарастающей паузой, а исчерпав попытки - отдаем конфликт как при 23P01.
+            if (attempt >= attempts)
+            {
+                return await BlockedByDeadlockAsync(request, windows, attempt, ct).ConfigureAwait(false);
+            }
+
+            var delay = TimeSpan.FromMilliseconds((double)options.DeadlockRetryDelayMs * attempt);
+            _logger.LogWarning(
+                "Резерв роботу {RobotId} по заказу {OrderId} прерван взаимной блокировкой, попытка {Attempt} "
+                + "из {Attempts}, повтор через {DelayMs} мс.",
+                request.RobotId,
+                request.OrderId,
+                attempt,
+                attempts,
+                delay.TotalMilliseconds);
+
+            if (delay > TimeSpan.Zero)
+            {
+                await Task.Delay(delay, _timeProvider, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Одна попытка вставки окон одной транзакцией.
+    /// </summary>
+    /// <returns>Итог попытки; <see cref="ReservationAttemptKind.Deadlocked"/> требует повтора.</returns>
+    /// <exception cref="DbUpdateException">Нарушено ограничение расписания, а владельца найти не удалось.</exception>
+    private async Task<ReservationAttempt> TryReserveOnceAsync(
+        ReservationRequest request,
+        IReadOnlyList<ReservationWindow> windows,
+        CancellationToken ct)
+    {
         var now = _timeProvider.GetUtcNow();
 
         await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
@@ -87,12 +138,25 @@ public sealed class ReservationEngine : IReservationEngine
         try
         {
             await context.SaveChangesAsync(ct).ConfigureAwait(false);
+
+            if (_options.Value.HistoryEnabled)
+            {
+                foreach (var record in records)
+                {
+                    AppendHistory(context, record, null, record.Status, ReservationReasons.Reserved, now);
+                }
+
+                await context.SaveChangesAsync(ct).ConfigureAwait(false);
+            }
+
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            return new ReservationAttempt(ReservationAttemptKind.Reserved, null);
         }
         catch (DbUpdateException exception) when (ReservationConflictDetector.IsScheduleConflict(exception))
         {
             // Транзакция уже прервана ограничением: откат и чтение владельца отдельным контекстом.
             context.ChangeTracker.Clear();
-            await transaction.RollbackAsync(ct).ConfigureAwait(false);
+            await RollbackQuietlyAsync(transaction, ct).ConfigureAwait(false);
 
             var conflict = await FindConflictAsync(request, windows, ct).ConfigureAwait(false);
             if (conflict is null)
@@ -100,38 +164,115 @@ public sealed class ReservationEngine : IReservationEngine
                 throw;
             }
 
+            LogBlocked(request, conflict);
+
+            var blocked = ReservationResult.Blocked(
+                conflict.ResourceId,
+                conflict.RobotId,
+                conflict.OrderId,
+                conflict.StartTime,
+                conflict.EndTime);
+
+            return new ReservationAttempt(ReservationAttemptKind.Blocked, blocked);
+        }
+        catch (Exception exception) when (ReservationConflictDetector.IsRetryableConflict(exception))
+        {
+            // Взаимная блокировка или сбой сериализации: сервер уже откатил транзакцию,
+            // повторяет вызывающий цикл.
+            context.ChangeTracker.Clear();
+            await RollbackQuietlyAsync(transaction, ct).ConfigureAwait(false);
+            return new ReservationAttempt(ReservationAttemptKind.Deadlocked, null);
+        }
+    }
+
+    /// <summary>
+    /// Итог отказа после исчерпания повторов: ресурс и владелец, как при нарушении ограничения.
+    /// </summary>
+    private async Task<ReservationResult> BlockedByDeadlockAsync(
+        ReservationRequest request,
+        IReadOnlyList<ReservationWindow> windows,
+        int attempts,
+        CancellationToken ct)
+    {
+        var conflict = await FindConflictAsync(request, windows, ct).ConfigureAwait(false);
+
+        if (conflict is null)
+        {
+            var first = windows[0];
+
             _logger.LogWarning(
-                "Резерв роботу {RobotId} по заказу {OrderId} заблокирован: ресурс {ResourceId} занят роботом "
-                + "{OwnerRobotId} по заказу {OwnerOrderId} с {StartTime:O} по {EndTime:O}.",
+                "Резерв роботу {RobotId} по заказу {OrderId} не выдан: взаимная блокировка повторилась "
+                + "{Attempts} раз, свободного владельца на ресурсе {ResourceId} нет.",
                 request.RobotId,
                 request.OrderId,
-                conflict.ResourceId,
-                conflict.RobotId,
-                conflict.OrderId,
-                conflict.StartTime,
-                conflict.EndTime);
+                attempts,
+                first.ResourceId);
 
             return ReservationResult.Blocked(
-                conflict.ResourceId,
-                conflict.RobotId,
-                conflict.OrderId,
-                conflict.StartTime,
-                conflict.EndTime);
+                first.ResourceId,
+                null,
+                null,
+                first.StartTime,
+                first.EndTime,
+                ReservationResult.ReasonDeadlock);
         }
 
-        if (_options.Value.HistoryEnabled)
-        {
-            foreach (var record in records)
-            {
-                AppendHistory(context, record, null, record.Status, ReservationReasons.Reserved, now);
-            }
+        LogBlocked(request, conflict);
 
-            await context.SaveChangesAsync(ct).ConfigureAwait(false);
-        }
-
-        await transaction.CommitAsync(ct).ConfigureAwait(false);
-        return ReservationResult.Reserved();
+        return ReservationResult.Blocked(
+            conflict.ResourceId,
+            conflict.RobotId,
+            conflict.OrderId,
+            conflict.StartTime,
+            conflict.EndTime,
+            ReservationResult.ReasonDeadlock);
     }
+
+    private void LogBlocked(ReservationRequest request, ReservationRecord conflict)
+    {
+        _logger.LogWarning(
+            "Резерв роботу {RobotId} по заказу {OrderId} заблокирован: ресурс {ResourceId} занят роботом "
+            + "{OwnerRobotId} по заказу {OwnerOrderId} с {StartTime:O} по {EndTime:O}.",
+            request.RobotId,
+            request.OrderId,
+            conflict.ResourceId,
+            conflict.RobotId,
+            conflict.OrderId,
+            conflict.StartTime,
+            conflict.EndTime);
+    }
+
+    private static async Task RollbackQuietlyAsync(
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction,
+        CancellationToken ct)
+    {
+        try
+        {
+            await transaction.RollbackAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // Соединение уже закрыло транзакцию после ошибки сервера: откатывать нечего.
+        }
+    }
+
+    /// <summary>Итог одной попытки резерва.</summary>
+    private enum ReservationAttemptKind
+    {
+        /// <summary>Резервы выданы.</summary>
+        Reserved,
+
+        /// <summary>Конфликт расписания: ресурс занят другим владельцем.</summary>
+        Blocked,
+
+        /// <summary>Взаимная блокировка или сбой сериализации: нужен повтор.</summary>
+        Deadlocked,
+    }
+
+    /// <summary>Результат одной попытки: код и готовый ответ для <c>Blocked</c>.</summary>
+    /// <param name="Kind">Итог попытки.</param>
+    /// <param name="Result">Ответ для <see cref="ReservationAttemptKind.Blocked"/>.</param>
+    private readonly record struct ReservationAttempt(ReservationAttemptKind Kind, ReservationResult? Result);
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(

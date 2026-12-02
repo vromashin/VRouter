@@ -111,14 +111,19 @@ public static class ReservationReasons
 /// <param name="BlockedOrderId">Заказ владельца ресурса.</param>
 /// <param name="BlockedStartTime">Начало чужого окна.</param>
 /// <param name="BlockedEndTime">Конец чужого окна.</param>
+/// <param name="Reason">Код причины отказа, если отказ пришел не по ограничению расписания.</param>
 public sealed record ReservationResult(
     bool Accepted,
     Guid? BlockedResourceId = null,
     string? BlockedRobotId = null,
     string? BlockedOrderId = null,
     DateTimeOffset? BlockedStartTime = null,
-    DateTimeOffset? BlockedEndTime = null)
+    DateTimeOffset? BlockedEndTime = null,
+    string? Reason = null)
 {
+    /// <summary>Причина отказа: повторы после <c>deadlock detected</c> исчерпаны.</summary>
+    public const string ReasonDeadlock = "deadlock";
+
     /// <summary>Резервы выданы.</summary>
     /// <returns>Успешный результат.</returns>
     public static ReservationResult Reserved() => new(true);
@@ -129,12 +134,14 @@ public sealed record ReservationResult(
     /// <param name="orderId">Заказ владельца.</param>
     /// <param name="start">Начало чужого окна.</param>
     /// <param name="end">Конец чужого окна.</param>
+    /// <param name="reason">Код причины отказа, если он известен.</param>
     /// <returns>Результат <c>Blocked</c>.</returns>
     public static ReservationResult Blocked(
         Guid resourceId,
         string? robotId,
         string? orderId,
         DateTimeOffset start,
-        DateTimeOffset end) =>
-        new(false, resourceId, robotId, orderId, start, end);
+        DateTimeOffset end,
+        string? reason = null) =>
+        new(false, resourceId, robotId, orderId, start, end, reason);
 }

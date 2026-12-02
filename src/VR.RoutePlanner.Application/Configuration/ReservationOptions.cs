@@ -27,6 +27,15 @@ public sealed class ReservationOptions
     public double SweepSeconds { get; set; } = 30;
 
     /// <summary>
+    /// Сколько раз повторять вставку окон при <c>deadlock detected</c> (<c>40P01</c>) и
+    /// <c>serialization_failure</c> (<c>40001</c>). Первая попытка входит в это число.
+    /// </summary>
+    public int DeadlockRetryCount { get; set; } = 3;
+
+    /// <summary>Базовая пауза перед повтором после deadlock, миллисекунды. Растет с номером попытки.</summary>
+    public int DeadlockRetryDelayMs { get; set; } = 50;
+
+    /// <summary>
     /// Проверяет параметры на этапе старта.
     /// </summary>
     /// <returns>Текст ошибки либо <c>null</c>, если параметры корректны.</returns>
@@ -50,6 +59,16 @@ public sealed class ReservationOptions
         if (SweepSeconds <= 0)
         {
             return $"Routing:Reservation:SweepSeconds должен быть больше нуля, значение {SweepSeconds}.";
+        }
+
+        if (DeadlockRetryCount < 1)
+        {
+            return $"Routing:Reservation:DeadlockRetryCount должен быть не меньше единицы, значение {DeadlockRetryCount}.";
+        }
+
+        if (DeadlockRetryDelayMs < 0)
+        {
+            return $"Routing:Reservation:DeadlockRetryDelayMs не может быть отрицательным, значение {DeadlockRetryDelayMs}.";
         }
 
         return null;

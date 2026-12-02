@@ -18,6 +18,8 @@ public sealed class ReservationOptionsTests
         Assert.Equal(600, options.OccupiedExpirySeconds);
         Assert.True(options.HistoryEnabled);
         Assert.Equal(30, options.SweepSeconds);
+        Assert.Equal(3, options.DeadlockRetryCount);
+        Assert.Equal(50, options.DeadlockRetryDelayMs);
         Assert.Null(options.Validate());
     }
 
@@ -51,6 +53,26 @@ public sealed class ReservationOptionsTests
         Assert.Contains(
             "SweepSeconds",
             new ReservationOptions { SweepSeconds = 0 }.Validate(),
+            StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveDeadlockRetryCount_IsRejected(int count)
+    {
+        Assert.Contains(
+            "DeadlockRetryCount",
+            new ReservationOptions { DeadlockRetryCount = count }.Validate(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NegativeDeadlockRetryDelay_IsRejected()
+    {
+        Assert.Contains(
+            "DeadlockRetryDelayMs",
+            new ReservationOptions { DeadlockRetryDelayMs = -1 }.Validate(),
             StringComparison.Ordinal);
     }
 
