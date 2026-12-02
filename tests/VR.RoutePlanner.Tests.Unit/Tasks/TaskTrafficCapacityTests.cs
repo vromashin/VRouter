@@ -69,6 +69,46 @@ public sealed class TaskTrafficCapacityTests
         Assert.Equal(1, stand.Queue.Count);
     }
 
+    /// <summary>
+    /// Очередь направления этапа 6 (шаг 4): заказ не публикуется, задача возвращается в очередь
+    /// с причиной <c>DIRECTION_QUEUE</c>, событие <c>Failed</c> не уходит, а повтор выдается
+    /// следующим проходом после освобождения ресурса.
+    /// </summary>
+    [Fact]
+    public async Task Dispatch_DirectionQueue_WaitsInQueueAndRetriesAfterRelease()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // Направленный ресурс держит встречный робот: разрешение проезда не выдано.
+        stand.Traffic.DirectionQueue["98001"] = (Guid.NewGuid(), "C-801-wa500-wa501", 1);
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-3"), cts.Token);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+
+        await WaitAsync(() => stand.Log.Warnings.Any(message =>
+            message.Contains(RobotTaskQueue.CodeDirectionQueue, StringComparison.Ordinal)));
+
+        // Задача не провалилась: заказа нет, Failed не опубликован, задача снова в очереди.
+        Assert.Empty(stand.Orders.Snapshot());
+        Assert.Empty(stand.Events.Payloads);
+        Assert.Equal(1, stand.Queue.Count);
+
+        // Ресурс освободился, пауза робота прошла: повтор выдает заказ.
+        stand.Traffic.DirectionQueue.Clear();
+        stand.Time.Now = stand.Time.Now.AddMinutes(2);
+
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+
+        Assert.Single(stand.Orders.Snapshot());
+        Assert.Equal(0, stand.Queue.Count);
+        Assert.DoesNotContain(stand.Events.Payloads, payload => payload.Contains("Failed", StringComparison.Ordinal));
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
     /// <summary>Ожидание условия в фоне: исполнение задачи идет вне цикла диспетчера.</summary>
     private static async Task WaitAsync(Func<bool> condition)
     {

@@ -54,6 +54,12 @@ public sealed class RobotTaskQueue
     /// </summary>
     public const string CodeCapacityBlocked = "CAPACITY_BLOCKED";
 
+    /// <summary>
+    /// Код возврата задачи в очередь: очередь направленного ресурса не выдала разрешение проезда
+    /// (<c>direction-queue</c>), заказ не создан. Это ожидание, а не провал задачи.
+    /// </summary>
+    public const string CodeDirectionQueue = "DIRECTION_QUEUE";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, RobotTaskQueueItem> _items = new(StringComparer.Ordinal);
     private readonly IOptions<TaskQueueOptions> _options;

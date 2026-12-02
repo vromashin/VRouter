@@ -24,6 +24,9 @@ public static class DirectionalQueueReasons
 /// <param name="BusinessPriority">Приоритет задачи WMS: меньшее число важнее.</param>
 /// <param name="IsHighestPriority">Признак <c>isHighestPriority</c> из задачи WMS.</param>
 /// <param name="TaskCreatedAt">Момент создания задачи: возраст дает <c>P_deadline</c>.</param>
+/// <param name="TaskKey">
+/// Ключ задачи в очереди задач; по нему отмена снимает робота из очереди направления.
+/// </param>
 public sealed record DirectionalQueueRequest(
     Guid ResourceId,
     string RobotId,
@@ -31,7 +34,8 @@ public sealed record DirectionalQueueRequest(
     RobotTaskSource Source = RobotTaskSource.Operator,
     int BusinessPriority = 0,
     bool IsHighestPriority = false,
-    DateTimeOffset? TaskCreatedAt = null);
+    DateTimeOffset? TaskCreatedAt = null,
+    string? TaskKey = null);
 
 /// <summary>
 /// Решение очереди: разрешение проезда либо место в очереди своего направления.
@@ -121,6 +125,14 @@ public interface IDirectionalQueue
     /// <param name="robotId">Серийный номер робота.</param>
     /// <returns>Сколько записей снято: ожидание и выданные разрешения.</returns>
     int Leave(string robotId);
+
+    /// <summary>
+    /// Снимает ожидание задачи со всех очередей направления: отмена задачи, которая еще не
+    /// получила разрешение проезда. Выданные разрешения не трогаются.
+    /// </summary>
+    /// <param name="taskKey">Ключ задачи в очереди задач.</param>
+    /// <returns>Сколько записей ожидания снято.</returns>
+    int DropTask(string taskKey);
 
     /// <summary>
     /// Снимок очередей для журнала и телеметрии.

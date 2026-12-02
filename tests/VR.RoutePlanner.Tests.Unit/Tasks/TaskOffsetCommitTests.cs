@@ -283,6 +283,7 @@ public sealed class TaskOffsetCommitTests
         stand.Service,
         stand.Agvs,
         stand.Events,
+        TestDirectionalQueues.Empty(),
         stand.Time,
         new RecordingLogger<TaskCancellationWorker>());
 

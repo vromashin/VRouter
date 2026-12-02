@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Infrastructure.Legacy;
 
@@ -29,6 +30,7 @@ public sealed class TaskCancellationWorker : BackgroundService
     private readonly RobotOrderService _orders;
     private readonly ILegacyAgvRepository _agvs;
     private readonly ITaskEventPublisher _events;
+    private readonly IDirectionalQueue _directions;
     private readonly TimeProvider _time;
     private readonly ILogger<TaskCancellationWorker> _logger;
 
@@ -45,6 +47,10 @@ public sealed class TaskCancellationWorker : BackgroundService
     /// <param name="orders">Заказы роботам: отправка <c>cancelOrder</c> существующим путем.</param>
     /// <param name="agvs">Чтение роботов из legacy-таблицы <c>Agvs</c>: идентификатор для события.</param>
     /// <param name="events">Публикация события <c>Cancelled</c> в топик событий задач.</param>
+    /// <param name="directions">
+    /// Очередь направлений этапа 6: отмена снимает ожидание задачи, иначе снятая задача
+    /// продолжала бы держать направление за роботом, который за ней не поедет.
+    /// </param>
     /// <param name="time">Источник времени: ожидание снятой задачи в журнале.</param>
     /// <param name="logger">Журнал.</param>
     public TaskCancellationWorker(
@@ -55,6 +61,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         RobotOrderService orders,
         ILegacyAgvRepository agvs,
         ITaskEventPublisher events,
+        IDirectionalQueue directions,
         TimeProvider time,
         ILogger<TaskCancellationWorker> logger)
     {
@@ -65,6 +72,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         ArgumentNullException.ThrowIfNull(orders);
         ArgumentNullException.ThrowIfNull(agvs);
         ArgumentNullException.ThrowIfNull(events);
+        ArgumentNullException.ThrowIfNull(directions);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
 
@@ -75,6 +83,7 @@ public sealed class TaskCancellationWorker : BackgroundService
         _orders = orders;
         _agvs = agvs;
         _events = events;
+        _directions = directions;
         _time = time;
         _logger = logger;
     }
@@ -243,6 +252,19 @@ public sealed class TaskCancellationWorker : BackgroundService
         if (removed is not null)
         {
             var wait = (_time.GetUtcNow() - removed.EnqueuedAt).TotalSeconds;
+
+            // Задача стояла в очереди направления этапа 6 (причина DIRECTION_QUEUE): ее ожидание
+            // снимается вместе с задачей, иначе направление держалось бы за роботом, который
+            // за этой задачей уже не поедет.
+            var dropped = _directions.DropTask(removed.Key);
+            if (dropped > 0)
+            {
+                _logger.LogInformation(
+                    "Задача {TaskId}: снята из очереди направления, записей {Count}",
+                    message.TaskId,
+                    dropped);
+            }
+
             _logger.LogWarning(
                 "Задача {TaskId}: снята с очереди по отмене WMS, ожидание {Wait:F1} с, заказ не создается",
                 message.TaskId,

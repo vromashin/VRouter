@@ -19,12 +19,17 @@ public interface ITrafficCoordinator
     /// Времена ресурсов посчитанного маршрута (<see cref="SegmentRoutePlanner"/>): окна резервов
     /// берутся по ним, а не одним интервалом на весь горизонт. <c>null</c> - прежний путь.
     /// </param>
+    /// <param name="priority">
+    /// Приоритет задачи для очереди направленного ресурса: источник, бизнес-приоритет и
+    /// <c>isHighestPriority</c>. <c>null</c> - источник определяется по префиксу <c>OrderId</c>.
+    /// </param>
     /// <returns>Принятый итог либо отказ с причиной.</returns>
     Task<TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct,
-        RouteTimeline? timeline = null);
+        RouteTimeline? timeline = null,
+        TrafficTaskPriority? priority = null);
 
     /// <summary>
     /// Продлевает горизонт по новому <c>state</c>: пройденное уходит в грейс, недостающее

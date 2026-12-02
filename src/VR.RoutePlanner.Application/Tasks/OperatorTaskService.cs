@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Robots;
 
 namespace VR.RoutePlanner.Application.Tasks;
@@ -248,6 +249,19 @@ public sealed class OperatorTaskService
         {
             // Заказ успел появиться между проверкой и вызовом: запрос уходит в очередь.
             return Enqueue(request, exception.Message);
+        }
+        catch (OrderRejectedException exception) when (
+            string.Equals(exception.Reason, TrafficReservationResult.ReasonDirectionQueue, StringComparison.Ordinal))
+        {
+            // Очередь направления этапа 6 не выдала разрешение проезда: это внутренняя причина
+            // ожидания, а не ошибка запроса. Запрос встает в очередь задач и повторяется,
+            // когда робот получит разрешение.
+            _logger.LogInformation(
+                "Операторский запрос {Kind} робота {Serial}: ждет разрешения направления ({Message}), в очереди",
+                request.Kind,
+                request.SerialNumber,
+                exception.Message);
+            return Enqueue(request, "робот ждёт разрешения направления проезда");
         }
     }
 

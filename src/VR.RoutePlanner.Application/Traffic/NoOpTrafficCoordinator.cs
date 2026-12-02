@@ -16,7 +16,8 @@ public sealed class NoOpTrafficCoordinator : ITrafficCoordinator
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct,
-        RouteTimeline? timeline = null) =>
+        RouteTimeline? timeline = null,
+        TrafficTaskPriority? priority = null) =>
         Task.FromResult(TrafficReservationResult.Accept());
 
     /// <inheritdoc />

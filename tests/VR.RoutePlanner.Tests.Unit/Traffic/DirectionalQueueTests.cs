@@ -212,6 +212,129 @@ public sealed class DirectionalQueueTests
         Assert.True(passed.Accepted);
     }
 
+    [Fact]
+    public void BusinessPriority_HigherTaskPassesFirst()
+    {
+        var queue = CreateQueue();
+
+        // Ресурс держит встречное направление: обе задачи WMS ждут, порядок задает P_business.
+        Assert.True(queue.Acquire(Request("98000", Against), Start).Granted);
+        Assert.True(queue.Confirm("98000", Resource, Start));
+
+        var lowRequest = Request("98001", Along, RobotTaskSource.Wms, businessPriority: -10);
+        var highRequest = Request("98002", Along, RobotTaskSource.Wms, businessPriority: -80);
+
+        Assert.False(queue.Acquire(lowRequest, Start).Granted);
+        var high = queue.Acquire(highRequest, Start);
+
+        Assert.False(high.Granted);
+        Assert.Equal(1, high.Position);
+
+        // Повторный запрос показывает место с учетом обеих задач: низкий приоритет позади.
+        Assert.Equal(2, queue.Acquire(lowRequest, Start).Position);
+
+        queue.Leave("98000");
+
+        Assert.False(queue.Acquire(lowRequest, Start.AddSeconds(1)).Granted);
+        Assert.True(queue.Acquire(highRequest, Start.AddSeconds(1)).Granted);
+    }
+
+    [Fact]
+    public void HighestPriorityFlag_PassesAheadOfHigherBusinessPriority()
+    {
+        var queue = CreateQueue();
+
+        Assert.True(queue.Acquire(Request("98000", Against), Start).Granted);
+        Assert.True(queue.Confirm("98000", Resource, Start));
+
+        // isHighestPriority выводит задачу на верх шкалы P_business: она идет раньше задачи
+        // с более высоким числовым приоритетом, но без признака высшего.
+        var flaggedRequest = Request("98001", Along, RobotTaskSource.Wms, businessPriority: -10, isHighestPriority: true);
+        var plainRequest = Request("98002", Along, RobotTaskSource.Wms, businessPriority: -90);
+
+        Assert.False(queue.Acquire(plainRequest, Start).Granted);
+        var flagged = queue.Acquire(flaggedRequest, Start);
+
+        Assert.Equal(1, flagged.Position);
+
+        // Переспрос обеих задач при равных условиях: без признака высшего запрос позади.
+        Assert.Equal(2, queue.Acquire(plainRequest, Start).Position);
+
+        queue.Leave("98000");
+
+        Assert.False(queue.Acquire(plainRequest, Start.AddSeconds(1)).Granted);
+        Assert.True(queue.Acquire(flaggedRequest, Start.AddSeconds(1)).Granted);
+    }
+
+    [Fact]
+    public void AgedWmsTask_BeatsOperatorRequestThatCameLater()
+    {
+        var queue = CreateQueue();
+
+        Assert.True(queue.Acquire(Request("98000", Against), Start).Granted);
+        Assert.True(queue.Confirm("98000", Resource, Start));
+
+        // Задача WMS с приоритетом 9 ждала с момента создания: возраст дает P_deadline,
+        // поэтому операторский запрос, пришедший позже, встает за ней.
+        var wmsRequest = Request(
+            "98001",
+            Along,
+            RobotTaskSource.Wms,
+            businessPriority: 9,
+            taskCreatedAt: Start.AddSeconds(-120));
+        var opRequest = Request("98002", Along, RobotTaskSource.Operator);
+
+        Assert.False(queue.Acquire(wmsRequest, Start).Granted);
+
+        var op = queue.Acquire(opRequest, Start.AddSeconds(5));
+
+        Assert.Equal(2, op.Position);
+        Assert.Equal(1, queue.Acquire(wmsRequest, Start.AddSeconds(5)).Position);
+
+        queue.Leave("98000");
+
+        Assert.False(queue.Acquire(opRequest, Start.AddSeconds(6)).Granted);
+        Assert.True(queue.Acquire(wmsRequest, Start.AddSeconds(6)).Granted);
+    }
+
+    [Fact]
+    public async Task Coordinator_TakesSourceAndPriorityFromCallerNotOrderPrefix()
+    {
+        var map = DirectionalMap();
+        var time = new TestTimeProvider(Start);
+        var (coordinator, _) = CreateCoordinator(map, time);
+
+        Assert.True((await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98001", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None)).Accepted);
+
+        // У заказа робота префикса TSK: нет, но вызывающий передал приоритет задачи WMS явно:
+        // база WMS (0) берется из приоритета, а не угадывается по идентификатору заказа.
+        var wms = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98002", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None,
+            null,
+            TrafficTaskPriority.Wms(9, isHighestPriority: false, Start.AddSeconds(-120), "wms:T-1"));
+
+        time.Now = Start.AddSeconds(5);
+
+        var op = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98003", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None,
+            null,
+            TrafficTaskPriority.Operator());
+
+        Assert.Equal(TrafficReservationResult.ReasonDirectionQueue, wms.ReasonCode);
+        Assert.Equal(TrafficReservationResult.ReasonDirectionQueue, op.ReasonCode);
+
+        // Задача WMS ждет с момента создания: ее место впереди операторского запроса.
+        Assert.Equal(1, wms.QueuePosition);
+        Assert.Equal(2, op.QueuePosition);
+    }
+
     private static DirectionalQueue CreateQueue(double maxWaitSeconds = 120)
     {
         var options = TrafficFixtures.Options();
@@ -223,8 +346,20 @@ public sealed class DirectionalQueueTests
     private static DirectionalQueueRequest Request(
         string robotId,
         short direction,
-        RobotTaskSource source = RobotTaskSource.Operator) =>
-        new(Resource, robotId, direction, source);
+        RobotTaskSource source = RobotTaskSource.Operator,
+        int businessPriority = 0,
+        bool isHighestPriority = false,
+        DateTimeOffset? taskCreatedAt = null,
+        string? taskKey = null) =>
+        new(
+            Resource,
+            robotId,
+            direction,
+            source,
+            businessPriority,
+            isHighestPriority,
+            taskCreatedAt,
+            taskKey);
 
     /// <summary>
     /// Карта с направленными ребрами: ось ребра 90 градусов, перегон вперед, вид <c>DIRECTIONAL</c>.
@@ -251,7 +386,8 @@ public sealed class DirectionalQueueTests
     }
 
     private static (TrafficCoordinator Coordinator, FakeReservationEngine Engine) CreateCoordinator(
-        ITrafficResourceMap map)
+        ITrafficResourceMap map,
+        TimeProvider? time = null)
     {
         var options = new FixedOptions<RoutePlannerOptions>(TrafficFixtures.Options());
         var engine = new FakeReservationEngine();
@@ -263,7 +399,7 @@ public sealed class DirectionalQueueTests
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(new SegmentOptions()),
             new SegmentTimelineCache(),
-            new TestTimeProvider(Start),
+            time ?? new TestTimeProvider(Start),
             NullLogger<TrafficCoordinator>.Instance);
 
         return (coordinator, engine);

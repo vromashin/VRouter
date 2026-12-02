@@ -1,7 +1,10 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Tasks;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Robots;
+using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Kafka;
 using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
@@ -143,9 +146,41 @@ public sealed class TaskCancellationWorkerTests
         Assert.Empty(stand.Events.Payloads);
     }
 
+    [Fact]
+    public async Task Cancel_TaskWaitingInDirectionQueue_RemovesDirectionQueueEntry()
+    {
+        var stand = new WorkerStand();
+        var directions = new DirectionalQueue(new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()));
+        var worker = CreateWorker(stand, out _, directions);
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-DIR"), Ct);
+
+        // Задача ждала разрешения проезда: робот стоит в очереди направления по ключу задачи.
+        var acquired = directions.Acquire(
+            new DirectionalQueueRequest(
+                Guid.NewGuid(),
+                OrderTestData.Serial,
+                ReservationDirections.AlongAxis,
+                RobotTaskSource.Wms,
+                TaskKey: RobotTaskQueueItem.WmsKey("T-DIR")),
+            stand.Time.Now);
+
+        Assert.True(acquired.Granted);
+        Assert.NotEmpty(directions.Snapshot(stand.Time.Now).Resources);
+
+        await worker.HandleEventAsync(Event("T-DIR", "Cancelled"), Ct);
+
+        // Задача снята и с очереди задач, и с очереди направления: направление за роботом,
+        // который за этой задачей не поедет, не держится.
+        Assert.Equal(0, stand.Queue.Count);
+        Assert.Empty(directions.Snapshot(stand.Time.Now).Resources);
+        Assert.Empty(stand.Events.Payloads);
+    }
+
     private static TaskCancellationWorker CreateWorker(
         WorkerStand stand,
-        out RecordingLogger<TaskCancellationWorker> log)
+        out RecordingLogger<TaskCancellationWorker> log,
+        DirectionalQueue? directions = null)
     {
         log = new RecordingLogger<TaskCancellationWorker>();
         return new TaskCancellationWorker(
@@ -156,6 +191,7 @@ public sealed class TaskCancellationWorkerTests
             stand.Service,
             stand.Agvs,
             stand.Events,
+            directions ?? new DirectionalQueue(new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options())),
             stand.Time,
             log);
     }

@@ -371,14 +371,34 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
     public Dictionary<string, (Guid ResourceId, string Owner, string ResourceCode)> Blocked { get; } =
         new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Роботы, которым очередь направления не выдает разрешение (этап 6, шаг 4):
+    /// серийный номер → ресурс, код ресурса и место в очереди.
+    /// </summary>
+    public Dictionary<string, (Guid ResourceId, string ResourceCode, int Position)> DirectionQueue { get; } =
+        new(StringComparer.Ordinal);
+
+    /// <summary>Приоритеты задач, переданные при выдаче заказа (этап 6, шаг 4).</summary>
+    public List<Application.Traffic.TrafficTaskPriority?> Priorities { get; } = [];
+
     public Task<Application.Traffic.TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct,
-        Application.Traffic.RouteTimeline? timeline = null)
+        Application.Traffic.RouteTimeline? timeline = null,
+        Application.Traffic.TrafficTaskPriority? priority = null)
     {
         Reservations.Add((snapshot.SerialNumber, planJson));
         Timelines.Add(timeline);
+        Priorities.Add(priority);
+
+        if (DirectionQueue.TryGetValue(snapshot.SerialNumber, out var waiting))
+        {
+            return Task.FromResult(Application.Traffic.TrafficReservationResult.DirectionQueue(
+                waiting.ResourceId,
+                waiting.ResourceCode,
+                waiting.Position));
+        }
 
         if (Blocked.TryGetValue(snapshot.SerialNumber, out var blocked))
         {

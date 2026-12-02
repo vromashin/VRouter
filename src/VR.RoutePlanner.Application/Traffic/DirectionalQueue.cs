@@ -117,6 +117,35 @@ public sealed class DirectionalQueue : IDirectionalQueue
     }
 
     /// <inheritdoc />
+    public int DropTask(string taskKey)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(taskKey);
+
+        lock (_sync)
+        {
+            var removed = 0;
+            var empty = new List<Guid>();
+
+            foreach (var (resourceId, state) in _resources)
+            {
+                removed += state.DropTask(taskKey);
+
+                if (state.Holders.Count == 0 && state.Waiting.Count == 0)
+                {
+                    empty.Add(resourceId);
+                }
+            }
+
+            foreach (var resourceId in empty)
+            {
+                _resources.Remove(resourceId);
+            }
+
+            return removed;
+        }
+    }
+
+    /// <inheritdoc />
     public int Leave(string robotId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
@@ -354,6 +383,15 @@ public sealed class DirectionalQueue : IDirectionalQueue
 
             return added;
         }
+
+        /// <summary>
+        /// Снимает ожидание задачи со всех ресурсов: отмена задачи, не получившей разрешения.
+        /// </summary>
+        /// <param name="taskKey">Ключ задачи в очереди задач.</param>
+        /// <returns>Сколько записей ожидания снято.</returns>
+        public int DropTask(string taskKey) =>
+            Waiting.RemoveAll(entry =>
+                string.Equals(entry.Request.TaskKey, taskKey, StringComparison.Ordinal));
 
         /// <summary>Снимает робота из ожидания.</summary>
         /// <param name="robotId">Серийный номер робота.</param>

@@ -82,7 +82,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct,
-        RouteTimeline? timeline = null)
+        RouteTimeline? timeline = null,
+        TrafficTaskPriority? priority = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -102,7 +103,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         // Направленные ресурсы проходят арбитраж очереди до резерва: пока разрешение не выдано,
         // окна в движок не уходят и робот получает отказ с местом в очереди направления.
         var directional = DirectionalWindows(windows);
-        var directionRefusal = AskDirectionQueue(snapshot, value.Horizon, directional, now);
+        var directionRefusal = AskDirectionQueue(snapshot, value.Horizon, directional, now, priority);
         if (directionRefusal is not null)
         {
             return directionRefusal;
@@ -287,24 +288,39 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="horizon">Горизонт ресурсов: коды ресурсов для журнала и отказа.</param>
     /// <param name="directional">Окна направленных ресурсов.</param>
     /// <param name="now">Текущий момент: время постановки в очередь и приоритет.</param>
+    /// <param name="priority">
+    /// Приоритет задачи от вызывающего: источник, бизнес-приоритет, <c>isHighestPriority</c>
+    /// и ключ задачи. <c>null</c> - источник определяется по префиксу <c>OrderId</c>.
+    /// </param>
     /// <returns>Отказ <c>direction-queue</c> с местом в очереди либо <c>null</c>, если проезд разрешен.</returns>
     private TrafficReservationResult? AskDirectionQueue(
         RobotSnapshot snapshot,
         TrafficHorizon horizon,
         IReadOnlyList<(ReservationWindow Window, short Direction)> directional,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        TrafficTaskPriority? priority)
     {
         if (directional.Count == 0)
         {
             return null;
         }
 
-        var source = SourceOf(OrderId(snapshot));
+        // Источник, бизнес-приоритет и isHighestPriority приходят от источника задачи явно:
+        // префикс OrderId остается только запасным путем для вызовов без приоритета.
+        var source = priority?.Source ?? SourceOf(OrderId(snapshot));
 
         foreach (var (window, direction) in directional)
         {
             var decision = _queue.Acquire(
-                new DirectionalQueueRequest(window.ResourceId, snapshot.SerialNumber, direction, source),
+                new DirectionalQueueRequest(
+                    window.ResourceId,
+                    snapshot.SerialNumber,
+                    direction,
+                    source,
+                    priority?.BusinessPriority ?? 0,
+                    priority?.IsHighestPriority ?? false,
+                    priority?.CreatedAt,
+                    priority?.TaskKey),
                 now);
 
             if (decision.Granted)
@@ -316,11 +332,13 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
             _logger.LogInformation(
                 "Робот {Serial}: разрешение по направленному ресурсу {Resource} не выдано, направление {Direction}, "
-                + "позиция в очереди {Position}",
+                + "позиция в очереди {Position}, источник {Source}, высший приоритет {Highest}",
                 snapshot.SerialNumber,
                 code,
                 direction,
-                decision.Position);
+                decision.Position,
+                source,
+                priority?.IsHighestPriority ?? false);
 
             return TrafficReservationResult.DirectionQueue(window.ResourceId, code, decision.Position);
         }
@@ -329,7 +347,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     }
 
     /// <summary>
-    /// Источник задачи для базы приоритета: задача WMS приходит с префиксом <c>TSK:</c>,
+    /// Запасной источник задачи для базы приоритета, если вызывающий не передал
+    /// <see cref="TrafficTaskPriority"/>: задача WMS приходит с префиксом <c>TSK:</c>,
     /// остальные заказы считаются операторскими.
     /// </summary>
     /// <param name="orderId">Идентификатор заказа.</param>

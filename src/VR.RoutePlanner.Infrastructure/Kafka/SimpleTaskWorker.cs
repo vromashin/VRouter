@@ -1515,6 +1515,22 @@ public sealed class SimpleTaskWorker : BackgroundService
                 serialNumber);
         }
         catch (OrderRejectedException exception) when (
+            string.Equals(exception.Reason, TrafficReservationResult.ReasonDirectionQueue, StringComparison.Ordinal))
+        {
+            // Очередь направления этапа 6 не выдала разрешение проезда: заказ не создан, Failed
+            // не публикуется. Задача возвращается в очередь с причиной DIRECTION_QUEUE, робот
+            // освобождается, повтор идет следующим проходом после освобождения ресурса.
+            logger.LogWarning(
+                "Задача {TaskId}: робот {Serial} ждет разрешения направления, заказ не создан ({Message}), "
+                + "задача возвращена в очередь",
+                task.TaskId,
+                serialNumber,
+                exception.Message);
+
+            RequeueBlocked(task, serialNumber, enqueuedAt, RobotTaskQueue.CodeDirectionQueue);
+            return;
+        }
+        catch (OrderRejectedException exception) when (
             string.Equals(exception.Reason, TrafficReservationResult.ReasonBlocked, StringComparison.Ordinal))
         {
             // Конфликт резерва (этап 3): заказ этому роботу не выдан, следующий кандидат
@@ -1884,23 +1900,36 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="task">Задача WMS.</param>
     /// <param name="serialNumber">Робот, которому коридор занят.</param>
     /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
-    private void RequeueCapacityBlocked(WmsTask task, string serialNumber, DateTimeOffset? enqueuedAt)
+    private void RequeueCapacityBlocked(WmsTask task, string serialNumber, DateTimeOffset? enqueuedAt) =>
+        RequeueBlocked(task, serialNumber, enqueuedAt, RobotTaskQueue.CodeCapacityBlocked);
+
+    /// <summary>
+    /// Возврат задачи в очередь по отказу трафика с паузой робота: конфликт резерва
+    /// (<see cref="RobotTaskQueue.CodeCapacityBlocked"/>) либо ожидание очереди направления
+    /// (<see cref="RobotTaskQueue.CodeDirectionQueue"/>). Пауза растет удвоением от
+    /// <c>Routing:Charging:RetryDelaySeconds</c>, ожидание задачи не обнуляется.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Робот, которому трафик не выдал проезд.</param>
+    /// <param name="enqueuedAt">Прежний момент постановки в очередь: ожидание не обнуляется.</param>
+    /// <param name="reason">Причина возврата: <c>CAPACITY_BLOCKED</c> либо <c>DIRECTION_QUEUE</c>.</param>
+    private void RequeueBlocked(WmsTask task, string serialNumber, DateTimeOffset? enqueuedAt, string reason)
     {
         var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
         var delay = AcceptanceRetryDelay(attempts);
         _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
 
-        var requeued = Requeue(task, enqueuedAt, RobotTaskQueue.CodeCapacityBlocked);
+        var requeued = Requeue(task, enqueuedAt, reason);
 
         logger.LogWarning(
-            "Задача {TaskId}: свободных кандидатов нет, робот {Serial}, попытка {Attempt}, пауза {Delay:F0} с, "
+            "Задача {TaskId}: проезд не выдан, робот {Serial}, попытка {Attempt}, пауза {Delay:F0} с, "
             + "задача возвращена в очередь ({Queued}), причина {Reason}",
             task.TaskId,
             serialNumber,
             attempts,
             delay.TotalSeconds,
             requeued.Queued,
-            RobotTaskQueue.CodeCapacityBlocked);
+            reason);
     }
 
     /// <summary>
@@ -2005,7 +2034,12 @@ public sealed class SimpleTaskWorker : BackgroundService
                         finalTarget,
                         targetAction,
                         ct,
-                        orderIdOverride: taskOrderId)
+                        orderIdOverride: taskOrderId,
+                        priority: TrafficTaskPriority.Wms(
+                            task.Priority,
+                            task.IsHighestPriority,
+                            task.CreatedAt == DateTimeOffset.MinValue ? null : task.CreatedAt,
+                            RobotTaskQueueItem.WmsKey(task.TaskId)))
                     .ConfigureAwait(false);
             }
             else

@@ -214,7 +214,8 @@ public sealed class RobotOrderService
             hasLoad,
             targetNodeId,
             hasLoad ? "drop" : "pick",
-            ct);
+            ct,
+            priority: TrafficTaskPriority.Operator());
 
     /// <summary>
     /// Создает и публикует заказ на всю задачу: первое сообщение (<c>orderUpdateId = 0</c>) ведет
@@ -246,6 +247,10 @@ public sealed class RobotOrderService
     /// задачам WMS, где <c>orderId</c> детерминирован (<c>TSK:&lt;taskId&gt;</c>, О-7). Счётчик
     /// номеров при этом не занимается.
     /// </param>
+    /// <param name="priority">
+    /// Приоритет задачи для очереди направления этапа 6: источник, бизнес-приоритет и
+    /// <c>isHighestPriority</c>. <c>null</c> - источник определяется по префиксу <c>OrderId</c>.
+    /// </param>
     /// <returns>Созданный заказ.</returns>
     /// <exception cref="OrderInProgressException">У робота уже есть незавершенный заказ.</exception>
     /// <exception cref="OrderRejectedException">Заказ не создан: карта, узел или маршрут недоступны.</exception>
@@ -260,7 +265,8 @@ public sealed class RobotOrderService
         string? targetNodeActionType = null,
         string? targetNodeActionBlockingType = null,
         IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
-        string? orderIdOverride = null)
+        string? orderIdOverride = null,
+        TrafficTaskPriority? priority = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mapId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
@@ -480,8 +486,26 @@ public sealed class RobotOrderService
                 TrafficSnapshot(serialNumber, mapId, snapshot, now, orderId),
                 segmentPlanSplit is null ? planJson : orderJson,
                 ct,
-                segmentPlan.Timeline)
+                segmentPlan.Timeline,
+                priority)
             .ConfigureAwait(false);
+
+        // Очередь направления этапа 6 не выдала разрешение проезда: это ожидание, а не отказ
+        // заказа. Заказ не публикуется, диспетчер возвращает задачу в очередь с причиной
+        // DIRECTION_QUEUE: робот освобождается и повторяет попытку следующим проходом.
+        if (!traffic.Accepted && traffic.ReasonCode == TrafficReservationResult.ReasonDirectionQueue)
+        {
+            _logger.LogWarning(
+                "Заказ {OrderId} робота {Serial}: разрешение направления не выдано, ресурс {Resource}, позиция в очереди {Position}",
+                orderId,
+                serialNumber,
+                traffic.BlockedResourceCode,
+                traffic.QueuePosition);
+
+            throw new OrderRejectedException(
+                TrafficReservationResult.ReasonDirectionQueue,
+                $"Очередь направления: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.");
+        }
 
         if (!traffic.Accepted && traffic.ReasonCode == TrafficReservationResult.ReasonBlocked)
         {

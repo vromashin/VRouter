@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Graph;
+using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Graph;
 using VR.RoutePlanner.Domain.Robots;
 
@@ -388,7 +389,8 @@ public sealed class RobotRelocationService
                     ct,
                     targetNodeActionType: isCharging ? ChargingNodeAction.ActionType : null,
                     targetNodeActionBlockingType: isCharging ? ChargingNodeAction.BlockingType : null,
-                    targetNodeActionParameters: parameters)
+                    targetNodeActionParameters: parameters,
+                    priority: TrafficTaskPriority.Auto())
                 .ConfigureAwait(false);
 
             _reservations[target.NodeId] = new NodeReservation(snapshot.SerialNumber, _time.GetUtcNow());

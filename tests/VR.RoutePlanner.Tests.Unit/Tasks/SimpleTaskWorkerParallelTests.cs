@@ -187,6 +187,7 @@ public sealed class SimpleTaskWorkerParallelTests
             stand.Service,
             stand.Agvs,
             stand.Events,
+            TestDirectionalQueues.Empty(),
             stand.Time,
             new RecordingLogger<TaskCancellationWorker>());
 
