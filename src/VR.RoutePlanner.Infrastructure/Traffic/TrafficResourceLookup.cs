@@ -138,6 +138,13 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
             edgeById.TryAdd(edge.Id, edge);
         }
 
+        // Код узла по его Guid: в плане заказа ребро приходит с кодом узла входа (wa104),
+        // а WarehouseEdge хранит только Guid. Без этого сопоставления направление
+        // перегона определить нельзя.
+        var nodeCodeById = graph.Nodes.Values
+            .GroupBy(node => node.Id)
+            .ToDictionary(group => group.Key, group => group.First().NodeId);
+
         var edges = new Dictionary<string, List<EdgeLink>>(StringComparer.Ordinal);
         foreach (var link in edgeLinks)
         {
@@ -164,11 +171,11 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 edges[edge.EdgeId] = list;
             }
 
-            AddLink(list, edge, resource, stored, kind, link.AxisDirection);
+            AddLink(list, edge, resource, stored, kind, link.AxisDirection, nodeCodeById);
 
             if (stored == RouteEdgeDirection.Forward && edge.Bidirectional)
             {
-                AddLink(list, edge, resource, RouteEdgeDirection.Backward, kind, link.AxisDirection);
+                AddLink(list, edge, resource, RouteEdgeDirection.Backward, kind, link.AxisDirection, nodeCodeById);
             }
         }
 
@@ -185,12 +192,15 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
         TrafficResourceRef resource,
         RouteEdgeDirection direction,
         TrafficResourceKind kind,
-        double? axisDirection)
+        double? axisDirection,
+        IReadOnlyDictionary<Guid, string> nodeCodeById)
     {
         if (list.Exists(existing => existing.Resource.Direction == direction))
         {
             return;
         }
+
+        var fromCode = nodeCodeById.TryGetValue(edge.FromNodeId, out var code) ? code : null;
 
         list.Add(new EdgeLink(
             new TrafficEdgeResource(
@@ -201,12 +211,13 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 direction,
                 kind,
                 axisDirection),
-            edge));
+            edge,
+            fromCode));
     }
 
     private sealed record CachedMap(string GraphVersion, ITrafficResourceMap Map);
 
-    private sealed record EdgeLink(TrafficEdgeResource Resource, WarehouseEdge Edge);
+    private sealed record EdgeLink(TrafficEdgeResource Resource, WarehouseEdge Edge, string? FromNodeCode);
 
     private sealed class TrafficResourceMap(
         Guid mapVersionId,
@@ -233,16 +244,13 @@ public sealed class TrafficResourceLookup : ITrafficResourceLookup
                 return links[0].Resource;
             }
 
-            // Двустороннее ребро лежит в ресурсе обоими направлениями: направление проезда
-            // задает узел входа плана относительно хранения ребра.
-            var forward = string.Equals(
-                links[0].Edge.FromNodeId.ToString(),
-                startNodeId,
-                StringComparison.OrdinalIgnoreCase);
+            // Направление перегона задает узел входа плана. Сравнивать нужно с кодом узла
+            // (wa104), а не с Guid: сравнение с Guid всегда ложно, и тогда оба встречных
+            // перегона получают Backward, из-за чего встреча не различается.
+            var forward = links.Find(link =>
+                string.Equals(link.FromNodeCode, startNodeId, StringComparison.OrdinalIgnoreCase));
 
-            var direction = forward ? RouteEdgeDirection.Forward : RouteEdgeDirection.Backward;
-            return links.FirstOrDefault(link => link.Resource.Direction == direction)?.Resource
-                ?? links[0].Resource;
+            return forward is not null ? forward.Resource : links[0].Resource;
         }
     }
 }

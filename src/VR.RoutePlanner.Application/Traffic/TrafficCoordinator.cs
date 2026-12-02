@@ -128,6 +128,26 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             value.Horizon.Entries.Count,
             timeline?.Entries.Count ?? 0);
 
+        // Диагностика направлений: для каждого рёберного окна показать направление перегона,
+        // ось ресурса и вычисленное направление резерва.
+        foreach (var entry in value.Horizon.Entries.Where(item => item.Kind != TrafficResourceKind.EXCLUSIVE))
+        {
+            var window = windows.FirstOrDefault(item => item.ResourceId == entry.ResourceId);
+            if (window is null)
+            {
+                continue;
+            }
+
+            _logger.LogInformation(
+                "Робот {Serial}: ребро {Resource} вид {Kind} перегон {Leg} ось {Axis} направление резерва {Direction}",
+                snapshot.SerialNumber,
+                entry.ResourceCode,
+                entry.Kind,
+                entry.Direction?.ToString() ?? "нет",
+                entry.AxisDirection?.ToString("F2") ?? "нет",
+                window.Direction?.ToString() ?? "нет");
+        }
+
         var result = await _engine.TryReserveAsync(request, ct).ConfigureAwait(false);
         if (!result.Accepted)
         {
