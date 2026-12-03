@@ -137,6 +137,7 @@ public static class ServiceCollectionExtensions
         // Реестр ожиданий трафика: память процесса Workers. По нему детектор блокировок строит
         // граф «кто кого ждет» и находит взаимные ожидания живых роботов.
         services.TryAddSingleton<ITrafficWaitRegistry, TrafficWaitRegistry>();
+        services.TryAddSingleton<TrafficMetrics>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
 
         // Этап 4: безопасные интервалы. Параметры Routing:Segments уже внутри RoutePlannerOptions,

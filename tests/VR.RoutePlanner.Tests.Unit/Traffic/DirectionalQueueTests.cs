@@ -396,6 +396,7 @@ public sealed class DirectionalQueueTests
             engine,
             new DirectionalQueue(options),
             new TrafficWaitRegistry(),
+            new TrafficMetrics(),
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(new SegmentOptions()),

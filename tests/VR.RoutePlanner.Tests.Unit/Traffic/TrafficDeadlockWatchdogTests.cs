@@ -50,6 +50,41 @@ public sealed class TrafficDeadlockWatchdogTests
     }
 
     [Fact]
+    public async Task Check_CycleWhereOneRobotHasWmsTaskInternalYieldsFirst()
+    {
+        var (watchdog, engine, waits, time) = Create();
+        await ArrangeCycleAsync(engine, waits, time);
+
+        // 98001 выполняет задачу WMS, 98002 возвращается на парковку внутренним заказом.
+        // Несмотря на то что 98001 встал в ожидание позже, уступает внутренний заказ 98002.
+        engine.Orders[First] = "TSK:ABCDEF";
+        engine.Orders[Second] = "ORD_00330";
+        time.Now = Start.AddSeconds(5);
+        await watchdog.CheckAsync(CancellationToken.None);
+        time.Now = Start.AddSeconds(25);
+        var result = await watchdog.CheckAsync(CancellationToken.None);
+
+        Assert.Equal([Second], result.Failed);
+        Assert.Equal([(Second, RobotOrderService.ReasonTrafficDeadlock)], engine.Failures);
+    }
+
+    [Fact]
+    public async Task Check_BothWms_LaterWaiterYields()
+    {
+        var (watchdog, engine, waits, time) = Create();
+        await ArrangeCycleAsync(engine, waits, time);
+
+        engine.Orders[First] = "TSK:AAAA";
+        engine.Orders[Second] = "TSK:BBBB";
+        time.Now = Start.AddSeconds(5);
+        await watchdog.CheckAsync(CancellationToken.None);
+        time.Now = Start.AddSeconds(25);
+        var result = await watchdog.CheckAsync(CancellationToken.None);
+
+        Assert.Equal([Second], result.Failed);
+    }
+
+    [Fact]
     public async Task Check_CyclePersisted_FailsYoungestWaiterOutsideEdge()
     {
         var (watchdog, engine, waits, time) = Create();
@@ -171,6 +206,7 @@ public sealed class TrafficDeadlockWatchdogTests
             engine,
             waits,
             new FakeOrderFailure(engine),
+            new TrafficMetrics(),
             options,
             time,
             NullLogger<TrafficDeadlockWatchdog>.Instance);
@@ -184,6 +220,9 @@ public sealed class TrafficDeadlockWatchdogTests
         private readonly List<ActiveReservation> _active = [];
 
         public List<(string Robot, string Reason)> Failures { get; } = [];
+
+        /// <summary>Активный заказ по роботу: префикс задает приоритет выхода.</summary>
+        public Dictionary<string, string> Orders { get; } = new(StringComparer.Ordinal);
 
         public void ClearFailures() => Failures.Clear();
 
@@ -228,6 +267,10 @@ public sealed class TrafficDeadlockWatchdogTests
         private readonly FakeDeadlockEngine _engine;
 
         public FakeOrderFailure(FakeDeadlockEngine engine) => _engine = engine;
+
+        public Task<string?> GetActiveOrderIdAsync(string serialNumber, CancellationToken ct) =>
+            Task.FromResult<string?>(
+                _engine.Orders.TryGetValue(serialNumber, out var orderId) ? orderId : null);
 
         public async Task<bool> FailOrderAsync(string serialNumber, string reason, CancellationToken ct)
         {

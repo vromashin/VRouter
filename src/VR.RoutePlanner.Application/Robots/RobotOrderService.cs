@@ -1895,6 +1895,20 @@ public sealed class RobotOrderService : IRobotOrderFailure
         return snapshot?.ActionStates?.FirstOrDefault(item => item.ActionId == actionId)?.ActionStatus;
     }
     /// <summary>
+    /// Читает номер активного заказа робота.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Номер заказа либо <c>null</c>, если активного заказа нет.</returns>
+    public async Task<string?> GetActiveOrderIdAsync(string serialNumber, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
+
+        var order = await _orders.GetActiveForRobotAsync(serialNumber, ct).ConfigureAwait(false);
+        return order is not null && ActiveStatuses.Contains(order.Status) ? order.OrderId : null;
+    }
+
+    /// <summary>
     /// Проваливает активный заказ робота по внешней причине: разбор блокировки трафика.
     /// Участки закрываются, резервы снимаются, отметки заказа забываются.
     /// </summary>

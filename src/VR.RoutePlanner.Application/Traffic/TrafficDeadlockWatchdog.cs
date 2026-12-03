@@ -32,7 +32,9 @@ public sealed record TrafficDeadlockResult(
 /// <list type="bullet">
 /// <item>цикл должен простоять <c>DeadlockPersistSeconds</c>, случайные кратковременные
 /// пересечения блокировкой не считаются;</item>
-/// <item>уступает тот, кто встал в ожидание позже: приоритет у того, кто уже едет;</item>
+/// <item>уступает самый низкий по приоритету выхода: внутренние заказы (<c>ORD_</c>, возврат
+/// на парковку, автопереезд) ниже задач WMS (<c>TSK:</c>), внутри одной ступени уступает тот,
+/// кто встал в ожидание позже;</item>
 /// <item>уступающий не должен находиться внутри ребра (коридора): снятие резерва на проезде
 /// пустило бы встречного в тот же коридор. Такой цикл уходит оператору без автоматики.</item>
 /// </list>
@@ -42,6 +44,7 @@ public sealed class TrafficDeadlockWatchdog
     private readonly IReservationEngine _engine;
     private readonly ITrafficWaitRegistry _waits;
     private readonly IRobotOrderFailure _orders;
+    private readonly TrafficMetrics _metrics;
     private readonly IOptions<ReservationOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<TrafficDeadlockWatchdog> _logger;
@@ -58,6 +61,7 @@ public sealed class TrafficDeadlockWatchdog
     /// <param name="engine">Движок резервов: активные резервы и владельцы ресурсов.</param>
     /// <param name="waits">Реестр ожиданий трафика.</param>
     /// <param name="orders">Заказы роботов: провал уступающего заказа.</param>
+    /// <param name="metrics">Метрики трафика.</param>
     /// <param name="options">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
@@ -65,6 +69,7 @@ public sealed class TrafficDeadlockWatchdog
         IReservationEngine engine,
         ITrafficWaitRegistry waits,
         IRobotOrderFailure orders,
+        TrafficMetrics metrics,
         IOptions<ReservationOptions> options,
         TimeProvider time,
         ILogger<TrafficDeadlockWatchdog> logger)
@@ -72,6 +77,7 @@ public sealed class TrafficDeadlockWatchdog
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(waits);
         ArgumentNullException.ThrowIfNull(orders);
+        ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
@@ -79,6 +85,7 @@ public sealed class TrafficDeadlockWatchdog
         _engine = engine;
         _waits = waits;
         _orders = orders;
+        _metrics = metrics;
         _options = options;
         _time = time;
         _logger = logger;
@@ -160,9 +167,18 @@ public sealed class TrafficDeadlockWatchdog
             .Where(wait => cycle.Robots.Contains(wait.RobotId, StringComparer.Ordinal))
             .ToDictionary(wait => wait.RobotId, wait => wait.Since, StringComparer.Ordinal);
 
+        // Приоритет выхода: сначала уступает внутренний заказ, затем тот, кто встал в ожидание позже.
+        var ranks = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var robot in cycle.Robots)
+        {
+            var orderId = await _orders.GetActiveOrderIdAsync(robot, ct).ConfigureAwait(false);
+            ranks[robot] = ExitRank(orderId);
+        }
+
         var victim = cycle.Robots
-            .OrderBy(robot => since.TryGetValue(robot, out var at) ? at : DateTimeOffset.MinValue)
-            .Last();
+            .OrderBy(robot => ranks[robot])
+            .ThenByDescending(robot => since.TryGetValue(robot, out var at) ? at : DateTimeOffset.MinValue)
+            .First();
 
         var text = string.Join(" -> ", cycle.Robots);
 
@@ -170,6 +186,7 @@ public sealed class TrafficDeadlockWatchdog
         {
             if (_escalated.Add(cycle.Key))
             {
+                _metrics.Deadlock(escalated: true);
                 _logger.LogError(
                     "TRAFFIC_DEADLOCK: цикл {Robots}, уступающий робот {Victim} находится в ребре, "
                     + "автоматическое снятие резервов запрещено, требуется разбор оператора",
@@ -185,6 +202,7 @@ public sealed class TrafficDeadlockWatchdog
             .FailOrderAsync(victim, RobotOrderService.ReasonTrafficDeadlock, ct)
             .ConfigureAwait(false);
 
+        _metrics.Deadlock(escalated: false);
         _logger.LogError(
             "TRAFFIC_DEADLOCK: цикл {Robots}, заказ робота {Victim} провален с {Reason}, резервы освобождены",
             text,
@@ -193,4 +211,14 @@ public sealed class TrafficDeadlockWatchdog
 
         return victim;
     }
+
+    /// <summary>
+    /// Ступень приоритета выхода: чем меньше, тем охотнее робот уступает. Внутренние заказы
+    /// (<c>ORD_</c>: возврат на парковку, переезд, операторский запрос) уступают задачам WMS
+    /// (<c>TSK:</c>) независимо от времени ожидания. Заказ без номера считается внутренним.
+    /// </summary>
+    /// <param name="orderId">Номер активного заказа либо <c>null</c>.</param>
+    /// <returns>0 для внутренних заказов, 1 для задач WMS.</returns>
+    private static int ExitRank(string? orderId) =>
+        orderId is not null && orderId.StartsWith("TSK:", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
 }

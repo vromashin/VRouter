@@ -358,6 +358,7 @@ public sealed class TrafficCoordinatorTests
             engine,
             new DirectionalQueue(options),
             waits ?? new TrafficWaitRegistry(),
+            new TrafficMetrics(),
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),

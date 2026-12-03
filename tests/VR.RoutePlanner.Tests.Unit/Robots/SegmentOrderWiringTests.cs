@@ -197,6 +197,7 @@ public sealed class SegmentOrderWiringTests
             engine,
             new DirectionalQueue(routingOptions),
             new TrafficWaitRegistry(),
+            new TrafficMetrics(),
             routingOptions,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             segmentOptions,

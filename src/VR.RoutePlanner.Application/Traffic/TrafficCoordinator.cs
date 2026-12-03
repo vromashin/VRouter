@@ -27,6 +27,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private readonly IReservationEngine _engine;
     private readonly IDirectionalQueue _queue;
     private readonly ITrafficWaitRegistry _waits;
+    private readonly TrafficMetrics _metrics;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly IOptions<ReservationOptions> _reservation;
     private readonly IOptions<SegmentOptions> _segments;
@@ -41,6 +42,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="engine">Движок резервов на PostgreSQL.</param>
     /// <param name="queue">Очередь направленных ресурсов: арбитраж направления проезда.</param>
     /// <param name="waits">Реестр ожиданий трафика: вход детектора блокировок.</param>
+    /// <param name="metrics">Метрики трафика: отказы, ожидания, блокировки.</param>
     /// <param name="options">Параметры <c>Routing</c>.</param>
     /// <param name="reservation">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="segments">Параметры <c>Routing:Segments</c>: выключатель посчитанных окон.</param>
@@ -52,6 +54,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         IReservationEngine engine,
         IDirectionalQueue queue,
         ITrafficWaitRegistry waits,
+        TrafficMetrics metrics,
         IOptions<RoutePlannerOptions> options,
         IOptions<ReservationOptions> reservation,
         IOptions<SegmentOptions> segments,
@@ -63,6 +66,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(queue);
         ArgumentNullException.ThrowIfNull(waits);
+        ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(segments);
@@ -74,6 +78,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         _engine = engine;
         _queue = queue;
         _waits = waits;
+        _metrics = metrics;
         _options = options;
         _reservation = reservation;
         _segments = segments;
@@ -114,6 +119,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             // Владелец направленного ресурса здесь не называется: детектор блокировок найдет
             // его сам по активным резервам.
             _waits.NoteBlocked(snapshot.SerialNumber, directionRefusal.BlockedResourceId, null, now);
+            _metrics.Refused(directionRefusal.ReasonCode);
             return directionRefusal;
         }
 
@@ -169,6 +175,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
             // Отказ резерва это ожидание робота: вход детектора блокировок.
             _waits.NoteBlocked(snapshot.SerialNumber, result.BlockedResourceId, result.BlockedRobotId, now);
+            _metrics.Refused(TrafficReservationResult.ReasonBlocked);
 
             return TrafficReservationResult.Blocked(
                 result.BlockedRobotId ?? UnknownOwner,
@@ -177,7 +184,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         }
 
         // Резерв выдан: ожидание робота закрыто, его больше не надо разбирать как блокировку.
-        _waits.Clear(snapshot.SerialNumber);
+        FinishWait(snapshot.SerialNumber, now);
+        _metrics.Reserved();
 
         // Резерв выдан: робот снят с очередей направлений и держит направление до освобождения.
         foreach (var (window, _) in directional)
@@ -220,6 +228,27 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
     }
 
+    /// <summary>
+    /// Закрывает ожидание робота: если он стоял в очереди, записывает метрику ожидания
+    /// и признак превышения <c>MaxWaitSeconds</c>.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="now">Текущий момент.</param>
+    private void FinishWait(string serialNumber, DateTimeOffset now)
+    {
+        var wait = _waits
+            .Snapshot(now, TimeSpan.FromHours(1))
+            .FirstOrDefault(item => string.Equals(item.RobotId, serialNumber, StringComparison.Ordinal));
+
+        if (wait is not null)
+        {
+            var waited = (now - wait.Since).TotalSeconds;
+            _metrics.WaitFinished(waited, waited >= _options.Value.Traffic.MaxWaitSeconds);
+        }
+
+        _waits.Clear(serialNumber);
+    }
+
     /// <inheritdoc />
     public async Task<int> ReleaseAsync(string agvSerialNumber, CancellationToken ct)
     {
@@ -228,7 +257,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         // Очередь направления снимается всегда: и при завершении, и при отмене робот не держит
         // разрешение проезда, а ожидающие противоположного направления получают ход.
         var left = _queue.Leave(agvSerialNumber);
-        _waits.Clear(agvSerialNumber);
+        FinishWait(agvSerialNumber, _time.GetUtcNow());
         if (left > 0)
         {
             _logger.LogInformation(

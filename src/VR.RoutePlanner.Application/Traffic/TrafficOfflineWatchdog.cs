@@ -32,6 +32,7 @@ public sealed class TrafficOfflineWatchdog
 {
     private readonly IReservationEngine _engine;
     private readonly IRobotStateReader _states;
+    private readonly TrafficMetrics _metrics;
     private readonly IOptions<ReservationOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<TrafficOfflineWatchdog> _logger;
@@ -47,24 +48,28 @@ public sealed class TrafficOfflineWatchdog
     /// </summary>
     /// <param name="engine">Движок резервов на PostgreSQL.</param>
     /// <param name="states">Последние состояния роботов.</param>
+    /// <param name="metrics">Метрики трафика.</param>
     /// <param name="options">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
     public TrafficOfflineWatchdog(
         IReservationEngine engine,
         IRobotStateReader states,
+        TrafficMetrics metrics,
         IOptions<ReservationOptions> options,
         TimeProvider time,
         ILogger<TrafficOfflineWatchdog> logger)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(states);
+        ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(time);
         ArgumentNullException.ThrowIfNull(logger);
 
         _engine = engine;
         _states = states;
+        _metrics = metrics;
         _options = options;
         _time = time;
         _logger = logger;
@@ -128,6 +133,7 @@ public sealed class TrafficOfflineWatchdog
                     count);
 
                 released.Add(robot);
+                _metrics.Offline(alarm: false);
                 Forget(robot);
                 continue;
             }
@@ -141,6 +147,7 @@ public sealed class TrafficOfflineWatchdog
                     silentSeconds,
                     options.SilentReleaseSeconds - silentSeconds);
 
+                _metrics.Offline(alarm: true);
                 alarmed.Add(robot);
             }
         }

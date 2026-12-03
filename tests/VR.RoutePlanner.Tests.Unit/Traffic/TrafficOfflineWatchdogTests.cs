@@ -150,6 +150,7 @@ public sealed class TrafficOfflineWatchdogTests
         var watchdog = new TrafficOfflineWatchdog(
             engine,
             states,
+            new TrafficMetrics(),
             options,
             time,
             NullLogger<TrafficOfflineWatchdog>.Instance);

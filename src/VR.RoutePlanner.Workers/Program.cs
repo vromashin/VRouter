@@ -22,6 +22,7 @@ builder.Services.AddSingleton<TrafficOfflineWatchdog>();
 builder.Services.AddHostedService<TrafficOfflineWatchdogWorker>();
 builder.Services.AddSingleton<TrafficDeadlockWatchdog>();
 builder.Services.AddHostedService<TrafficDeadlockWorker>();
+builder.Services.AddHostedService<TrafficMetricsWorker>();
 
 // Снимок очереди задач отдается наружу по HTTP на 127.0.0.1: очередь и реестр диспетчера
 // живут в этом процессе, а Api только проксирует GET /api/tasks/queue (О-8).

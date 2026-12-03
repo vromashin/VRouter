@@ -30,6 +30,12 @@ public sealed class TrafficOptions
     /// <summary>Через сколько секунд эскалации заказ получает причину <c>TRAFFIC_DEADLOCK</c>.</summary>
     public double EscalationTimeoutSeconds { get; set; } = 300;
 
+    /// <summary>
+    /// Период публикации метрик трафика в журнал, секунды. Окно короче удобно на стенде,
+    /// на промплощадке его можно увеличить.
+    /// </summary>
+    public double MetricsSeconds { get; set; } = 60;
+
     /// <summary>Вес времени ожидания в формуле приоритета.</summary>
     public double Alpha { get; set; } = 1;
 
@@ -89,6 +95,11 @@ public sealed class TrafficOptions
         if (EscalationTimeoutSeconds <= 0)
         {
             return $"Routing:Traffic:EscalationTimeoutSeconds должен быть больше нуля, получено {EscalationTimeoutSeconds}.";
+        }
+
+        if (MetricsSeconds <= 0)
+        {
+            return $"Routing:Traffic:MetricsSeconds должен быть больше нуля, получено {MetricsSeconds}.";
         }
 
         foreach (var (name, value) in new[] { ("Alpha", Alpha), ("Beta", Beta), ("Gamma", Gamma) })
