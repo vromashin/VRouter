@@ -1595,35 +1595,20 @@ public sealed class RobotOrderService : IRobotOrderFailure
             // трафика. Фиксируем начало ожидания, чтобы PROGRESS_TIMEOUT не проваливал заказ.
             NoteTrafficWait(order.OrderId, now);
 
-            // Отказ резерва: участок не остается в PLANNED. Иначе он висит без выдачи, и заказ
-            // упирается в него: NextToIssue снова вернет тот же участок на следующем state.
-            // Частично взятых резервов у этого участка нет: TryReserveAsync выдает все окна
-            // одной транзакцией и откатывает ее на конфликте (ReservationEngine.TryReserveAsync),
-            // поэтому резервы текущего участка не снимаются - робот еще едет по нему.
-            // Отказ очереди направления это не провал: робот ждёт разрешения, участок остается
-            // в очереди и будет выдан на следующем state. Проваливать его нельзя, иначе
-            // заказ теряет участок и не доезжает.
-            if (string.Equals(reserved.ReasonCode, TrafficReservationResult.ReasonDirectionQueue, StringComparison.Ordinal))
-            {
-                _logger.LogInformation(
-                    "Заказ {OrderId}: участок {Sequence} ждёт очередь направления на ресурсе {Resource} (робот {Owner}), участок остается в очереди",
-                    order.OrderId,
-                    next.Sequence,
-                    reserved.BlockedResourceCode,
-                    reserved.BlockedBySerial);
-
-                return order;
-            }
-
+            // Отказ резерва по занятости: участок остается PLANNED и уходит в ожидание.
+            // Раньше он помечался FAILED и выходил из выдачи, из-за этого маршрут обрывался
+            // на середине: робот доезжал до конца изданного участка и стоял без продолжения.
+            // Теперь участок вернется в выдачу при следующей проверке (CheckTimeouts повторяет
+            // выдачу каждую итерацию), как только держатель ресурса уедет.
             _logger.LogWarning(
-                "Заказ {OrderId}: участок {Sequence} не зарезервирован, ресурс {Resource} занят роботом {Owner}: продолжение не выдано, участок помечен FAILED, робот доедет до узла {Node} текущего участка и будет ждать там",
+                "Заказ {OrderId}: участок {Sequence} ждёт освобождения ресурса {Resource} (робот {Owner}): "
+                + "продолжение будет выдано после освобождения, робот стоит на узле {Node}",
                 order.OrderId,
                 next.Sequence,
                 reserved.BlockedResourceCode,
                 reserved.BlockedBySerial,
                 current.LastNodeSequenceId);
 
-            await FailSegmentAsync(order, next, reserved, flow, ct).ConfigureAwait(false);
             return order;
         }
 
@@ -1651,40 +1636,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
             ReleasedNodeCount = updatedNodes.Count,
             Nodes = updatedNodes,
         };
-    }
-
-    /// <summary>
-    /// Помечает участок проваленным после отказа резерва: причина уходит в журнал, участок
-    /// выходит из выдачи. Ошибка перехода не рвет заказ: участок остается как есть, причина в журнале.
-    /// </summary>
-    /// <param name="order">Заказ в работе.</param>
-    /// <param name="segment">Участок, чей резерв не выдан.</param>
-    /// <param name="reserved">Отказ резерва.</param>
-    /// <param name="flow">Участки заказа.</param>
-    /// <param name="ct">Токен отмены.</param>
-    /// <returns>Задача пометки.</returns>
-    private async Task FailSegmentAsync(
-        RobotOrder order,
-        RouteSegmentEntry segment,
-        TrafficReservationResult reserved,
-        SegmentOrderFlow flow,
-        CancellationToken ct)
-    {
-        var reason = $"{reserved.ReasonCode}: ресурс {reserved.BlockedResourceCode} занят роботом {reserved.BlockedBySerial}";
-
-        try
-        {
-            await flow.FailAsync(segment, reason, ct).ConfigureAwait(false);
-        }
-        catch (InvalidOperationException error)
-        {
-            _logger.LogWarning(
-                "Заказ {OrderId}: участок {Sequence} не помечен FAILED ({Reason}), причина: {Error}",
-                order.OrderId,
-                segment.Sequence,
-                reason,
-                error.Message);
-        }
     }
 
     /// <summary>
