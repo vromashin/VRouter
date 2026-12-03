@@ -1,0 +1,71 @@
+diff --git a/src/MotionController/MotionController.cpp b/src/MotionController/MotionController.cpp
+index f03d748..e648aa2 100644
+--- a/src/MotionController/MotionController.cpp
++++ b/src/MotionController/MotionController.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <QPointer>
+ #include <QQueue>
++#include <QDateTime>
+ #include <QtMath>
+ 
+ class MotionControllerPrivate
+@@ -78,6 +79,14 @@ public:
+     bool  needRotate = false;
+     float requiredHead =  0;
+ 
++    // ╨б╤В╨╛╤А╨╛╨╢ ╤А╨░╨╖╨▓╨╛╤А╨╛╤В╨░: ╨╡╤Б╨╗╨╕ ╤Г╨│╨╛╨╗ ╨╜╨╡ ╨╝╨╡╨╜╤П╨╡╤В╤Б╤П ╨┤╨╛╨╗╤М╤И╨╡ ROTATE_STALL_MS, ╤А╨░╨╖╨▓╨╛╤А╨╛╤В ╤Б╤З╨╕╤В╨░╨╡╤В╤Б╤П
++    // ╨╖╨░╨▒╨╗╨╛╨║╨╕╤А╨╛╨▓╨░╨╜╨╜╤Л╨╝ ╨╕ ╤Б╨╜╨╕╨╝╨░╨╡╤В╤Б╤П, ╨╕╨╜╨░╤З╨╡ ╤А╨╛╨▒╨╛╤В ╤Б╤В╨╛╨╕╤В ╨╜╨░ ╤Г╨╖╨╗╨╡ ╨▓╨╡╤З╨╜╨╛.
++    float  rotateLastPhi   = 0.f;
++    qint64 rotateProgressAt = 0;
++    bool   rotateStalled    = false;
++
++    static constexpr qint64 ROTATE_STALL_MS = 5000;
++
+     bool canCheckPose = true;
+ 
+     QString serialNum = "";
+@@ -497,6 +506,12 @@ void MotionController::setAngleForRotate(float phi)
+ void MotionController::activeRotate(bool flag)
+ {
+     d->needRotate = flag;
++
++    // ╨Э╨╛╨▓╤Л╨╣ ╤А╨░╨╖╨▓╨╛╤А╨╛╤В: ╤Б╨▒╤А╨░╤Б╤Л╨▓╨░╨╡╨╝ ╤Б╤В╨╛╤А╨╛╨╢, ╨╕╨╜╨░╤З╨╡ ╨╛╨╜ ╤Б╤А╨░╨▒╨╛╤В╨░╨╡╤В ╨┐╨╛ ╤Б╤В╨░╤А╨╛╨╝╤Г ╨╛╤В╤Б╤З╨╡╤В╤Г.
++    d->rotateLastPhi    = 0.f;
++    d->rotateProgressAt = QDateTime::currentMSecsSinceEpoch();
++    d->rotateStalled    = false;
++
+     d->m_state->setDriving(flag);
+ }
+ 
+@@ -513,6 +528,30 @@ bool MotionController::needRotate(float& angle)
+ 
+ void MotionController::checkRotate(float dphi)
+ {
++    // ╨а╨░╨╖╨▓╨╛╤А╨╛╤В ╨╖╨░╨▒╨╗╨╛╨║╨╕╤А╨╛╨▓╨░╨╜, ╨╡╤Б╨╗╨╕ ╤Г╨│╨╛╨╗ ╨╜╨╡ ╤Г╨╝╨╡╨╜╤М╤И╨░╨╡╤В╤Б╤П: ╤Б╨╛╤Б╨╡╨┤ ╨▓ ╨╖╨░╨╝╨╡╤В╨░╨╡╨╝╨╛╨╝ ╨║╤А╤Г╨│╨╡ ╨╕╨╗╨╕
++    // ╨┐╤А╨╡╨┐╤П╤В╤Б╤В╨▓╨╕╨╡. ╨С╨╡╨╖ ╤Б╤В╨╛╤А╨╛╨╢╨░ needRotate ╨╛╤Б╤В╨░╨▓╨░╨╗╤Б╤П ╨▒╤Л true ╨╜╨░╨▓╤Б╨╡╨│╨┤╨░ ╨╕ ╤А╨╛╨▒╨╛╤В ╤Б╤В╨╛╤П╨╗ ╨▒╤Л
++    // ╤Б driving = true, ╨╜╨╡ ╨┐╤Г╨▒╨╗╨╕╨║╤Г╤П ╨┐╤А╨╛╨│╤А╨╡╤Б╤Б.
++    const qint64 now = QDateTime::currentMSecsSinceEpoch();
++    if (fabs(dphi) < fabs(d->rotateLastPhi) - 0.01f)
++    {
++        d->rotateLastPhi    = dphi;
++        d->rotateProgressAt = now;
++        d->rotateStalled    = false;
++    }
++
++    if (!d->rotateStalled && now - d->rotateProgressAt > MotionControllerPrivate::ROTATE_STALL_MS)
++    {
++        d->rotateStalled = true;
++        qWarning() << "rotate blocked:" << qRadiansToDegrees(dphi) << "rad left on node"
++                   << d->currentNode << "- rotation canceled, continue on current heading";
++
++        d->m_state->setDriving(false);
++        d->needRotate    = false;
++        d->requiredHead  = d->m_state->state().agvPosition.theta;
++        d->canCheckPose  = true;
++        return;
++    }
++
+     if (fabs(dphi) <= allowedTheta() * 0.1)
+     {
+         activeRotate(false);

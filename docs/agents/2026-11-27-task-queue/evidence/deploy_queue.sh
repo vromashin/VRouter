@@ -45,6 +45,24 @@ def workers(cfg):
     kafka.setdefault('TaskEventsTopic', 'tasks-events')
     kafka.setdefault('CancellationGroupId', 'vrp-fleet-cancel')
 
+    # Стенд: таймауты короче боевых, иначе застрявший робот держит остальных десять минут.
+    order = routing.setdefault('Order', {})
+    order['ProgressTimeoutSeconds'] = 120
+    order['StateSilenceSeconds'] = 120
+    order['AcceptTimeoutSeconds'] = 30
+    order['TrafficWaitAlarmSeconds'] = 60
+    order['TrafficWaitMaxSeconds'] = 300
+    order['QuarantineSeconds'] = 120
+
+    # Радиус зоны разворота: 1.4 м покрывает соседние узлы коридора (wa64 - wo-1-6 : 1.33 м).
+    routing.setdefault('Traffic', {})['RotationRadiusOverrideMeters'] = 1.4
+
+    reservation = routing.setdefault('Reservation', {})
+    reservation['WatchdogSeconds'] = 10
+    reservation['DeadlockCheckSeconds'] = 10
+    reservation['DeadlockPersistSeconds'] = 20
+    reservation['WaitStaleSeconds'] = 120
+
 patch('/opt/rms/vrp-workers/appsettings.Production.json', workers)
 PY
 echo valex024771 | $S cp /tmp/patched.json /opt/rms/vrp-workers/appsettings.Production.json
