@@ -10,9 +10,9 @@
 | Стенд | `vr@192.168.89.131`, сервис `robots.simulator`, каталог `/opt/rms/ntls.simulator.robotssimulator` |
 | Состояние роботов | `/opt/rms/ntls.simulator.robotssimulator/RobotsSimulatorStates.ini` (QSettings) |
 | Список роботов на стенде | таблица `Agvs` в базе `rms`: симулятор забирает роботов через API WMS |
-| Копия репозитория на рабочей машине | `C:\temp\robotssimulator` (ветка master) |
+| **Свой клон (рабочий)** | `C:\Projects\VRP-Simulator`: `robotssimulator` ветка `vrp`, `core/vdalogic` ветка `vrp-rotate-timeout` |
+| Копия репозитория для справки | `C:\temp\robotssimulator` (ветка master) |
 | Рабочее дерево старой сборки | `C:\temp\sim-src` (`logic`, `qtmqtt`, `sim`, `vdalogic`) |
-| Чистый клон vdalogic для правок | `C:\temp\vdalogic-check` |
 
 Логика VDA5050 (в том числе повороты и траектории) живет в отдельном репозитории `core/vdalogic`,
 в `robotssimulator` его исходников больше нет: там только `deps/VDALogic.pro`.
@@ -98,6 +98,13 @@ git apply C:\Users\User\source\repos\VR.RoutePlanner\docs\agents\2026-12-03-simu
 
 Дальше собирать симулятор вместе с этим каталогом: скрипт сборки кладет `vdalogic` в
 `$BASE/core/vdalogic`, то есть патченный клон копируется туда.
+
+## Свой клон и обновления
+
+Рабочий клон: `C:\Projects\VRP-Simulator` (`robotssimulator` ветка `vrp`, `core/vdalogic`
+ветка `vrp-rotate-timeout`). Из внешнего гита только `fetch`, отправки нет никогда.
+
+Порядок обновления и переноса своих правок описан в `update-local-clone.md`.
 
 ## Ограничения
 
