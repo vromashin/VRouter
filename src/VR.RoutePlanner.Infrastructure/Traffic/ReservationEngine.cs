@@ -115,12 +115,10 @@ public sealed class ReservationEngine : IReservationEngine
         await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
         await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        // Направленные и параллельные ресурсы проверяются в транзакции: строки ресурса
-        // и его соседей по матрице конфликтов блокируются, чтобы два процесса не выдали
-        // встречные окна, лишнюю вместимость или проезд через занятое пересечение одновременно.
-        var guarded = windows
-            .Where(window => window.Kind != TrafficResourceKind.EXCLUSIVE)
-            .ToList();
+        // Все окна проверяются в транзакции: строки ресурса и его соседей по матрице конфликтов
+        // блокируются, чтобы два процесса не выдали встречные окна, проезд через занятое
+        // пересечение или стоянку внутри зоны разворота одновременно.
+        var guarded = windows.ToList();
 
         if (guarded.Count > 0)
         {

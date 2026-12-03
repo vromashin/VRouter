@@ -444,6 +444,29 @@ public sealed class ReservationEngineTests
     }
 
     [Fact]
+    public async Task TryReserveAsync_ExclusiveNode_BlockedByRotationZoneNeighbour()
+    {
+        using var fixture = Fixture.Create();
+        var node = Guid.NewGuid();
+        var nearNode = Guid.NewGuid();
+
+        // Соседний узел ближе радиуса разворота: стоянка на нем мешает вращению на месте.
+        await fixture.SeedConflictAsync(node, nearNode, TrafficConflictKind.RotationZone);
+        await fixture.SeedReservationAsync(
+            "AGV-R1", "ORD_R1", nearNode, ReservationStatus.Occupied, Start, Start.AddMinutes(1));
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-R2", "ORD_R2", Guid.NewGuid(), [
+                new ReservationWindow(node, Start.AddSeconds(10), Start.AddSeconds(40)),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(result.Accepted);
+        Assert.Equal(nearNode, result.BlockedResourceId);
+        Assert.Equal("AGV-R1", result.BlockedRobotId);
+    }
+
+    [Fact]
     public async Task TryReserveAsync_Exclusive_LeavesConflictToDatabase()
     {
         // Эксклюзивные строки по-прежнему разделяет ограничение PostgreSQL: в SQLite его нет,

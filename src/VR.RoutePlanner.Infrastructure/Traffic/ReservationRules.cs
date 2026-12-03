@@ -35,9 +35,24 @@ public static class ReservationRules
         ArgumentNullException.ThrowIfNull(active);
         ArgumentNullException.ThrowIfNull(conflicts);
 
+        // Узловой ресурс тоже проверяется по матрице: соседний узел ближе радиуса разворота
+        // мешает вращению на месте. Одинаковый ресурс для узлов ловит ограничение базы,
+        // поэтому здесь проверяются только соседи.
         if (window.Kind == TrafficResourceKind.EXCLUSIVE)
         {
-            return null;
+            var nodeNeighbours = Neighbours(window.ResourceId, conflicts);
+            if (nodeNeighbours.Count == 0)
+            {
+                return null;
+            }
+
+            var nodeBlocked = active
+                .Where(row => nodeNeighbours.Contains(row.ResourceId)
+                    && IsActive(row)
+                    && !IsOwn(row, robotId))
+                .ToList();
+
+            return Earliest(nodeBlocked);
         }
 
         // Встречное движение запрещено на любом реберном ресурсе и проверяется без учета

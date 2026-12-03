@@ -126,16 +126,20 @@ public sealed class DatabaseRobotStateReader : IRobotStateReader
     /// <inheritdoc />
     public async Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct)
     {
+        // Основной источник - снимки state в памяти процесса. Таблица vrt_RobotSession может
+        // обновляться и по visualization, поэтому она используется только как запасной источник
+        // для роботов, по которым в памяти снимков нет (например, в процессе API).
         var seen = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        var memory = await _memory.GetLastSeenAsync(ct).ConfigureAwait(false);
 
-        foreach (var snapshot in await _memory.GetLastSeenAsync(ct).ConfigureAwait(false))
+        foreach (var pair in memory)
         {
-            seen[snapshot.Key] = snapshot.Value;
+            seen[pair.Key] = pair.Value;
         }
 
         foreach (var session in await _sessions.GetAllAsync(ct).ConfigureAwait(false))
         {
-            if (!seen.TryGetValue(session.AgvSerialNumber, out var known) || session.LastSeenAt > known)
+            if (!seen.ContainsKey(session.AgvSerialNumber))
             {
                 seen[session.AgvSerialNumber] = session.LastSeenAt;
             }

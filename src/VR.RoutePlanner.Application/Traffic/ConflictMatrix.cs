@@ -16,11 +16,13 @@ public static class ConflictMatrix
     /// <param name="resources">Ресурсы профиля с классификацией, узлами и точками траекторий.</param>
     /// <param name="mapVersionId">Идентификатор версии карты: входит в детерминированный идентификатор строки.</param>
     /// <param name="robotWidthMeters">Ширина робота: порог пересечения траекторий.</param>
+    /// <param name="rotationRadiusMeters">Радиус разворота на месте: пары узлов ближе него конфликтуют.</param>
     /// <returns>Конфликты, упорядоченные по паре ресурсов и виду.</returns>
     public static IReadOnlyList<TrafficConflict> Build(
         IReadOnlyList<ClassifiedResource> resources,
         Guid mapVersionId,
-        double robotWidthMeters)
+        double robotWidthMeters,
+        double rotationRadiusMeters = 0)
     {
         ArgumentNullException.ThrowIfNull(resources);
 
@@ -47,6 +49,7 @@ public static class ConflictMatrix
 
         AddSharedNodeConflicts(resources, found);
         AddIntersectionConflicts(resources, robotWidthMeters, found);
+        AddRotationZoneConflicts(resources, rotationRadiusMeters, found);
 
         return found
             .OrderBy(item => item.First)
@@ -67,6 +70,46 @@ public static class ConflictMatrix
         DeterministicId.FromString(
             mapVersionId,
             $"CONFLICT-{(int)kind}-{first:N}-{second:N}");
+
+    /// <summary>
+    /// Пары узлов ближе радиуса разворота: робот на одном узле заметает круг и задевает
+    /// соседа, стоящего на другом. Такие узлы не занимаются одновременно.
+    /// </summary>
+    /// <param name="resources">Ресурсы профиля: берутся только узловые с координатой центра.</param>
+    /// <param name="rotationRadiusMeters">Радиус разворота; ноль отключает проверку.</param>
+    /// <param name="found">Накопитель пар конфликтов.</param>
+    private static void AddRotationZoneConflicts(
+        IReadOnlyList<ClassifiedResource> resources,
+        double rotationRadiusMeters,
+        HashSet<(Guid, Guid, TrafficConflictKind)> found)
+    {
+        if (rotationRadiusMeters <= 0)
+        {
+            return;
+        }
+
+        var nodes = resources
+            .Where(resource => resource.IsNodeResource && resource.Points.Count > 0)
+            .Select(resource => (resource.ResourceId, Point: resource.Points[0]))
+            .OrderBy(item => item.ResourceId)
+            .ToList();
+
+        for (var i = 0; i < nodes.Count; i++)
+        {
+            for (var j = i + 1; j < nodes.Count; j++)
+            {
+                var deltaX = nodes[i].Point.X - nodes[j].Point.X;
+                var deltaY = nodes[i].Point.Y - nodes[j].Point.Y;
+                if (Math.Sqrt(deltaX * deltaX + deltaY * deltaY) > rotationRadiusMeters)
+                {
+                    continue;
+                }
+
+                var pair = Order(nodes[i].ResourceId, nodes[j].ResourceId);
+                found.Add((pair.First, pair.Second, TrafficConflictKind.RotationZone));
+            }
+        }
+    }
 
     private static void AddSharedNodeConflicts(
         IReadOnlyList<ClassifiedResource> resources,

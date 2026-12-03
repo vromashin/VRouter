@@ -376,7 +376,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
                 nodeClassification.IsConflictPoint,
                 HasOppositeDirections: false,
                 new[] { node.Id },
-                Array.Empty<MapPoint>()));
+                new[] { new MapPoint(node.X, node.Y, null) }));
         }
 
         EnsureUniqueMembership(resourceEdges, resourceNodes);
@@ -386,7 +386,11 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             .ToDictionary(group => group.Key, group => group.First().TrafficResourceId);
 
         var conflicts = BuildConflicts(passableInfos, edges, resourceByEdge, profile, nodeResourceIds);
-        var trafficConflicts = ConflictMatrix.Build(classified, mapVersionId, traffic.RobotWidthMeters);
+        var trafficConflicts = ConflictMatrix.Build(
+            classified,
+            mapVersionId,
+            traffic.RobotWidthMeters,
+            traffic.RotationRadiusMeters);
 
         resources.Sort((left, right) => string.CompareOrdinal(left.Code, right.Code));
         resourceEdges.Sort(CompareResourceEdges);

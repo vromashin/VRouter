@@ -51,6 +51,14 @@ public sealed class TrafficOptions
     public double RequiredPassageWidthMeters => RobotWidthMeters + ClearanceMeters;
 
     /// <summary>
+    /// Радиус заметаемой окружности при развороте на месте: половина диагонали корпуса
+    /// с зазором. Внутри этого радиуса другой робот мешает вращению.
+    /// </summary>
+    public double RotationRadiusMeters => Math.Sqrt(
+        (RobotLengthMeters / 2) * (RobotLengthMeters / 2)
+        + (RobotWidthMeters / 2 + ClearanceMeters) * (RobotWidthMeters / 2 + ClearanceMeters));
+
+    /// <summary>
     /// Проверяет параметры. Вызывается при старте сервиса и при загрузке карты.
     /// </summary>
     /// <returns>Текст ошибки либо <c>null</c>, если параметры корректны.</returns>

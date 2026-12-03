@@ -115,6 +115,51 @@ public sealed class TrafficConflictMatrixTests
         Assert.Throws<InvalidOperationException>(() => ConflictMatrix.Build(Array.Empty<ClassifiedResource>(), Guid.Empty, 1.2));
     }
 
+    [Fact]
+    public void Build_NodePairsWithinRotationRadius_AreRotationZoneConflicts()
+    {
+        var first = Node(1);
+        var second = Node(2);
+        var far = Node(3);
+
+        var resources = new[]
+        {
+            NodeResource(first, 0, 0),
+            NodeResource(second, 0.8, 0),
+            NodeResource(far, 5, 5),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2, rotationRadiusMeters: 1.2);
+
+        var rotation = conflicts.Where(item => item.Kind == TrafficConflictKind.RotationZone).ToList();
+        var pair = Assert.Single(rotation);
+        Assert.Equal(new[] { first, second }.OrderBy(id => id), new[] { pair.FirstResourceId, pair.SecondResourceId }.OrderBy(id => id));
+    }
+
+    [Fact]
+    public void Build_WithoutRotationRadius_NoRotationZoneConflicts()
+    {
+        var resources = new[]
+        {
+            NodeResource(Node(4), 0, 0),
+            NodeResource(Node(5), 0.5, 0),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2);
+
+        Assert.DoesNotContain(conflicts, item => item.Kind == TrafficConflictKind.RotationZone);
+    }
+
+    private static ClassifiedResource NodeResource(Guid resourceId, double x, double y) =>
+        new(
+            resourceId,
+            TrafficResourceKind.EXCLUSIVE,
+            IsNodeResource: true,
+            IsConflictPoint: false,
+            HasOppositeDirections: false,
+            Array.Empty<Guid>(),
+            new[] { new MapPoint(x, y, null) });
+
     private static ClassifiedResource Corridor(
         Guid resourceId,
         TrafficResourceKind kind,
