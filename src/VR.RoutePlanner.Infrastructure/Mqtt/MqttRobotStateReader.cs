@@ -21,6 +21,12 @@ public sealed class MqttRobotStateReader : IRobotStateReader, IRobotVisualizatio
 
     private readonly IOptions<MqttOptions> _options;
     private readonly ILogger<MqttRobotStateReader> _logger;
+
+    /// <summary>
+    /// Признак подписки на <c>state</c>: у каждого процесса своя роль, состояние обрабатывает
+    /// только один из них.
+    /// </summary>
+    private volatile bool _includeState = true;
     private readonly ConcurrentDictionary<string, RobotSnapshot> _snapshots = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, string> _payloads = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RobotVisualization> _visualizations = new(StringComparer.Ordinal);
@@ -119,8 +125,25 @@ public sealed class MqttRobotStateReader : IRobotStateReader, IRobotVisualizatio
     /// </summary>
     /// <param name="ct">Токен остановки.</param>
     /// <returns>Задача цикла подключения.</returns>
-    public async Task RunAsync(CancellationToken ct)
+    public Task RunAsync(CancellationToken ct) => RunAsync(includeState: true, ct);
+
+    /// <summary>
+    /// Подключается к брокеру с выбранным набором подписок; при обрыве переподключается.
+    ///
+    /// Обработку <c>state</c> должен вести ровно один процесс: иначе два экземпляра пишут
+    /// заказы, резервы и историю по одному и тому же сообщению. API подписывается только
+    /// на <c>visualization</c> (для визуализации), состояние он читает из таблицы сессий.
+    /// </summary>
+    /// <param name="includeState">
+    /// <c>true</c> - подписка на <c>state</c> и <c>visualization</c>; <c>false</c> - только
+    /// на <c>visualization</c>.
+    /// </param>
+    /// <param name="ct">Токен остановки.</param>
+    /// <returns>Задача цикла подключения.</returns>
+    public async Task RunAsync(bool includeState, CancellationToken ct)
     {
+        _includeState = includeState;
+
         var options = _options.Value;
         var delay = TimeSpan.FromSeconds(Math.Min(1, options.ReconnectMaxSeconds));
         var maxDelay = TimeSpan.FromSeconds(options.ReconnectMaxSeconds);
@@ -199,18 +222,24 @@ public sealed class MqttRobotStateReader : IRobotStateReader, IRobotVisualizatio
             var clientOptions = builder.Build();
             await client.ConnectAsync(clientOptions, ct).ConfigureAwait(false);
 
-            var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
-                .WithTopicFilter(StateTopicFilter)
+            var subscribeBuilder = new MqttClientSubscribeOptionsBuilder();
+            if (_includeState)
+            {
+                subscribeBuilder = subscribeBuilder.WithTopicFilter(StateTopicFilter);
+            }
+
+            var subscribeOptions = subscribeBuilder
                 .WithTopicFilter(VisualizationTopicFilter)
                 .Build();
             await client.SubscribeAsync(subscribeOptions, ct).ConfigureAwait(false);
 
             _client = client;
             _logger.LogInformation(
-                "MQTT подключен: {Host}:{Port}, подписка {Topic}",
+                "MQTT подключен: {Host}:{Port}, подписка {Topic}{Visualization}",
                 options.Host,
                 options.Port,
-                StateTopicFilter);
+                _includeState ? StateTopicFilter : VisualizationTopicFilter,
+                _includeState ? $" и {VisualizationTopicFilter}" : string.Empty);
 
             while (!ct.IsCancellationRequested && client.IsConnected)
             {

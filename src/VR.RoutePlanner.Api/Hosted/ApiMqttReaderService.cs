@@ -16,6 +16,6 @@ public sealed class ApiMqttReaderService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("API: чтение состояния и визуализации роботов по MQTT включено");
-        await reader.RunAsync(stoppingToken).ConfigureAwait(false);
+        await reader.RunAsync(includeState: false, stoppingToken).ConfigureAwait(false);
     }
 }
