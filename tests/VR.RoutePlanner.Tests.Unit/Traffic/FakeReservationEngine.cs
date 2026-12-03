@@ -132,6 +132,11 @@ internal sealed class FakeReservationEngine : IReservationEngine
         return Task.FromResult(released);
     }
 
+    public Task<int> RefreshHoldsAsync(DateTimeOffset now, CancellationToken ct) =>
+
+        Task.FromResult(0);
+
+
     public Task<int> SweepExpiredAsync(DateTimeOffset now, CancellationToken ct)
     {
         Sweeps.Add(now);

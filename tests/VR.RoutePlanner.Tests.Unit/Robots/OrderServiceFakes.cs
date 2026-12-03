@@ -360,6 +360,15 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
 
     public List<string> Releases { get; } = [];
 
+    /// <summary>Стоянки, закрепленные за роботами: серийный номер → узел.</summary>
+    public Dictionary<string, string> Holds { get; } = new(StringComparer.Ordinal);
+
+    public Task<bool> HoldAsync(string serialNumber, string mapId, string nodeId, CancellationToken ct)
+    {
+        Holds[serialNumber] = nodeId;
+        return Task.FromResult(true);
+    }
+
     public int Sweeps { get; private set; }
 
     public Application.Traffic.TrafficReservationResult OrderResult { get; set; } =

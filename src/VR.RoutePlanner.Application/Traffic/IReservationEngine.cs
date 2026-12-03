@@ -65,4 +65,13 @@ public interface IReservationEngine
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Сколько резервов истекло.</returns>
     Task<int> SweepExpiredAsync(DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Обновляет отметку у резервов-стоянок (<c>HOLD:</c>): у робота без заказа узел остается
+    /// закрепленным, иначе свип истечет стоянку и другой робот сочтет узел свободным.
+    /// </summary>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Сколько стоянок обновлено.</returns>
+    Task<int> RefreshHoldsAsync(DateTimeOffset now, CancellationToken ct);
 }

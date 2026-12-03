@@ -28,6 +28,9 @@ public sealed class NoOpTrafficCoordinator : ITrafficCoordinator
         Task.FromResult(TrafficReservationResult.Accept());
 
     /// <inheritdoc />
+    public Task<bool> HoldAsync(string serialNumber, string mapId, string nodeId, CancellationToken ct) =>
+        Task.FromResult(false);
+
     public Task<int> ReleaseAsync(string agvSerialNumber, CancellationToken ct) => Task.FromResult(0);
 
     /// <inheritdoc />

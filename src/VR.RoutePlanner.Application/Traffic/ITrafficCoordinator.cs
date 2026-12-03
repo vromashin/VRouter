@@ -51,6 +51,17 @@ public interface ITrafficCoordinator
     /// <param name="agvSerialNumber">Серийный номер робота.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Сколько резервов снято.</returns>
+    /// <summary>
+    /// Закрепляет за роботом без активного заказа узел, на котором он стоит: иначе
+    /// другой робот считает узел свободным, планирует через него и физически упирается.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="mapId">Карта робота.</param>
+    /// <param name="nodeId">Код узла, на котором стоит робот.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если место закреплено.</returns>
+    Task<bool> HoldAsync(string serialNumber, string mapId, string nodeId, CancellationToken ct);
+
     Task<int> ReleaseAsync(string agvSerialNumber, CancellationToken ct);
 
     /// <summary>

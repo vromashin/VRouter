@@ -257,6 +257,11 @@ public sealed class TrafficDeadlockWatchdogTests
         public Task<int> ReleaseAsync(string robotId, ReservationReleaseReason reason, CancellationToken ct) =>
             Task.FromResult(_active.RemoveAll(row => string.Equals(row.RobotId, robotId, StringComparison.Ordinal)));
 
+        public Task<int> RefreshHoldsAsync(DateTimeOffset now, CancellationToken ct) =>
+
+            Task.FromResult(0);
+
+
         public Task<int> SweepExpiredAsync(DateTimeOffset now, CancellationToken ct) =>
             throw new NotSupportedException();
     }

@@ -703,6 +703,32 @@ public sealed class ReservationEngine : IReservationEngine
         return expired.Count;
     }
 
+    /// <inheritdoc />
+    public async Task<int> RefreshHoldsAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        var holds = await context.Reservations
+            .Where(row => row.OrderId.StartsWith(TrafficHold.OrderIdPrefix)
+                && (row.Status == (short)ReservationStatus.Reserved
+                    || row.Status == (short)ReservationStatus.Occupied))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        if (holds.Count == 0)
+        {
+            return 0;
+        }
+
+        foreach (var record in holds)
+        {
+            record.UpdatedAt = now;
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        return holds.Count;
+    }
+
     private static Task<List<ReservationRecord>> LoadActiveAsync(
         RoutePlannerDbContext context,
         string robotId,

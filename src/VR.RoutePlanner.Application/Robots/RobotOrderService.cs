@@ -321,6 +321,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
             throw new OrderInProgressException(current.OrderId, current.Status);
         }
 
+        // У робота без заказа может стоять резерв-стоянка на его узле: перед выдачей нового
+        // заказа ее надо снять, иначе ограничение базы не даст занять тот же узел.
+        await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
+
         if (!string.IsNullOrWhiteSpace(orderIdOverride))
         {
             // О-7: заказ задачи пересоздается с тем же TSK:-идентификатором (робот уже стоял в узле,
@@ -1293,6 +1297,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 LastPublishedSequence(completed))
             .ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
+        await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
         await _telemetry.RecordOrderFinishedAsync(completed, ct).ConfigureAwait(false);
         ForgetOrder(completed.OrderId);
         _logger.LogInformation(
@@ -1966,6 +1971,15 @@ public sealed class RobotOrderService : IRobotOrderFailure
         await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
         ForgetOrder(failed.OrderId);
         QuarantineAfterFailure(serialNumber, reason, null, _time.GetUtcNow());
+
+        // Робот остался стоять там, где застрял: место закрепляем за ним, чтобы сосед
+        // не планировал проезд через занятый узел.
+        var held = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+        if (held is not null)
+        {
+            await HoldPositionAsync(held, ct).ConfigureAwait(false);
+        }
+
         _logger.LogError(
             "Заказ {OrderId} робота {Serial} провален по причине {Reason}",
             failed.OrderId,
@@ -2143,6 +2157,24 @@ public sealed class RobotOrderService : IRobotOrderFailure
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
         _trafficWaitSince.TryAdd(orderId, now);
+    }
+
+    /// <summary>
+    /// Закрепляет за роботом узел, на котором он остался без заказа. Без этого другой робот
+    /// видит узел свободным, планирует через него и физически упирается в стоящего соседа.
+    /// </summary>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task HoldPositionAsync(RobotSnapshot snapshot, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(snapshot.LastNodeId) || string.IsNullOrWhiteSpace(snapshot.MapId))
+        {
+            return;
+        }
+
+        await _traffic
+            .HoldAsync(snapshot.SerialNumber, snapshot.MapId!, snapshot.LastNodeId!, ct)
+            .ConfigureAwait(false);
     }
 
     /// <summary>

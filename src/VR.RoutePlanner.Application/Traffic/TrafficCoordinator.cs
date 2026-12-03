@@ -250,6 +250,59 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     }
 
     /// <inheritdoc />
+    public async Task<bool> HoldAsync(
+        string serialNumber,
+        string mapId,
+        string nodeId,
+        CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
+        ArgumentException.ThrowIfNullOrWhiteSpace(mapId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+
+        var options = _options.Value;
+        var map = await _lookup
+            .GetAsync(mapId, options.DefaultAgvProfile, ct)
+            .ConfigureAwait(false);
+
+        var node = map?.FindNode(nodeId);
+        if (map is null || node is null)
+        {
+            _logger.LogDebug(
+                "Стоянка робота {Serial}: узел {Node} не найден среди ресурсов карты {Map}",
+                serialNumber,
+                nodeId,
+                mapId);
+            return false;
+        }
+
+        var now = _time.GetUtcNow();
+
+        // Стоянка держится час и обновляется свипом стоянок: за это время робот либо получит
+        // заказ, либо оператор разберет ситуацию.
+        var horizon = TimeSpan.FromHours(1);
+
+        var result = await _engine.TryReserveAsync(
+            new ReservationRequest(
+                serialNumber,
+                TrafficHold.OrderId(serialNumber),
+                map.MapVersionId,
+                [new ReservationWindow(node.ResourceId, now, now + horizon)]),
+            ct).ConfigureAwait(false);
+
+        if (!result.Accepted)
+        {
+            _logger.LogDebug(
+                "Стоянка робота {Serial} на узле {Node} не закреплена: ресурс занят роботом {Owner}",
+                serialNumber,
+                nodeId,
+                result.BlockedRobotId);
+        }
+
+        return result.Accepted;
+    }
+
+    /// <inheritdoc />
     public async Task<int> ReleaseAsync(string agvSerialNumber, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agvSerialNumber);
