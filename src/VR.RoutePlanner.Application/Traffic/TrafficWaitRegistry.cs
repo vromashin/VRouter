@@ -10,12 +10,17 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="OwnerRobotId">Владелец ресурса; <c>null</c>, если отказ не назвал владельца.</param>
 /// <param name="Since">Момент первого отказа: от него считается возраст ожидания.</param>
 /// <param name="LastSeen">Момент последнего отказа: по нему ожидание признается живым.</param>
+/// <param name="NodeId">
+/// Узел, на котором робот стоял в момент отказа. Пока робот не сменил узел, ожидание живое,
+/// даже если часть резервов ему уже выдали: он все равно стоит на месте.
+/// </param>
 public sealed record TrafficWait(
     string RobotId,
     Guid? ResourceId,
     string? OwnerRobotId,
     DateTimeOffset Since,
-    DateTimeOffset LastSeen);
+    DateTimeOffset LastSeen,
+    string? NodeId = null);
 
 /// <summary>
 /// Реестр ожиданий трафика в памяти процесса. Наполняется диспетчером трафика на каждом отказе
@@ -32,11 +37,30 @@ public interface ITrafficWaitRegistry
     /// <param name="resourceId">Запрошенный ресурс.</param>
     /// <param name="ownerRobotId">Владелец ресурса, если отказ его назвал.</param>
     /// <param name="at">Момент отказа.</param>
-    void NoteBlocked(string robotId, Guid? resourceId, string? ownerRobotId, DateTimeOffset at);
+    /// <param name="nodeId">Узел, на котором робот стоит, или <c>null</c>, если неизвестен.</param>
+    void NoteBlocked(string robotId, Guid? resourceId, string? ownerRobotId, DateTimeOffset at, string? nodeId = null);
 
     /// <summary>Снимает ожидание робота: резерв выдан, заказ закрыт либо робот отпущен.</summary>
     /// <param name="robotId">Серийный номер робота.</param>
     void Clear(string robotId);
+
+    /// <summary>
+    /// Подтверждает ожидание, пока робот стоит на том же узле: <c>state</c> приходит регулярно,
+    /// поэтому запись не истекает, даже если новых отказов нет. Робот, который сдвинулся,
+    /// ожидание не подтверждает, и оно снимается по возрасту.
+    /// </summary>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <param name="nodeId">Текущий узел робота.</param>
+    /// <param name="at">Текущий момент.</param>
+    void Touch(string robotId, string? nodeId, DateTimeOffset at);
+
+    /// <summary>
+    /// Снимает ожидание только если робот сдвинулся. Стоящий на том же узле робот остается
+    /// в ожидании: иначе короткие отказы не набирают возраст и блокировка не детектируется.
+    /// </summary>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <param name="nodeId">Текущий узел робота или <c>null</c>, если неизвестен.</param>
+    void ClearUnlessStuck(string robotId, string? nodeId);
 
     /// <summary>
     /// Снимок живых ожиданий. Записи, не подтвержденные дольше <paramref name="stale"/>,
@@ -56,19 +80,64 @@ public sealed class TrafficWaitRegistry : ITrafficWaitRegistry
     private readonly ConcurrentDictionary<string, TrafficWait> _waits = new(StringComparer.Ordinal);
 
     /// <inheritdoc />
-    public void NoteBlocked(string robotId, Guid? resourceId, string? ownerRobotId, DateTimeOffset at)
+    public void NoteBlocked(
+        string robotId,
+        Guid? resourceId,
+        string? ownerRobotId,
+        DateTimeOffset at,
+        string? nodeId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
 
         _waits.AddOrUpdate(
             robotId,
-            _ => new TrafficWait(robotId, resourceId, ownerRobotId, at, at),
+            _ => new TrafficWait(robotId, resourceId, ownerRobotId, at, at, nodeId),
             (_, existing) => existing with
             {
                 ResourceId = resourceId ?? existing.ResourceId,
                 OwnerRobotId = ownerRobotId ?? existing.OwnerRobotId,
                 LastSeen = at,
+                NodeId = nodeId ?? existing.NodeId,
             });
+    }
+
+    /// <inheritdoc />
+    public void Touch(string robotId, string? nodeId, DateTimeOffset at)
+    {
+        if (string.IsNullOrWhiteSpace(robotId)
+            || !_waits.TryGetValue(robotId, out var wait))
+        {
+            return;
+        }
+
+        if (wait.NodeId is not null
+            && nodeId is not null
+            && string.Equals(wait.NodeId, nodeId, StringComparison.Ordinal))
+        {
+            _waits[robotId] = wait with { LastSeen = at };
+        }
+    }
+
+    /// <inheritdoc />
+    public void ClearUnlessStuck(string robotId, string? nodeId)
+    {
+        if (string.IsNullOrWhiteSpace(robotId)
+            || !_waits.TryGetValue(robotId, out var wait))
+        {
+            return;
+        }
+
+        // Робот не сменил узел: он все еще стоит там, где ему отказали, значит ожидание живое,
+        // даже если часть резервов выдали. Иначе короткие циклы ожидания не набирают возраст
+        // и детектор блокировок никогда не срабатывает.
+        if (nodeId is not null
+            && wait.NodeId is not null
+            && string.Equals(wait.NodeId, nodeId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _waits.TryRemove(robotId, out _);
     }
 
     /// <inheritdoc />

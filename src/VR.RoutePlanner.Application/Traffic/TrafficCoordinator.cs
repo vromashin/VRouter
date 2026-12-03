@@ -118,7 +118,12 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         {
             // Владелец направленного ресурса здесь не называется: детектор блокировок найдет
             // его сам по активным резервам.
-            _waits.NoteBlocked(snapshot.SerialNumber, directionRefusal.BlockedResourceId, null, now);
+            _waits.NoteBlocked(
+                snapshot.SerialNumber,
+                directionRefusal.BlockedResourceId,
+                null,
+                now,
+                snapshot.LastNodeId);
             _metrics.Refused(directionRefusal.ReasonCode);
             return directionRefusal;
         }
@@ -174,7 +179,12 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                 result.BlockedRobotId);
 
             // Отказ резерва это ожидание робота: вход детектора блокировок.
-            _waits.NoteBlocked(snapshot.SerialNumber, result.BlockedResourceId, result.BlockedRobotId, now);
+            _waits.NoteBlocked(
+                snapshot.SerialNumber,
+                result.BlockedResourceId,
+                result.BlockedRobotId,
+                now,
+                snapshot.LastNodeId);
             _metrics.Refused(TrafficReservationResult.ReasonBlocked);
 
             return TrafficReservationResult.Blocked(
@@ -184,7 +194,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         }
 
         // Резерв выдан: ожидание робота закрыто, его больше не надо разбирать как блокировку.
-        FinishWait(snapshot.SerialNumber, now);
+        FinishWait(snapshot.SerialNumber, now, snapshot.LastNodeId);
         _metrics.Reserved();
 
         // Резерв выдан: робот снят с очередей направлений и держит направление до освобождения.
@@ -212,6 +222,9 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         // Резервы робота двигаются по фактическому прогрессу: все ресурсы до последнего
         // достигнутого узла переходят в OCCUPIED либо RELEASED (ReservationProgress).
+        // Ожидание подтверждается, пока робот стоит на узле, где ему отказали.
+        _waits.Touch(snapshot.SerialNumber, snapshot.LastNodeId, _time.GetUtcNow());
+
         var changed = await _engine
             .MarkOccupiedAsync(snapshot.SerialNumber, snapshot.LastNodeSequenceId ?? 0, ct)
             .ConfigureAwait(false);
@@ -234,7 +247,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// </summary>
     /// <param name="serialNumber">Серийный номер робота.</param>
     /// <param name="now">Текущий момент.</param>
-    private void FinishWait(string serialNumber, DateTimeOffset now)
+    private void FinishWait(string serialNumber, DateTimeOffset now, string? nodeId = null)
     {
         var wait = _waits
             .Snapshot(now, TimeSpan.FromHours(1))
@@ -246,7 +259,9 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             _metrics.WaitFinished(waited, waited >= _options.Value.Traffic.MaxWaitSeconds);
         }
 
-        _waits.Clear(serialNumber);
+        // Стоящий на том же узле робот остается в ожидании: резерв ему выдали, но с места
+        // он не тронулся, значит блокировка не снята.
+        _waits.ClearUnlessStuck(serialNumber, nodeId);
     }
 
     /// <inheritdoc />

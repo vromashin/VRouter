@@ -39,6 +39,54 @@ public sealed class TrafficWaitRegistryTests
     }
 
     [Fact]
+    public async Task NoteBlocked_AcceptedReservation_KeepsWaitWhileRobotStuck()
+    {
+        var registry = new TrafficWaitRegistry();
+        registry.NoteBlocked("98002", Guid.NewGuid(), "98001", Start, "wa62");
+
+        // Робот стоит на том же узле: ожидание не снимается, иначе цикл не наберет возраст.
+        registry.ClearUnlessStuck("98002", "wa62");
+
+        var wait = Assert.Single(registry.Snapshot(Start.AddSeconds(1), TimeSpan.FromHours(1)));
+        Assert.Equal("wa62", wait.NodeId);
+    }
+
+    [Fact]
+    public void ClearUnlessStuck_RobotMoved_RemovesWait()
+    {
+        var registry = new TrafficWaitRegistry();
+        registry.NoteBlocked("98002", Guid.NewGuid(), "98001", Start, "wa62");
+
+        registry.ClearUnlessStuck("98002", "wa64");
+
+        Assert.Empty(registry.Snapshot(Start.AddSeconds(1), TimeSpan.FromHours(1)));
+    }
+
+    [Fact]
+    public void Touch_SameNode_KeepsWaitAlive()
+    {
+        var registry = new TrafficWaitRegistry();
+        registry.NoteBlocked("98002", Guid.NewGuid(), "98001", Start, "wa62");
+
+        registry.Touch("98002", "wa62", Start.AddSeconds(20));
+
+        // Подтверждение на том же узле продлевает ожидание.
+        Assert.Single(registry.Snapshot(Start.AddSeconds(25), TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public void Touch_RobotMoved_DoesNotRefresh()
+    {
+        var registry = new TrafficWaitRegistry();
+        registry.NoteBlocked("98002", Guid.NewGuid(), "98001", Start, "wa62");
+
+        registry.Touch("98002", "wa64", Start.AddSeconds(20));
+
+        // Ушел с узла: запись не продлена и истекает по возрасту.
+        Assert.Empty(registry.Snapshot(Start.AddSeconds(25), TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
     public void Clear_RemovesWait()
     {
         var registry = new TrafficWaitRegistry();

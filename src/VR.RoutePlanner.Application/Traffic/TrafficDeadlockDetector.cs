@@ -41,15 +41,20 @@ public static class TrafficDeadlockDetector
                 group => group.Key,
                 group => group.OrderBy(reservation => reservation.StartTime).First().RobotId);
 
-        // Ожидание сводится к паре «робот, кто держит его ресурс». Ожидания без известного
-        // владельца (например, отказ по резерву, который уже освобожден) в граф не идут.
+        // Ожидание сводится к паре «робот, кто держит его ресурс». Владелец берется из текущих
+        // резервов: сохраненный при отказе владелец мог уже уехать, и опираться на него нельзя -
+        // иначе снятая блокировка выглядела бы живой.
         var next = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var wait in waits)
         {
-            var owner = wait.OwnerRobotId;
-            if (string.IsNullOrWhiteSpace(owner) && wait.ResourceId is { } resourceId)
+            string? owner = null;
+            if (wait.ResourceId is { } resourceId && owners.TryGetValue(resourceId, out var current))
             {
-                owners.TryGetValue(resourceId, out owner);
+                owner = current;
+            }
+            else if (wait.OwnerRobotId is { } stored)
+            {
+                owner = stored;
             }
 
             if (string.IsNullOrWhiteSpace(owner)

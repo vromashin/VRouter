@@ -102,7 +102,12 @@ public sealed class TrafficCoordinatorTests
             TrafficFixtures.Snapshot("98002", lastNodeSequenceId: 0),
             TrafficFixtures.Plan(6),
             CancellationToken.None)).Accepted);
-        Assert.Empty(waits.Snapshot(Start, TimeSpan.FromMinutes(1)));
+
+        // Запись ожидания живет, пока робот не сдвинулся, но граф блокировки строится
+        // по текущим резервам: освобожденный ресурс цикла не дает.
+        var active = await engine.GetAllActiveAsync(CancellationToken.None);
+        var alive = waits.Snapshot(Start, TimeSpan.FromMinutes(1));
+        Assert.Empty(TrafficDeadlockDetector.Find(alive, active));
     }
 
     [Fact]
