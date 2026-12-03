@@ -1239,6 +1239,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         }
 
         await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
+        await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
 
         // Телеметрия этапа 4.5: фактические показатели, остановки, пробег, статус и фактические
         // метки участков дописываются в строки, заведенные при создании заказа.
@@ -1262,6 +1263,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         if (order is null || !ActiveStatuses.Contains(order.Status))
         {
             await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
+            await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
             return null;
         }
 
@@ -1273,6 +1275,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         {
             // Точного совпадения с целью плана нет: заказ не трогаем, чтобы не закрыть чужой.
             await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
+            await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
             return null;
         }
 
