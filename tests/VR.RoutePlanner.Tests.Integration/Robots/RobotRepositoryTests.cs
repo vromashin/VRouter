@@ -116,6 +116,61 @@ public sealed class RobotRepositoryTests
     }
 
     [SkippableFact]
+    public async Task SaveAsync_StaleUpdateId_KeepsNewerNumberInDatabase()
+    {
+        var factory = await CreateFactoryAsync();
+        var repository = new RobotOrderRepository(factory);
+        var serial = $"test-{Guid.NewGuid():N}"[..24];
+        var orderId = $"ORD_T{Guid.NewGuid():N}"[..20];
+        var created = DateTimeOffset.UtcNow;
+
+        try
+        {
+            // Робот уже работает по обновлению 3, в базе 3.
+            var current = new RobotOrder(
+                orderId,
+                serial,
+                3,
+                RobotOrderStatuses.Executing,
+                "{\"nodes\":[]}",
+                0,
+                "wa129",
+                null,
+                created,
+                created,
+                created,
+                null,
+                null,
+                [new RobotOrderNode(orderId, 0, "wa100", true, true, 0)]);
+
+            await repository.SaveAsync(current, CancellationToken.None);
+
+            // Устаревшая копия (снята до публикации) пытается записать 2 и свой статус.
+            await repository.SaveAsync(
+                current with
+                {
+                    OrderUpdateId = 2,
+                    Status = RobotOrderStatuses.Failed,
+                    CompletedAt = created.AddSeconds(5),
+                    FailureReason = "PROGRESS_TIMEOUT",
+                },
+                CancellationToken.None);
+
+            var latest = await repository.GetLatestAsync(serial, CancellationToken.None);
+            Assert.NotNull(latest);
+
+            // Номер не откатился, но терминальный статус и причина сохранены.
+            Assert.Equal(3, latest!.OrderUpdateId);
+            Assert.Equal(RobotOrderStatuses.Failed, latest.Status);
+            Assert.Equal("PROGRESS_TIMEOUT", latest.FailureReason);
+        }
+        finally
+        {
+            await DeleteOrderAsync(factory, orderId);
+        }
+    }
+
+    [SkippableFact]
     public async Task NextAsync_AfterInsertedOrder_IncrementsNumber()
     {
         var factory = await CreateFactoryAsync();

@@ -41,6 +41,20 @@ public sealed class RobotOrderRepository : IRobotOrderRepository
             row = new RobotOrderRecord { OrderId = order.OrderId };
             context.RobotOrders.Add(row);
         }
+        else if (order.OrderUpdateId < row.OrderUpdateId)
+        {
+            // Запись устарела: номер обновления в базе больше. Так бывает, когда таймаут или
+            // провал работают с копией заказа, снятой до публикации следующего участка.
+            // Номер, план и узлы не переписываем, иначе робот уже работает по обновлению N+1,
+            // а база откатывается на N и сверка блокирует дальнейшую выдачу.
+            // Статус при этом сохраняем: терминальный переход важнее.
+            row.Status = order.Status;
+            row.CompletedAt = order.CompletedAt ?? row.CompletedAt;
+            row.FailureReason = order.FailureReason ?? row.FailureReason;
+
+            await context.SaveChangesAsync(ct).ConfigureAwait(false);
+            return;
+        }
 
         row.AgvSerialNumber = order.AgvSerialNumber;
         row.OrderUpdateId = order.OrderUpdateId;
