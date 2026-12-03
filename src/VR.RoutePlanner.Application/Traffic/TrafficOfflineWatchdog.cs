@@ -94,16 +94,16 @@ public sealed class TrafficOfflineWatchdog
             return TrafficWatchdogResult.Empty;
         }
 
-        var alive = (await _states.GetAllAsync(ct).ConfigureAwait(false))
-            .Select(snapshot => snapshot.SerialNumber)
-            .ToHashSet(StringComparer.Ordinal);
+        var alive = (await _states.GetLastSeenAsync(ct).ConfigureAwait(false));
 
         var alarmed = new List<string>();
         var released = new List<string>();
 
         foreach (var robot in owners)
         {
-            if (alive.Contains(robot))
+            // Молчание считается по времени последнего состояния, а не по фильтру
+            // AgvMonitoring:StaleStateSeconds: тот задается под карту и может быть большим.
+            if (alive.TryGetValue(robot, out var seen) && (now - seen).TotalSeconds < options.SilentAlarmSeconds)
             {
                 Forget(robot);
                 continue;
@@ -111,9 +111,16 @@ public sealed class TrafficOfflineWatchdog
 
             if (!_silentSince.TryGetValue(robot, out var since))
             {
-                // Первый тик молчания: отсчет начинается здесь, а не по времени последнего
-                // state: выборка состояния отбрасывает устаревшие снимки и их время теряется.
-                _silentSince[robot] = now;
+                // Молчание считается от времени последнего состояния; если его нет вовсе,
+                // отсчет начинается с этого тика.
+                since = alive.TryGetValue(robot, out var last) ? last : now;
+                _silentSince[robot] = since;
+            }
+
+            if (alive.TryGetValue(robot, out var fresh) && fresh > since)
+            {
+                // Состояние пришло: робот жив, отсчет снимается.
+                _silentSince[robot] = fresh;
                 continue;
             }
 

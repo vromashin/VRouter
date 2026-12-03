@@ -20,4 +20,15 @@ public interface IRobotStateReader
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Снимки по серийному номеру.</returns>
     Task<IReadOnlyCollection<RobotSnapshot>> GetAllAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Отдает время последнего полученного состояния по роботам без фильтра свежести.
+    ///
+    /// Нужно сторожу офлайна: <see cref="GetAllAsync"/> отбрасывает устаревшие снимки по
+    /// <c>AgvMonitoring:StaleStateSeconds</c>, а этот параметр задается под карту и на стенде
+    /// может быть большим. Молчание робота сторож измеряет сам, по своим порогам.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Серийный номер → момент последнего состояния.</returns>
+    Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct);
 }

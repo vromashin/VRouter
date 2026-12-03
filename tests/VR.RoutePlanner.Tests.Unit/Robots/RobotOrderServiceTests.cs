@@ -658,6 +658,28 @@ public sealed class RobotOrderStateMachineTests
     }
 
     [Fact]
+    public async Task CheckTimeouts_LongTrafficWait_FailsOrderWithTrafficWaitTimeout()
+    {
+        var (service, orders, time, states) = RobotOrderServiceTests.Create();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
+        orders.Orders[order.OrderId] = order;
+
+        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now);
+        states.Snapshots[OrderTestData.Serial] = state;
+        await service.ApplyStateAsync(state, CancellationToken.None);
+        service.NoteTrafficWait(order.OrderId, time.Now);
+
+        // Держатель ресурса застрял: ожидание дольше предела снимает заказ, чтобы WMS выдала его заново.
+        time.Now = time.Now.AddSeconds(601);
+        states.Snapshots[OrderTestData.Serial] = state with { ReceivedAt = time.Now };
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(1, failed);
+        Assert.Equal(RobotOrderService.ReasonTrafficWaitTimeout, orders.Orders[order.OrderId].FailureReason);
+    }
+
+    [Fact]
     public async Task CheckTimeouts_GrowingLastNodeId_KeepsExecuting()    {
         var (service, orders, time, states) = RobotOrderServiceTests.Create(nodes: 5, releasedNodes: 5);
         var order = OrderTestData.Order(

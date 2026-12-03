@@ -21,6 +21,14 @@ public interface IRobotSessionRepository
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Состояние либо <c>null</c>, если робот еще не писал.</returns>
     Task<RobotSession?> GetAsync(string agvSerialNumber, CancellationToken ct);
+
+    /// <summary>
+    /// Читает состояния всех роботов: нужно сторожу офлайна, чтобы измерить молчание
+    /// без фильтра <c>StaleStateSeconds</c>.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Состояния всех роботов, которые уже писали.</returns>
+    Task<IReadOnlyList<RobotSession>> GetAllAsync(CancellationToken ct);
 }
 
 /// <summary>

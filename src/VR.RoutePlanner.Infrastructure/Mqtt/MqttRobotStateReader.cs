@@ -103,6 +103,17 @@ public sealed class MqttRobotStateReader : IRobotStateReader, IRobotVisualizatio
         return Task.FromResult<IReadOnlyCollection<RobotSnapshot>>(_snapshots.Values.ToArray());
     }
 
+    /// <inheritdoc />
+    public Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        IReadOnlyDictionary<string, DateTimeOffset> seen = _snapshots
+            .ToDictionary(pair => pair.Key, pair => pair.Value.ReceivedAt, StringComparer.Ordinal);
+
+        return Task.FromResult(seen);
+    }
+
     /// <summary>
     /// Подключается к брокеру и подписывается на состояние роботов; при обрыве переподключается.
     /// </summary>

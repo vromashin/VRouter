@@ -72,4 +72,26 @@ public sealed class RobotSessionRepository : IRobotSessionRepository
                 row.StateJson,
                 row.UpdatedAt);
     }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<RobotSession>> GetAllAsync(CancellationToken ct)
+    {
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+        var rows = await context.RobotSessions
+            .AsNoTracking()
+            .OrderBy(item => item.AgvSerialNumber)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        return rows
+            .Select(row => new RobotSession(
+                row.AgvSerialNumber,
+                row.Manufacturer,
+                row.ProtocolVersion,
+                row.ConnectionState,
+                row.LastSeenAt,
+                row.StateJson,
+                row.UpdatedAt))
+            .ToList();
+    }
 }

@@ -114,6 +114,10 @@ public sealed class TelemetryWarehouseStateTests
 
         public Task<IReadOnlyCollection<RobotSnapshot>> GetAllAsync(CancellationToken ct) =>
             Task.FromResult(_states);
+
+        public Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyDictionary<string, DateTimeOffset>>(_states
+                .ToDictionary(state => state.SerialNumber, state => state.ReceivedAt, StringComparer.Ordinal));
     }
 
     /// <summary>Резервы: отдает заданный список и считает обращения.</summary>

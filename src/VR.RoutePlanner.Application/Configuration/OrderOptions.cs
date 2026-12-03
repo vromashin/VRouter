@@ -32,6 +32,13 @@ public sealed class OrderOptions
     /// </summary>
     public double TrafficWaitAlarmSeconds { get; set; } = 120;
 
+    /// <summary>
+    /// Ожидание чужого ресурса трафика, после которого заказ проваливается с
+    /// <c>TRAFFIC_WAIT_TIMEOUT</c>, секунды. Значение больше <see cref="TrafficWaitAlarmSeconds"/>:
+    /// сначала тревога, затем снятие заказа, чтобы WMS выдала его повторно.
+    /// </summary>
+    public double TrafficWaitMaxSeconds { get; set; } = 600;
+
     /// <summary>Производитель робота для топиков и заказа.</summary>
     public string Manufacturer { get; set; } = "Tuskrobots";
 
@@ -83,6 +90,11 @@ public sealed class OrderOptions
         if (TrafficWaitAlarmSeconds <= 0)
         {
             return $"Routing:Order:TrafficWaitAlarmSeconds должен быть больше нуля, получено {TrafficWaitAlarmSeconds}.";
+        }
+
+        if (TrafficWaitMaxSeconds <= TrafficWaitAlarmSeconds)
+        {
+            return $"Routing:Order:TrafficWaitMaxSeconds должен быть больше TrafficWaitAlarmSeconds ({TrafficWaitAlarmSeconds}), получено {TrafficWaitMaxSeconds}.";
         }
 
         if (string.IsNullOrWhiteSpace(Manufacturer))

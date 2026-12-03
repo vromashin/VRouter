@@ -123,6 +123,27 @@ public sealed class DatabaseRobotStateReader : IRobotStateReader
         return result.Values.ToArray();
     }
 
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct)
+    {
+        var seen = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+
+        foreach (var snapshot in await _memory.GetLastSeenAsync(ct).ConfigureAwait(false))
+        {
+            seen[snapshot.Key] = snapshot.Value;
+        }
+
+        foreach (var session in await _sessions.GetAllAsync(ct).ConfigureAwait(false))
+        {
+            if (!seen.TryGetValue(session.AgvSerialNumber, out var known) || session.LastSeenAt > known)
+            {
+                seen[session.AgvSerialNumber] = session.LastSeenAt;
+            }
+        }
+
+        return seen;
+    }
+
     private static RobotSnapshot ToSnapshot(RobotSession session)
     {
         if (!string.IsNullOrWhiteSpace(session.StateJson)

@@ -187,5 +187,8 @@ public sealed class RobotSessionStateTests
 
         public Task<RobotSession?> GetAsync(string agvSerialNumber, CancellationToken ct) =>
             Task.FromResult(Sessions.GetValueOrDefault(agvSerialNumber));
+
+        public Task<IReadOnlyList<RobotSession>> GetAllAsync(CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<RobotSession>>(Sessions.Values.ToList());
     }
 }

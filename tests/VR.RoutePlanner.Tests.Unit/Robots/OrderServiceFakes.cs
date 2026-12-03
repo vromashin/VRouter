@@ -182,6 +182,10 @@ internal sealed class FakeStateReader : IRobotStateReader
 
     public Task<IReadOnlyCollection<RobotSnapshot>> GetAllAsync(CancellationToken ct) =>
         Task.FromResult<IReadOnlyCollection<RobotSnapshot>>(Snapshots.Values.ToList());
+
+    public Task<IReadOnlyDictionary<string, DateTimeOffset>> GetLastSeenAsync(CancellationToken ct) =>
+        Task.FromResult<IReadOnlyDictionary<string, DateTimeOffset>>(Snapshots
+            .ToDictionary(pair => pair.Key, pair => pair.Value.ReceivedAt, StringComparer.Ordinal));
 }
 
 internal sealed class FakeNumberSource : IRobotOrderNumberSource

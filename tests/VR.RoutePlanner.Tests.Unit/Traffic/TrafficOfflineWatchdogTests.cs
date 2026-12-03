@@ -24,15 +24,33 @@ public sealed class TrafficOfflineWatchdogTests
     {
         var (watchdog, engine, states, time) = Create();
         await ReserveAsync(engine, time.Now);
+
+        // Робот присылает состояние: момент последнего state свежий относительно проверки.
+        time.Now = Start.AddSeconds(600);
         states.Snapshots[Robot] = Snapshot(time.Now);
 
-        time.Now = Start.AddSeconds(600);
         var result = await watchdog.SweepAsync(CancellationToken.None);
 
         Assert.Empty(result.Alarmed);
         Assert.Empty(result.Released);
         Assert.Empty(engine.Releases);
         Assert.Single(engine.Rows);
+    }
+
+    [Fact]
+    public async Task Sweep_StaleState_SilenceCountedFromLastSeen()
+    {
+        var (watchdog, engine, states, time) = Create();
+        await ReserveAsync(engine, time.Now);
+
+        // Последнее состояние было минуту назад: молчание считается от него, а не от первого тика.
+        states.Snapshots[Robot] = Snapshot(Start);
+
+        time.Now = Start.AddSeconds(65);
+        var result = await watchdog.SweepAsync(CancellationToken.None);
+
+        Assert.Empty(result.Released);
+        Assert.Equal([Robot], result.Alarmed);
     }
 
     [Fact]
@@ -104,17 +122,17 @@ public sealed class TrafficOfflineWatchdogTests
         time.Now = Start.AddSeconds(61);
         await watchdog.SweepAsync(CancellationToken.None);
 
-        // Робот вернулся: отметки молчания сняты, резервы остались.
+        // Робот вернулся: отсчет молчания снят, резервы остались.
         states.Snapshots[Robot] = Snapshot(time.Now);
         await watchdog.SweepAsync(CancellationToken.None);
         Assert.Single(engine.Rows);
 
-        // Ушел снова: отсчет пошел заново, принудительного снятия нет.
+        // Ушел снова: отсчет идет от последнего состояния, значит снимать резервы еще рано.
         states.Snapshots.Clear();
         time.Now = Start.AddSeconds(200);
         await watchdog.SweepAsync(CancellationToken.None);
 
-        time.Now = Start.AddSeconds(400);
+        time.Now = Start.AddSeconds(300);
         var result = await watchdog.SweepAsync(CancellationToken.None);
 
         Assert.Empty(result.Released);

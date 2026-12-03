@@ -35,6 +35,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <summary>Код причины отказа при взаимной блокировке трафика.</summary>
     public const string ReasonTrafficDeadlock = "TRAFFIC_DEADLOCK";
 
+    /// <summary>Код причины отказа при слишком долгом ожидании чужого ресурса трафика.</summary>
+    public const string ReasonTrafficWaitTimeout = "TRAFFIC_WAIT_TIMEOUT";
+
     /// <summary>Код причины отказа при ошибке робота в <c>state</c>.</summary>
     public const string ReasonRobotError = "ROBOT_ERROR";
 
@@ -2008,7 +2011,17 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 reason = ReasonUpdateNotAccepted;
             }
             else if (order.Status == RobotOrderStatuses.Executing
-                && !IsWaitingForTraffic(order, now, options)
+                && IsWaitingForTraffic(order, now, options))
+            {
+                // Ожидание чужого ресурса трафика заказ не проваливает, но и бесконечным быть
+                // не может: если держатель ресурса застрял, заказ снимается с отдельной причиной,
+                // чтобы WMS выдала его повторно, а не ждала молча.
+                if (WaitSeconds(order, now) > options.TrafficWaitMaxSeconds)
+                {
+                    reason = ReasonTrafficWaitTimeout;
+                }
+            }
+            else if (order.Status == RobotOrderStatuses.Executing
                 && (now - LastProgressAt(order)).TotalSeconds > options.ProgressTimeoutSeconds)
             {
                 // АС-9: таймаут отсчитывается от последнего прогресса, а не от AcceptedAt.
@@ -2041,6 +2054,18 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _progress.TryGetValue(order.OrderId, out var tracked)
             ? tracked.At
             : order.AcceptedAt ?? order.SentAt ?? order.CreatedAt;
+
+    /// <summary>
+    /// Сколько секунд заказ ждет чужой ресурс трафика. Для заказа без отметки ожидания
+    /// возвращает 0.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <returns>Секунды ожидания.</returns>
+    private double WaitSeconds(RobotOrder order, DateTimeOffset now) =>
+        _trafficWaitSince.TryGetValue(order.OrderId, out var since)
+            ? Math.Max(0, (now - since).TotalSeconds)
+            : 0;
 
     /// <summary>
     /// Идет ли ожидание чужого ресурса трафика: робот стоит, потому что дорогу держит другой робот.
