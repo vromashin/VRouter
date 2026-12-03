@@ -2132,14 +2132,13 @@ public sealed class RobotOrderService : IRobotOrderFailure
         }
 
         // Продолжение участка выдает именно ExtendSegmentAsync: именно там резервируется
-        // горизонт следующего участка. Повтор через OnStateAsync ничего бы не выдал.
-        if (_segmentFlow is null)
-        {
-            return;
-        }
+        // горизонт следующего участка. Если режим участков выключен, повторяем резерв горизонта
+        // целиком: порядок отказа тот же.
+        var advanced = _segmentFlow is null
+            ? await RetryHorizonAsync(order, snapshot, ct).ConfigureAwait(false)
+            : await RetrySegmentAsync(order, snapshot, ct).ConfigureAwait(false);
 
-        var extended = await ExtendSegmentAsync(order, snapshot, _segmentFlow, ct).ConfigureAwait(false);
-        if (ReferenceEquals(extended, order))
+        if (!advanced)
         {
             return;
         }
@@ -2154,11 +2153,41 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 _time.GetUtcNow());
 
             _logger.LogInformation(
-                "Заказ {OrderId}: путь освободился, участок выдан повторно, робот продолжает",
+                "Заказ {OrderId}: путь освободился, резерв выдан повторно, робот продолжает",
                 order.OrderId);
         }
 
         _trafficWaitReported.TryRemove(order.OrderId, out _);
+    }
+
+    /// <summary>
+    /// Повторяет резерв горизонта заказа в режиме без участков.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если резерв выдан.</returns>
+    private async Task<bool> RetryHorizonAsync(RobotOrder order, RobotSnapshot snapshot, CancellationToken ct)
+    {
+        var result = await _traffic
+            .TryReserveForOrderAsync(snapshot, order.PlanJson, ct)
+            .ConfigureAwait(false);
+
+        return result.Accepted;
+    }
+
+    /// <summary>
+    /// Повторяет выдачу следующего участка: в режиме участков горизонт резервируется там.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns><c>true</c>, если участок выдан.</returns>
+    private async Task<bool> RetrySegmentAsync(RobotOrder order, RobotSnapshot snapshot, CancellationToken ct)
+    {
+        var extended = await ExtendSegmentAsync(order, snapshot, _segmentFlow!, ct).ConfigureAwait(false);
+
+        return !ReferenceEquals(extended, order);
     }
 
     /// <summary>
