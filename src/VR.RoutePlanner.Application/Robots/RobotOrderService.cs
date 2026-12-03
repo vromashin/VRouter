@@ -310,6 +310,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // повторяет задачу, робот встает на том же месте и снова блокирует соседей.
         if (_quarantine.IsQuarantined(serialNumber, now))
         {
+            _logger.LogWarning(
+                "Заказ роботу {Serial} отклонен: карантин после провала заказа, до снятия новый заказ не выдается",
+                serialNumber);
+
             throw new OrderRejectedException(
                 ReasonRobotQuarantined,
                 $"Робот {serialNumber} на карантине после провала заказа: новый заказ не выдается.");
@@ -318,6 +322,12 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var current = await _orders.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
         if (current is not null && ActiveStatuses.Contains(current.Status))
         {
+            _logger.LogWarning(
+                "Заказ роботу {Serial} отклонен: активен заказ {OrderId} в статусе {Status}",
+                serialNumber,
+                current.OrderId,
+                current.Status);
+
             throw new OrderInProgressException(current.OrderId, current.Status);
         }
 
