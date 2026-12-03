@@ -2033,6 +2033,13 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 await _orders.SaveAsync(order, ct).ConfigureAwait(false);
             }
 
+            if (order.Status == RobotOrderStatuses.Executing && snapshot is not null)
+            {
+                // Стоящий робот новых state не присылает, поэтому ожидание не закончится само:
+                // пробуем резерв заново каждый тик. Держатель мог уехать, и путь уже свободен.
+                await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
+            }
+
             if (order.Status == RobotOrderStatuses.Sent
                 && order.SentAt is not null
                 && (now - order.SentAt.Value).TotalSeconds > options.AcceptTimeoutSeconds)
@@ -2108,6 +2115,47 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _progress.TryGetValue(order.OrderId, out var tracked)
             ? tracked.At
             : order.AcceptedAt ?? order.SentAt ?? order.CreatedAt;
+
+    /// <summary>
+    /// Повторяет запрос резерва для стоящего робота. Робот, который ждет чужой ресурс, новых
+    /// <c>state</c> не присылает, поэтому без повтора ожидание не закончится даже после того,
+    /// как держатель уехал. Успешный резерв снимает отметку ожидания.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task RetryTrafficAsync(RobotOrder order, RobotSnapshot? snapshot, CancellationToken ct)
+    {
+        if (snapshot is null || string.IsNullOrWhiteSpace(order.PlanJson))
+        {
+            return;
+        }
+
+        var result = await _traffic
+            .OnStateAsync(snapshot, order.PlanJson, ct)
+            .ConfigureAwait(false);
+
+        if (result.Accepted)
+        {
+            // Резерв выдан: ожидание закончилось. Отсчет отсутствия прогресса начинается заново
+            // только если робот действительно ждал: иначе стоящий робот никогда не получит
+            // PROGRESS_TIMEOUT, потому что повтор каждую проверку выдавал бы резерв заново.
+            var wasWaiting = _trafficWaitSince.TryRemove(order.OrderId, out _);
+            _trafficWaitReported.TryRemove(order.OrderId, out _);
+
+            if (wasWaiting)
+            {
+                _progress[order.OrderId] = new OrderProgress(
+                    snapshot.LastNodeId,
+                    snapshot.LastNodeSequenceId,
+                    _time.GetUtcNow());
+
+                _logger.LogInformation(
+                    "Заказ {OrderId}: путь освободился, резерв выдан повторно, робот продолжает",
+                    order.OrderId);
+            }
+        }
+    }
 
     /// <summary>
     /// Сколько секунд заказ ждет чужой ресурс трафика. Для заказа без отметки ожидания
