@@ -549,7 +549,11 @@ public sealed class ReservationEngine : IReservationEngine
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
+        // Истечение по времени применяется только к узловым резервам. Рёберный резерв
+        // освобождается исключительно по факту проезда: робот может стоять в коридоре долго
+        // (ожидание, затор), и снятие резерва по таймеру пускает туда встречного.
         var expired = active
+            .Where(row => row.Kind == (short)TrafficResourceKind.EXCLUSIVE)
             .Where(row =>
                 (row.Status == (short)ReservationStatus.Reserved && row.UpdatedAt <= reservedLimit)
                 || (row.Status == (short)ReservationStatus.Occupied && row.UpdatedAt <= occupiedLimit))

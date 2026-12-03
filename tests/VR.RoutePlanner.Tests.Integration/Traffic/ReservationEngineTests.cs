@@ -228,11 +228,14 @@ public sealed class ReservationEngineTests
                 CancellationToken.None);
             Assert.True(first.Accepted, $"Первый направленный резерв не выдан: {first.BlockedResourceId}.");
 
-            // То же направление проходит, ограничение БД действует только на эксклюзивные строки.
+            // Коридор занимает один робот за раз: попутный вход тоже блокируется,
+            // пока предыдущий не выехал (консервативный инвариант).
             var same = await engine.TryReserveAsync(
                 new ReservationRequest(alongAgain, "TSK:D2", map, [DirectionalWindow(ReservationDirections.AlongAxis)]),
                 CancellationToken.None);
-            Assert.True(same.Accepted, $"Одинаковое направление заблокировано: {same.BlockedRobotId}.");
+            Assert.False(same.Accepted, "Попутное движение по занятому коридору должно блокироваться.");
+            Assert.Equal(resource, same.BlockedResourceId);
+            Assert.Equal(along, same.BlockedRobotId);
 
             var opposite = await engine.TryReserveAsync(
                 new ReservationRequest(against, "TSK:D3", map, [DirectionalWindow(ReservationDirections.AgainstAxis)]),
@@ -246,8 +249,8 @@ public sealed class ReservationEngineTests
                 .Where(row => row.ResourceId == resource)
                 .Select(row => row.Direction)
                 .ToListAsync();
-            Assert.Equal(2, directions.Count);
-            Assert.All(directions, direction => Assert.Equal(ReservationDirections.AlongAxis, direction));
+            Assert.Single(directions);
+            Assert.Equal(ReservationDirections.AlongAxis, directions[0]);
         }
         finally
         {
@@ -284,22 +287,24 @@ public sealed class ReservationEngineTests
                 new ReservationRequest(first, "TSK:P1", map, [ParallelWindow()]), CancellationToken.None);
             Assert.True(accepted.Accepted, $"Первый параллельный резерв не выдан: {accepted.BlockedResourceId}.");
 
+            // Коридор занимает один робот: второй блокируется сразу, вместимость не используется.
             var secondResult = await engine.TryReserveAsync(
                 new ReservationRequest(second, "TSK:P2", map, [ParallelWindow()]), CancellationToken.None);
-            Assert.True(secondResult.Accepted, $"Вместимость 2 не исчерпана: {secondResult.BlockedRobotId}.");
+            Assert.False(secondResult.Accepted, "Второй робот не должен войти в занятый коридор.");
+            Assert.Equal(resource, secondResult.BlockedResourceId);
+            Assert.Equal(first, secondResult.BlockedRobotId);
 
             var thirdResult = await engine.TryReserveAsync(
                 new ReservationRequest(third, "TSK:P3", map, [ParallelWindow()]), CancellationToken.None);
 
             Assert.False(thirdResult.Accepted);
             Assert.Equal(resource, thirdResult.BlockedResourceId);
-            Assert.Contains(thirdResult.BlockedRobotId, new[] { first, second });
 
             var owners = await context.Reservations
                 .Where(row => row.ResourceId == resource)
                 .Select(row => row.RobotId)
                 .ToListAsync();
-            Assert.Equal(2, owners.Count);
+            Assert.Single(owners);
         }
         finally
         {

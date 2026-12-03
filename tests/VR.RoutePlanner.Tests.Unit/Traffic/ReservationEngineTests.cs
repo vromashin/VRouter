@@ -134,6 +134,34 @@ public sealed class ReservationEngineTests
     }
 
     [Fact]
+    public async Task SweepExpiredAsync_DoesNotExpireEdgeReservations()
+    {
+        using var fixture = Fixture.Create();
+        var edge = Guid.NewGuid();
+        var node = Guid.NewGuid();
+
+        // Рёберный резерв старый, но робот может стоять в коридоре долго: по времени не снимаем.
+        await fixture.SeedReservationAsync(
+            Robot, Order, edge, ReservationStatus.Occupied,
+            Start, Start.AddMinutes(10), updatedAt: Start,
+            kind: TrafficResourceKind.PARALLEL);
+
+        // Узловой резерв с тем же возрастом истекает как раньше.
+        await fixture.SeedReservationAsync(
+            Robot, Order, node, ReservationStatus.Occupied,
+            Start, Start.AddMinutes(10), updatedAt: Start,
+            kind: TrafficResourceKind.EXCLUSIVE);
+
+        var expired = await fixture.Engine.SweepExpiredAsync(Start.AddSeconds(700), CancellationToken.None);
+
+        Assert.Equal(1, expired);
+
+        var rows = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Occupied, rows[edge].Status);
+        Assert.Equal((short)ReservationStatus.Expired, rows[node].Status);
+    }
+
+    [Fact]
     public async Task SweepExpiredAsync_ExpiresOverdueAndWarns()
     {
         using var fixture = Fixture.Create();
@@ -241,7 +269,7 @@ public sealed class ReservationEngineTests
     }
 
     [Fact]
-    public async Task TryReserveAsync_DirectionalSameDirection_Accepted()
+    public async Task TryReserveAsync_DirectionalSameDirection_BlockedByCorridorRule()
     {
         using var fixture = Fixture.Create();
         var resource = Guid.NewGuid();
@@ -263,8 +291,8 @@ public sealed class ReservationEngineTests
             ]),
             CancellationToken.None);
 
-        Assert.True(result.Accepted, $"Одинаковое направление не должно блокироваться: {result.BlockedRobotId}.");
-        Assert.Equal(2, (await fixture.ReadReservationsAsync()).Count);
+        // Коридор занимает один робот за раз: попутное движение тоже ждет освобождения.
+        Assert.False(result.Accepted, "Попутное движение по занятому коридору блокируется.");
     }
 
     [Fact]
@@ -300,7 +328,7 @@ public sealed class ReservationEngineTests
     }
 
     [Fact]
-    public async Task TryReserveAsync_ParallelBelowCapacity_Accepted()
+    public async Task TryReserveAsync_ParallelCapacity_DoesNotAllowSecondRobot()
     {
         using var fixture = Fixture.Create();
         var resource = Guid.NewGuid();
@@ -321,7 +349,8 @@ public sealed class ReservationEngineTests
             ]),
             CancellationToken.None);
 
-        Assert.True(result.Accepted, $"Вместимость параллельного ресурса не исчерпана: {result.BlockedRobotId}.");
+        // Вместимость больше единицы больше не используется: коридор занимает один робот.
+        Assert.False(result.Accepted, "Вместимость не разрешает второму роботу войти в занятый коридор.");
     }
 
     [Fact]

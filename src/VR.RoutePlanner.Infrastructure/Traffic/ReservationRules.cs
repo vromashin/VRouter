@@ -5,10 +5,12 @@ using VR.RoutePlanner.Infrastructure.Persistence;
 namespace VR.RoutePlanner.Infrastructure.Traffic;
 
 /// <summary>
-/// Правила вида ресурса, которые ограничение <c>EX_vrt_Reservation_Resource_Time</c> не выражает:
-/// встречные направления на направленном ресурсе, вместимость параллельного ресурса и конфликты
-/// соседних ресурсов из <c>vrt_TrafficConflict</c>. Проверка идет в транзакции выдачи резервов
-/// после <c>SELECT ... FOR UPDATE</c> по строке ресурса, поэтому видит чужие зафиксированные окна.
+/// Правила вида ресурса, которые ограничение <c>EX_vrt_Reservation_Resource_Time</c> не выражает.
+/// Для рёберных ресурсов принят консервативный инвариант: в коридоре находится один робот,
+/// направление и вместимость не учитываются, пока вычисление направления не станет достоверным.
+/// Проверка идет в транзакции выдачи резервов после <c>SELECT ... FOR UPDATE</c> по строке ресурса,
+/// поэтому видит чужие зафиксированные окна. Соседи из <c>vrt_TrafficConflict</c> тоже блокируют.
+/// Рёберные резервы не истекают по времени: их освобождает прогресс проезда или отмена заказа.
 /// </summary>
 public static class ReservationRules
 {
@@ -40,36 +42,40 @@ public static class ReservationRules
 
         // Встречное движение запрещено на любом реберном ресурсе и проверяется без учета
         // пересечения окон: робот, который уже занял коридор, держит его до фактического выезда.
-        // Иначе два робота с разными прогнозами времени оба получают разрешение и встречаются.
-        var onResource = active
+        // Направленные и параллельные ресурсы занимаются по одному роботу за раз,
+        // независимо от направления и без учета пересечения окон. Приоритет - безопасность:
+        // вычисленное направление может ошибаться, а робот, занявший коридор, должен
+        // освободить его только по факту выезда. Вместимость больше единицы так не работает,
+        // это осознанное упрощение до появления достоверного направления.
+        var occupied = active
             .Where(row => row.ResourceId == window.ResourceId
                 && IsActive(row)
-                && !IsOwn(row, robotId, orderId))
+                && !IsOwn(row, robotId))
             .ToList();
 
-        var opposite = Opposite(window, onResource);
-        if (opposite.Count > 0)
+        if (occupied.Count > 0)
         {
-            return Earliest(opposite);
+            return Earliest(occupied);
         }
 
-        var candidates = active
-            .Where(row => IsActive(row)
-                && !IsOwn(row, robotId, orderId)
-                && Overlaps(window, row))
-            .ToList();
-
-        if (candidates.Count == 0)
+        // Соседние ресурсы из матрицы конфликтов тоже держат коридор: занятый сосед
+        // означает, что проезд через пересечение или узкое место невозможен.
+        var neighbours = Neighbours(window.ResourceId, conflicts);
+        if (neighbours.Count > 0)
         {
-            return null;
+            var blocked = active
+                .Where(row => neighbours.Contains(row.ResourceId)
+                    && IsActive(row)
+                    && !IsOwn(row, robotId))
+                .ToList();
+
+            if (blocked.Count > 0)
+            {
+                return Earliest(blocked);
+            }
         }
 
-        return window.Kind switch
-        {
-            TrafficResourceKind.DIRECTIONAL => DirectionalConflict(window, candidates, conflicts),
-            TrafficResourceKind.PARALLEL => CapacityConflict(window, candidates),
-            _ => null,
-        };
+        return null;
     }
 
     /// <summary>Активные резервы на том же ресурсе с другим направлением проезда.</summary>
@@ -180,9 +186,12 @@ public static class ReservationRules
         row.Status == (short)ReservationStatus.Reserved
         || row.Status == (short)ReservationStatus.Occupied;
 
-    private static bool IsOwn(ReservationRecord row, string robotId, string orderId) =>
-        string.Equals(row.RobotId, robotId, StringComparison.Ordinal)
-        && string.Equals(row.OrderId, orderId, StringComparison.Ordinal);
+    /// <summary>
+    /// Свои резервы не мешают: сравнение идет по роботу. Заказ не учитывается намеренно,
+    /// иначе робот блокирует сам себя при перепланировании в новый заказ.
+    /// </summary>
+    private static bool IsOwn(ReservationRecord row, string robotId) =>
+        string.Equals(row.RobotId, robotId, StringComparison.Ordinal);
 
     private static bool Overlaps(ReservationWindow window, ReservationRecord row) =>
         window.Overlaps(row.StartTime, row.EndTime);
