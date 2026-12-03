@@ -395,6 +395,7 @@ public sealed class DirectionalQueueTests
             new FakeTrafficResourceLookup(map),
             engine,
             new DirectionalQueue(options),
+            new TrafficWaitRegistry(),
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(new SegmentOptions()),

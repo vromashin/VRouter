@@ -448,6 +448,42 @@ public sealed class ReservationEngine : IReservationEngine
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<ActiveReservation>> GetAllActiveAsync(CancellationToken ct)
+    {
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        var rows = await context.Reservations
+            .AsNoTracking()
+            .Where(row => row.Status == (short)ReservationStatus.Reserved
+                || row.Status == (short)ReservationStatus.Occupied)
+            .Select(row => new
+            {
+                row.ResourceId,
+                row.RobotId,
+                row.Status,
+                row.Kind,
+                row.Direction,
+                row.StartTime,
+                row.EndTime,
+            })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        return rows
+            .Select(row => new ActiveReservation(
+                row.ResourceId,
+                row.RobotId,
+                (ReservationStatus)row.Status,
+                row.StartTime,
+                row.EndTime,
+                (TrafficResourceKind)row.Kind,
+                Direction: row.Direction))
+            .OrderBy(reservation => reservation.RobotId, StringComparer.Ordinal)
+            .ThenBy(reservation => reservation.ResourceId)
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<string>> GetActiveRobotIdsAsync(CancellationToken ct)
     {
         await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);

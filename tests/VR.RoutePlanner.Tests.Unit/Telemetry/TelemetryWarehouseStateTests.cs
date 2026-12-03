@@ -136,6 +136,9 @@ public sealed class TelemetryWarehouseStateTests
             return Task.FromResult(_active);
         }
 
+        public Task<IReadOnlyList<ActiveReservation>> GetAllActiveAsync(CancellationToken ct) =>
+            Task.FromResult(_active);
+
         public Task<ReservationResult> TryReserveAsync(ReservationRequest request, CancellationToken ct) =>
             throw new NotSupportedException();
 

@@ -18,7 +18,7 @@ namespace VR.RoutePlanner.Application.Robots;
 /// Заказы роботам: построение плана, сборка и публикация VDA-заказа, ведение статуса
 /// по сообщениям <c>state</c>, таймауты, восстановление после рестарта и мгновенные действия.
 /// </summary>
-public sealed class RobotOrderService
+public sealed class RobotOrderService : IRobotOrderFailure
 {
     /// <summary>Код причины отказа при расхождении состояния робота и заказа.</summary>
     public const string ReasonStateMismatch = "STATE_MISMATCH";
@@ -31,6 +31,9 @@ public sealed class RobotOrderService
 
     /// <summary>Код причины отказа при отсутствии прогресса по узлам.</summary>
     public const string ReasonProgressTimeout = "PROGRESS_TIMEOUT";
+
+    /// <summary>Код причины отказа при взаимной блокировке трафика.</summary>
+    public const string ReasonTrafficDeadlock = "TRAFFIC_DEADLOCK";
 
     /// <summary>Код причины отказа при ошибке робота в <c>state</c>.</summary>
     public const string ReasonRobotError = "ROBOT_ERROR";
@@ -1891,6 +1894,40 @@ public sealed class RobotOrderService
         var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
         return snapshot?.ActionStates?.FirstOrDefault(item => item.ActionId == actionId)?.ActionStatus;
     }
+    /// <summary>
+    /// Проваливает активный заказ робота по внешней причине: разбор блокировки трафика.
+    /// Участки закрываются, резервы снимаются, отметки заказа забываются.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="reason">Код причины для <c>vrt_RobotOrder.FailureReason</c>.</param>
+    /// <param name="ct">Отмена.</param>
+    /// <returns><c>true</c>, если активный заказ был и провален.</returns>
+    public async Task<bool> FailOrderAsync(string serialNumber, string reason, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reason);
+
+        var order = await _orders.GetActiveForRobotAsync(serialNumber, ct).ConfigureAwait(false);
+        if (order is null || !ActiveStatuses.Contains(order.Status))
+        {
+            return false;
+        }
+
+        var failed = order with { Status = RobotOrderStatuses.Failed, FailureReason = reason };
+
+        await _orders.SaveAsync(failed, ct).ConfigureAwait(false);
+        await ReleaseSegmentsAsync(failed.OrderId, reason, ct).ConfigureAwait(false);
+        await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
+        ForgetOrder(failed.OrderId);
+        _logger.LogError(
+            "Заказ {OrderId} робота {Serial} провален по причине {Reason}",
+            failed.OrderId,
+            serialNumber,
+            reason);
+
+        return true;
+    }
+
     /// <summary>
     /// Проверяет таймауты активных заказов роботов.
     /// </summary>

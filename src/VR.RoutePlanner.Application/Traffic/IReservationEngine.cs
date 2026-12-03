@@ -24,6 +24,15 @@ public interface IReservationEngine
     Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(ActiveReservationQuery query, CancellationToken ct);
 
     /// <summary>
+    /// Читает все активные резервы (<c>RESERVED</c>, <c>OCCUPIED</c>) без отбора по карте.
+    /// Нужно детектору блокировок: по ним строится граф «кто кого ждет» и видно, стоит ли
+    /// робот внутри ребра.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Активные резервы; пустой список, если их нет.</returns>
+    Task<IReadOnlyList<ActiveReservation>> GetAllActiveAsync(CancellationToken ct);
+
+    /// <summary>
     /// Читает роботов, у которых есть активные резервы (<c>RESERVED</c>, <c>OCCUPIED</c>).
     /// Нужно сторожу офлайна: он сверяет владельцев резервов с живыми состояниями роботов.
     /// </summary>

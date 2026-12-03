@@ -26,6 +26,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private readonly ITrafficResourceLookup _lookup;
     private readonly IReservationEngine _engine;
     private readonly IDirectionalQueue _queue;
+    private readonly ITrafficWaitRegistry _waits;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly IOptions<ReservationOptions> _reservation;
     private readonly IOptions<SegmentOptions> _segments;
@@ -39,6 +40,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="lookup">Разрешение ресурсов карты и профиля.</param>
     /// <param name="engine">Движок резервов на PostgreSQL.</param>
     /// <param name="queue">Очередь направленных ресурсов: арбитраж направления проезда.</param>
+    /// <param name="waits">Реестр ожиданий трафика: вход детектора блокировок.</param>
     /// <param name="options">Параметры <c>Routing</c>.</param>
     /// <param name="reservation">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="segments">Параметры <c>Routing:Segments</c>: выключатель посчитанных окон.</param>
@@ -49,6 +51,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         ITrafficResourceLookup lookup,
         IReservationEngine engine,
         IDirectionalQueue queue,
+        ITrafficWaitRegistry waits,
         IOptions<RoutePlannerOptions> options,
         IOptions<ReservationOptions> reservation,
         IOptions<SegmentOptions> segments,
@@ -59,6 +62,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         ArgumentNullException.ThrowIfNull(lookup);
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(queue);
+        ArgumentNullException.ThrowIfNull(waits);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(reservation);
         ArgumentNullException.ThrowIfNull(segments);
@@ -69,6 +73,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         _lookup = lookup;
         _engine = engine;
         _queue = queue;
+        _waits = waits;
         _options = options;
         _reservation = reservation;
         _segments = segments;
@@ -106,6 +111,9 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         var directionRefusal = AskDirectionQueue(snapshot, value.Horizon, directional, now, priority);
         if (directionRefusal is not null)
         {
+            // Владелец направленного ресурса здесь не называется: детектор блокировок найдет
+            // его сам по активным резервам.
+            _waits.NoteBlocked(snapshot.SerialNumber, directionRefusal.BlockedResourceId, null, now);
             return directionRefusal;
         }
 
@@ -159,11 +167,17 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                 resourceCode,
                 result.BlockedRobotId);
 
+            // Отказ резерва это ожидание робота: вход детектора блокировок.
+            _waits.NoteBlocked(snapshot.SerialNumber, result.BlockedResourceId, result.BlockedRobotId, now);
+
             return TrafficReservationResult.Blocked(
                 result.BlockedRobotId ?? UnknownOwner,
                 result.BlockedResourceId ?? Guid.Empty,
                 resourceCode);
         }
+
+        // Резерв выдан: ожидание робота закрыто, его больше не надо разбирать как блокировку.
+        _waits.Clear(snapshot.SerialNumber);
 
         // Резерв выдан: робот снят с очередей направлений и держит направление до освобождения.
         foreach (var (window, _) in directional)
@@ -214,6 +228,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         // Очередь направления снимается всегда: и при завершении, и при отмене робот не держит
         // разрешение проезда, а ожидающие противоположного направления получают ход.
         var left = _queue.Leave(agvSerialNumber);
+        _waits.Clear(agvSerialNumber);
         if (left > 0)
         {
             _logger.LogInformation(

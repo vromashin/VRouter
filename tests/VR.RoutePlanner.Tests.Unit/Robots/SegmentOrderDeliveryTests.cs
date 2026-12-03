@@ -687,6 +687,7 @@ public sealed class SegmentOrderDeliveryTests
             new FakeTrafficResourceLookup(map),
             engine,
             new DirectionalQueue(routingOptions),
+            new TrafficWaitRegistry(),
             routingOptions,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             segmentOptions,

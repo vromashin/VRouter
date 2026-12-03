@@ -133,6 +133,10 @@ public static class ServiceCollectionExtensions
         // Этап 6 шаг 3: очередь направленных ресурсов в памяти процесса. Резервы ведутся в БД,
         // а арбитраж направления и приоритет ожидания живут только в памяти Workers.
         services.TryAddSingleton<IDirectionalQueue, DirectionalQueue>();
+
+        // Реестр ожиданий трафика: память процесса Workers. По нему детектор блокировок строит
+        // граф «кто кого ждет» и находит взаимные ожидания живых роботов.
+        services.TryAddSingleton<ITrafficWaitRegistry, TrafficWaitRegistry>();
         services.AddSingleton<ITrafficCoordinator, NoOpTrafficCoordinator>();
 
         // Этап 4: безопасные интервалы. Параметры Routing:Segments уже внутри RoutePlannerOptions,
@@ -173,6 +177,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<IRobotLastNodeResolver, RobotLastNodeResolver>();
         services.AddSingleton<RobotOrderService>();
+        services.AddSingleton<IRobotOrderFailure>(provider => provider.GetRequiredService<RobotOrderService>());
         services.AddSingleton<IRobotEventPublisher, KafkaRobotEventPublisher>();
         services.AddSingleton<ITaskEventPublisher, KafkaTaskEventPublisher>();
         services.AddSingleton<RobotRelocationService>();

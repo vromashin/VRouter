@@ -31,6 +31,15 @@ public sealed class ReservationOptions
     /// </summary>
     public double WatchdogSeconds { get; set; } = 30;
 
+    /// <summary>Период проверки взаимных блокировок, секунды.</summary>
+    public double DeadlockCheckSeconds { get; set; } = 10;
+
+    /// <summary>Сколько секунд цикл ожидания должен продержаться до разбора.</summary>
+    public double DeadlockPersistSeconds { get; set; } = 20;
+
+    /// <summary>Сколько секунд ожидание робота считается живым без повторного отказа.</summary>
+    public double WaitStaleSeconds { get; set; } = 30;
+
     /// <summary>
     /// Сколько секунд робот может молчать, держа резервы, до тревоги в журнал.
     /// </summary>
@@ -100,6 +109,21 @@ public sealed class ReservationOptions
         if (SilentReleaseSeconds <= SilentAlarmSeconds)
         {
             return $"Routing:Reservation:SilentReleaseSeconds должен быть больше SilentAlarmSeconds ({SilentAlarmSeconds}), значение {SilentReleaseSeconds}.";
+        }
+
+        if (DeadlockCheckSeconds <= 0)
+        {
+            return $"Routing:Reservation:DeadlockCheckSeconds должен быть больше нуля, значение {DeadlockCheckSeconds}.";
+        }
+
+        if (DeadlockPersistSeconds <= 0)
+        {
+            return $"Routing:Reservation:DeadlockPersistSeconds должен быть больше нуля, значение {DeadlockPersistSeconds}.";
+        }
+
+        if (WaitStaleSeconds <= 0)
+        {
+            return $"Routing:Reservation:WaitStaleSeconds должен быть больше нуля, значение {WaitStaleSeconds}.";
         }
 
         return null;

@@ -75,6 +75,37 @@ public sealed class TrafficCoordinatorTests
     }
 
     [Fact]
+    public async Task TryReserveForOrder_RefusalIsRecordedAsTrafficWait()
+    {
+        var map = Map(nodeCount: 6, edgeCount: 5);
+        var waits = new TrafficWaitRegistry();
+        var (coordinator, engine, _) = Create(map, waits: waits);
+
+        Assert.True((await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98001", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None)).Accepted);
+
+        await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98002", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        // Отказ это ожидание: детектор блокировок должен видеть, что 98002 ждет 98001.
+        var wait = Assert.Single(waits.Snapshot(Start, TimeSpan.FromMinutes(1)));
+        Assert.Equal("98002", wait.RobotId);
+        Assert.Equal("98001", wait.OwnerRobotId);
+
+        // Освобождение ресурса закрывает ожидание: держатель ушел.
+        await engine.ReleaseAsync("98001", VR.RoutePlanner.Application.Traffic.ReservationReleaseReason.Completed, CancellationToken.None);
+        Assert.True((await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98002", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None)).Accepted);
+        Assert.Empty(waits.Snapshot(Start, TimeSpan.FromMinutes(1)));
+    }
+
+    [Fact]
     public async Task OnState_MarksReservationsByLastNodeSequence()
     {
         var map = Map(nodeCount: 6, edgeCount: 5);
@@ -312,7 +343,12 @@ public sealed class TrafficCoordinatorTests
     }
 
     private static (TrafficCoordinator Coordinator, FakeReservationEngine Engine, TestTimeProvider Time)
-        Create(ITrafficResourceMap? map, SegmentOptions? segments = null, ISegmentTimelineCache? cache = null, ILogger<TrafficCoordinator>? logger = null)
+        Create(
+            ITrafficResourceMap? map,
+            SegmentOptions? segments = null,
+            ISegmentTimelineCache? cache = null,
+            ILogger<TrafficCoordinator>? logger = null,
+            TrafficWaitRegistry? waits = null)
     {
         var options = new FixedOptions<RoutePlannerOptions>(TrafficFixtures.Options());
         var engine = new FakeReservationEngine();
@@ -321,6 +357,7 @@ public sealed class TrafficCoordinatorTests
             new FakeTrafficResourceLookup(map),
             engine,
             new DirectionalQueue(options),
+            waits ?? new TrafficWaitRegistry(),
             options,
             new FixedOptions<ReservationOptions>(new ReservationOptions()),
             new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),

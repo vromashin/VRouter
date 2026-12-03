@@ -1,4 +1,5 @@
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Traffic;
 
 namespace VR.RoutePlanner.Tests.Unit.Traffic;
 
@@ -58,7 +59,9 @@ internal sealed class FakeReservationEngine : IReservationEngine
                 request.MapVersionId,
                 window.ResourceId,
                 window.StartTime,
-                window.EndTime));
+                window.EndTime,
+                window.Kind,
+                window.Direction));
         }
 
         Accepted.Add(true);
@@ -81,6 +84,22 @@ internal sealed class FakeReservationEngine : IReservationEngine
                 ReservationStatus.Reserved,
                 row.StartTime,
                 row.EndTime))
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<ActiveReservation>>(found);
+    }
+
+    public Task<IReadOnlyList<ActiveReservation>> GetAllActiveAsync(CancellationToken ct)
+    {
+        var found = _rows
+            .Select(row => new ActiveReservation(
+                row.ResourceId,
+                row.RobotId,
+                ReservationStatus.Reserved,
+                row.StartTime,
+                row.EndTime,
+                row.Kind,
+                row.Direction))
             .ToList();
 
         return Task.FromResult<IReadOnlyList<ActiveReservation>>(found);
@@ -128,5 +147,7 @@ internal sealed class FakeReservationEngine : IReservationEngine
         Guid MapVersionId,
         Guid ResourceId,
         DateTimeOffset StartTime,
-        DateTimeOffset EndTime);
+        DateTimeOffset EndTime,
+        TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
+        short? Direction = null);
 }

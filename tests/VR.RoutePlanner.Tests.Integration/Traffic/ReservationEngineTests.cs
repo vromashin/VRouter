@@ -104,6 +104,50 @@ public sealed class ReservationEngineTests
     }
 
     [SkippableFact]
+    public async Task GetAllActiveAsync_ReturnsReservationsWithKind()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var start = DateTimeOffset.UtcNow.AddMinutes(30);
+        var robot = UniqueRobot("D");
+        var node = Guid.NewGuid();
+        var edge = Guid.NewGuid();
+
+        try
+        {
+            Assert.True((await engine.TryReserveAsync(
+                new ReservationRequest(
+                    robot,
+                    "TSK:D",
+                    Guid.NewGuid(),
+                    [
+                        new ReservationWindow(node, start, start + Window),
+                        new ReservationWindow(edge, start, start + Window, TrafficResourceKind.PARALLEL, 3, 1),
+                    ]),
+                CancellationToken.None)).Accepted);
+
+            var active = await engine.GetAllActiveAsync(CancellationToken.None);
+
+            var own = active.Where(row => string.Equals(row.RobotId, robot, StringComparison.Ordinal)).ToList();
+            Assert.Equal(2, own.Count);
+            Assert.Contains(own, row => row.ResourceId == node && row.Kind == TrafficResourceKind.EXCLUSIVE);
+            Assert.Contains(own, row => row.ResourceId == edge && row.Kind == TrafficResourceKind.PARALLEL);
+
+            await engine.ReleaseAsync(robot, ReservationReleaseReason.RobotOffline, CancellationToken.None);
+
+            var after = await engine.GetAllActiveAsync(CancellationToken.None);
+            Assert.DoesNotContain(after, row => string.Equals(row.RobotId, robot, StringComparison.Ordinal));
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+        }
+    }
+
+    [SkippableFact]
     public async Task GetActiveRobotIdsAsync_ReturnsOwnersOfActiveReservations()
     {
         var connection = TestDatabase.RequireConnection();
