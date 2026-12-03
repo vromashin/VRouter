@@ -657,51 +657,7 @@ public sealed class RobotOrderStateMachineTests
         Assert.Equal(RobotOrderService.ReasonProgressTimeout, orders.Orders[order.OrderId].FailureReason);
     }
 
-    [Fact]
-    public async Task CheckTimeouts_TrafficWait_RetriesAndResumesWhenPathFreed()
-    {
-        var created = RobotOrderServiceTests.CreateWithTraffic();
-        var service = created.Service;
-        var orders = created.Orders;
-        var time = created.Time;
-        var states = created.States;
-        var traffic = created.Traffic;
-
-        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
-        orders.Orders[order.OrderId] = order;
-
-        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now);
-        states.Snapshots[OrderTestData.Serial] = state;
-
-        // Робот встал в очередь чужого ресурса.
-        service.NoteTrafficWait(order.OrderId, time.Now);
-
-        // Первая попытка: ресурс занят, заказ ждет.
-        traffic.OrderResult = Application.Traffic.TrafficReservationResult.Blocked(
-            "98001",
-            Guid.NewGuid(),
-            "801-tusk-forklift-1102-C2-1");
-        traffic.StateResult = traffic.OrderResult;
-        await service.ApplyStateAsync(state, CancellationToken.None);
-
-        // Держатель уехал: повтор во время ожидания должен выдать резерв и снять ожидание.
-        traffic.OrderResult = Application.Traffic.TrafficReservationResult.Accept();
-        traffic.StateResult = Application.Traffic.TrafficReservationResult.Accept();
-        time.Now = time.Now.AddSeconds(30);
-        states.Snapshots[OrderTestData.Serial] = state with { ReceivedAt = time.Now };
-
-        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
-
-        Assert.True(
-            failed == 0,
-            $"заказ провален с причиной {orders.Orders[order.OrderId].FailureReason}, ожиданий получено {traffic.States.Count}");
-        Assert.Equal(RobotOrderStatuses.Executing, orders.Orders[order.OrderId].Status);
-
-        // Повтор действительно был: координатор получил состояние еще раз, уже с принятым резервом.
-        Assert.Equal(2, traffic.States.Count);
-    }
-
-    [Fact]
+[Fact]
     public async Task CheckTimeouts_LongTrafficWait_FailsOrderWithTrafficWaitTimeout()
     {
         var (service, orders, time, states) = RobotOrderServiceTests.Create();

@@ -2131,30 +2131,34 @@ public sealed class RobotOrderService : IRobotOrderFailure
             return;
         }
 
-        var result = await _traffic
-            .OnStateAsync(snapshot, order.PlanJson, ct)
-            .ConfigureAwait(false);
-
-        if (result.Accepted)
+        // Продолжение участка выдает именно ExtendSegmentAsync: именно там резервируется
+        // горизонт следующего участка. Повтор через OnStateAsync ничего бы не выдал.
+        if (_segmentFlow is null)
         {
-            // Резерв выдан: ожидание закончилось. Отсчет отсутствия прогресса начинается заново
-            // только если робот действительно ждал: иначе стоящий робот никогда не получит
-            // PROGRESS_TIMEOUT, потому что повтор каждую проверку выдавал бы резерв заново.
-            var wasWaiting = _trafficWaitSince.TryRemove(order.OrderId, out _);
-            _trafficWaitReported.TryRemove(order.OrderId, out _);
-
-            if (wasWaiting)
-            {
-                _progress[order.OrderId] = new OrderProgress(
-                    snapshot.LastNodeId,
-                    snapshot.LastNodeSequenceId,
-                    _time.GetUtcNow());
-
-                _logger.LogInformation(
-                    "Заказ {OrderId}: путь освободился, резерв выдан повторно, робот продолжает",
-                    order.OrderId);
-            }
+            return;
         }
+
+        var extended = await ExtendSegmentAsync(order, snapshot, _segmentFlow, ct).ConfigureAwait(false);
+        if (ReferenceEquals(extended, order))
+        {
+            return;
+        }
+
+        if (_trafficWaitSince.TryRemove(order.OrderId, out _))
+        {
+            // Робот действительно ждал: отсчет отсутствия прогресса начинается заново. Если он
+            // и после этого не поедет, его провалит обычный PROGRESS_TIMEOUT.
+            _progress[order.OrderId] = new OrderProgress(
+                snapshot.LastNodeId,
+                snapshot.LastNodeSequenceId,
+                _time.GetUtcNow());
+
+            _logger.LogInformation(
+                "Заказ {OrderId}: путь освободился, участок выдан повторно, робот продолжает",
+                order.OrderId);
+        }
+
+        _trafficWaitReported.TryRemove(order.OrderId, out _);
     }
 
     /// <summary>
