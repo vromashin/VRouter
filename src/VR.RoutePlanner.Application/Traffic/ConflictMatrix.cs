@@ -72,10 +72,11 @@ public static class ConflictMatrix
             $"CONFLICT-{(int)kind}-{first:N}-{second:N}");
 
     /// <summary>
-    /// Пары узлов ближе радиуса разворота: робот на одном узле заметает круг и задевает
-    /// соседа, стоящего на другом. Такие узлы не занимаются одновременно.
+    /// Пары «узел ↔ узел» и «узел ↔ ребро» ближе радиуса разворота: робот заметает круг
+    /// и задевает соседа. Ребра, у которых узел является собственным концом, не учитываются:
+    /// они и так занимаются эксклюзивно, а расстояние до них нулевое.
     /// </summary>
-    /// <param name="resources">Ресурсы профиля: берутся только узловые с координатой центра.</param>
+    /// <param name="resources">Ресурсы профиля: узловые с точкой центра и реберные с траекторией.</param>
     /// <param name="rotationRadiusMeters">Радиус разворота; ноль отключает проверку.</param>
     /// <param name="found">Накопитель пар конфликтов.</param>
     private static void AddRotationZoneConflicts(
@@ -90,7 +91,13 @@ public static class ConflictMatrix
 
         var nodes = resources
             .Where(resource => resource.IsNodeResource && resource.Points.Count > 0)
-            .Select(resource => (resource.ResourceId, Point: resource.Points[0]))
+            .Select(resource => (resource.ResourceId, resource.NodeIds, Point: resource.Points[0]))
+            .OrderBy(item => item.ResourceId)
+            .ToList();
+
+        var edges = resources
+            .Where(resource => !resource.IsNodeResource && resource.Points.Count > 0)
+            .Select(resource => (resource.ResourceId, resource.NodeIds, resource.Points))
             .OrderBy(item => item.ResourceId)
             .ToList();
 
@@ -98,9 +105,7 @@ public static class ConflictMatrix
         {
             for (var j = i + 1; j < nodes.Count; j++)
             {
-                var deltaX = nodes[i].Point.X - nodes[j].Point.X;
-                var deltaY = nodes[i].Point.Y - nodes[j].Point.Y;
-                if (Math.Sqrt(deltaX * deltaX + deltaY * deltaY) > rotationRadiusMeters)
+                if (Distance(nodes[i].Point, nodes[j].Point) > rotationRadiusMeters)
                 {
                     continue;
                 }
@@ -109,6 +114,50 @@ public static class ConflictMatrix
                 found.Add((pair.First, pair.Second, TrafficConflictKind.RotationZone));
             }
         }
+
+        foreach (var node in nodes)
+        {
+            foreach (var edge in edges)
+            {
+                // Свои ребра узла не в счет: они занимаются эксклюзивно и касаются узла.
+                if (node.NodeIds.Any(id => edge.NodeIds.Contains(id)))
+                {
+                    continue;
+                }
+
+                if (MinDistance(node.Point, edge.Points) > rotationRadiusMeters)
+                {
+                    continue;
+                }
+
+                var pair = Order(node.ResourceId, edge.ResourceId);
+                found.Add((pair.First, pair.Second, TrafficConflictKind.RotationZone));
+            }
+        }
+    }
+
+    /// <summary>Расстояние между точками.</summary>
+    private static double Distance(MapPoint left, MapPoint right)
+    {
+        var deltaX = left.X - right.X;
+        var deltaY = left.Y - right.Y;
+        return Math.Sqrt(deltaX * deltaX + deltaY * deltaY);
+    }
+
+    /// <summary>Наименьшее расстояние от точки до точек траектории ребра.</summary>
+    private static double MinDistance(MapPoint point, IReadOnlyList<MapPoint> points)
+    {
+        var min = double.MaxValue;
+        foreach (var candidate in points)
+        {
+            var distance = Distance(point, candidate);
+            if (distance < min)
+            {
+                min = distance;
+            }
+        }
+
+        return min;
     }
 
     private static void AddSharedNodeConflicts(

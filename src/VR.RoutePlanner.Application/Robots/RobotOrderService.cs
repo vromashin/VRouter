@@ -38,6 +38,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <summary>Код причины отказа при слишком долгом ожидании чужого ресурса трафика.</summary>
     public const string ReasonTrafficWaitTimeout = "TRAFFIC_WAIT_TIMEOUT";
 
+    /// <summary>Код причины отказа в заказе: робот на карантине после провала заказа.</summary>
+    public const string ReasonRobotQuarantined = "ROBOT_QUARANTINED";
+
     /// <summary>Код причины отказа при ошибке робота в <c>state</c>.</summary>
     public const string ReasonRobotError = "ROBOT_ERROR";
 
@@ -96,6 +99,12 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
     /// <summary>Наполнение телеметрии потока заказа; заглушка, когда писатель не подключен.</summary>
     private readonly OrderTelemetryRecorder _telemetry;
+
+    /// <summary>
+    /// Карантин роботов после провала заказа: не дает WMS сразу выдать задачу застрявшему роботу.
+    /// </summary>
+    private readonly RobotQuarantine _quarantine;
+
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotOrderService> _logger;
@@ -173,7 +182,8 @@ public sealed class RobotOrderService : IRobotOrderFailure
         ISimulatorResetService? simulatorReset = null,
         SegmentOrderPlanner? segments = null,
         SegmentOrderFlow? segmentFlow = null,
-        OrderTelemetryRecorder? telemetry = null)
+        OrderTelemetryRecorder? telemetry = null,
+        RobotQuarantine? quarantine = null)
     {
         _ = simulatorReset;
         ArgumentNullException.ThrowIfNull(planner);
@@ -204,6 +214,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _segments = segments;
         _segmentFlow = segmentFlow;
         _telemetry = telemetry ?? OrderTelemetryRecorder.Disabled;
+        _quarantine = quarantine ?? new RobotQuarantine();
     }
 
     /// <summary>
@@ -293,6 +304,17 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var singleLeg = string.Equals(firstLegTargetNodeId, finalTargetNodeId, StringComparison.Ordinal);
 
         var options = _options.Value;
+        var now = _time.GetUtcNow();
+
+        // Робот, который только что застрял и не сдвинулся, новый заказ не получает: иначе WMS
+        // повторяет задачу, робот встает на том же месте и снова блокирует соседей.
+        if (_quarantine.IsQuarantined(serialNumber, now))
+        {
+            throw new OrderRejectedException(
+                ReasonRobotQuarantined,
+                $"Робот {serialNumber} на карантине после провала заказа: новый заказ не выдается.");
+        }
+
         var current = await _orders.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
         if (current is not null && ActiveStatuses.Contains(current.Status))
         {
@@ -410,7 +432,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var orderId = string.IsNullOrWhiteSpace(orderIdOverride)
             ? $"ORD_{await _numbers.NextAsync(ct).ConfigureAwait(false):D5}"
             : orderIdOverride;
-        var now = _time.GetUtcNow();
         var headerId = _headers.Next();
 
         // Маршрут кончился на узле подхода (цель внутри слота непроезжая): действие pick/drop
@@ -1067,6 +1088,14 @@ public sealed class RobotOrderService : IRobotOrderFailure
     private async Task<RobotOrder?> ApplyStateCoreAsync(RobotSnapshot snapshot, CancellationToken ct)
     {
         var now = _time.GetUtcNow();
+
+        if (_quarantine.ClearIfMoved(snapshot.SerialNumber, snapshot.LastNodeId))
+        {
+            // Робот ушел с узла, на котором застрял: карантин снят досрочно.
+            _logger.LogInformation(
+                "Робот {Serial} сдвинулся с узла застревания, карантин снят",
+                snapshot.SerialNumber);
+        }
 
         if (string.IsNullOrWhiteSpace(snapshot.OrderId))
         {
@@ -1936,6 +1965,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         await ReleaseSegmentsAsync(failed.OrderId, reason, ct).ConfigureAwait(false);
         await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
         ForgetOrder(failed.OrderId);
+        QuarantineAfterFailure(serialNumber, reason, null, _time.GetUtcNow());
         _logger.LogError(
             "Заказ {OrderId} робота {Serial} провален по причине {Reason}",
             failed.OrderId,
@@ -1944,6 +1974,12 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         return true;
     }
+
+    /// <summary>Карантин роботов: доступен тестам для проверки выдачи заказов.</summary>
+    internal RobotQuarantine Quarantine => _quarantine;
+
+    /// <summary>Текущий момент по источнику времени: для тестов карантина.</summary>
+    internal DateTimeOffset TimeNow => _time.GetUtcNow();
 
     /// <summary>
     /// Проверяет таймауты активных заказов роботов.
@@ -2039,6 +2075,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
             await ReleaseSegmentsAsync(order.OrderId, reason, ct).ConfigureAwait(false);
             await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
             ForgetOrder(order.OrderId);
+            QuarantineAfterFailure(order.AgvSerialNumber, reason, snapshot, now);
             _logger.LogWarning("Заказ {OrderId} провален: {Reason}", order.OrderId, reason);
             failed++;
         }
@@ -2106,6 +2143,40 @@ public sealed class RobotOrderService : IRobotOrderFailure
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
         _trafficWaitSince.TryAdd(orderId, now);
+    }
+
+    /// <summary>
+    /// Ставит робота в карантин после провала заказа, который означает «стоит и не может
+    /// двигаться». Такой робот не должен сразу получать новую задачу: WMS повторит ее,
+    /// робот встанет на том же месте и снова заблокирует соседей.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="reason">Причина провала заказа.</param>
+    /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
+    /// <param name="now">Текущий момент.</param>
+    private void QuarantineAfterFailure(
+        string serialNumber,
+        string reason,
+        RobotSnapshot? snapshot,
+        DateTimeOffset now)
+    {
+        if (reason is not (ReasonProgressTimeout or ReasonTrafficWaitTimeout or ReasonTrafficDeadlock))
+        {
+            return;
+        }
+
+        var seconds = _options.Value.Order.QuarantineSeconds;
+        if (seconds <= 0)
+        {
+            return;
+        }
+
+        _quarantine.Mark(serialNumber, snapshot?.LastNodeId, now, TimeSpan.FromSeconds(seconds));
+        _logger.LogWarning(
+            "Робот {Serial} на карантине {Seconds:F0} с после провала заказа: {Reason}, нужен разбор",
+            serialNumber,
+            seconds,
+            reason);
     }
 
     /// <summary>

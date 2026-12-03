@@ -137,6 +137,76 @@ public sealed class TrafficConflictMatrixTests
     }
 
     [Fact]
+    public void Build_NodeNearEdgeWithinRotationRadius_IsRotationZoneConflict()
+    {
+        var node = Node(6);
+        var edge = Node(7);
+
+        var resources = new[]
+        {
+            NodeResource(node, 0, 0),
+            new ClassifiedResource(
+                edge,
+                TrafficResourceKind.PARALLEL,
+                IsNodeResource: false,
+                IsConflictPoint: false,
+                HasOppositeDirections: false,
+                new[] { Node(8), Node(9) },
+                Line(1, -2, 1, 2)),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2, rotationRadiusMeters: 1.2);
+
+        // Узел в метре от траектории ребра: робот на ребре разворачивается и задевает стоящего на узле.
+        Assert.Contains(conflicts, item =>
+            item.Kind == TrafficConflictKind.RotationZone
+            && (item.FirstResourceId == node || item.SecondResourceId == node)
+            && (item.FirstResourceId == edge || item.SecondResourceId == edge));
+    }
+
+    [Fact]
+    public void Build_NodeOwnEdge_IsNotRotationZoneConflict()
+    {
+        var node = Node(10);
+        var edge = Node(11);
+
+        var resources = new[]
+        {
+            NodeAt(node, Guid.NewGuid(), 0, 0),
+            new ClassifiedResource(
+                edge,
+                TrafficResourceKind.PARALLEL,
+                IsNodeResource: false,
+                IsConflictPoint: false,
+                HasOppositeDirections: false,
+                new[] { Node(12) },
+                Line(0, 0, 0, 2)),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2, rotationRadiusMeters: 1.2);
+
+        // Свое ребро узла не дает зоны разворота: оно занимается эксклюзивно.
+        var own = NodeAt(node, Node(12), 0, 0);
+        var withOwn = ConflictMatrix.Build(
+            [
+                own,
+                new ClassifiedResource(
+                    edge,
+                    TrafficResourceKind.PARALLEL,
+                    IsNodeResource: false,
+                    IsConflictPoint: false,
+                    HasOppositeDirections: false,
+                    new[] { Node(12) },
+                    Line(0, 0, 0, 2)),
+            ],
+            MapVersionId,
+            1.2,
+            rotationRadiusMeters: 1.2);
+
+        Assert.DoesNotContain(withOwn, item => item.Kind == TrafficConflictKind.RotationZone);
+    }
+
+    [Fact]
     public void Build_WithoutRotationRadius_NoRotationZoneConflicts()
     {
         var resources = new[]
@@ -150,6 +220,16 @@ public sealed class TrafficConflictMatrixTests
         Assert.DoesNotContain(conflicts, item => item.Kind == TrafficConflictKind.RotationZone);
     }
 
+    private static ClassifiedResource NodeAt(Guid resourceId, Guid nodeId, double x, double y) =>
+        new(
+            resourceId,
+            TrafficResourceKind.EXCLUSIVE,
+            IsNodeResource: true,
+            IsConflictPoint: false,
+            HasOppositeDirections: false,
+            new[] { nodeId },
+            new[] { new MapPoint(x, y, null) });
+
     private static ClassifiedResource NodeResource(Guid resourceId, double x, double y) =>
         new(
             resourceId,
@@ -157,7 +237,7 @@ public sealed class TrafficConflictMatrixTests
             IsNodeResource: true,
             IsConflictPoint: false,
             HasOppositeDirections: false,
-            Array.Empty<Guid>(),
+            new[] { Guid.NewGuid() },
             new[] { new MapPoint(x, y, null) });
 
     private static ClassifiedResource Corridor(

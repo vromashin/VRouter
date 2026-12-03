@@ -39,6 +39,12 @@ public sealed class OrderOptions
     /// </summary>
     public double TrafficWaitMaxSeconds { get; set; } = 600;
 
+    /// <summary>
+    /// Карантин робота после провала заказа, который означает «стоит и не может двигаться»:
+    /// столько секунд ему не выдается новый заказ. Снимается досрочно, если робот сменил узел.
+    /// </summary>
+    public double QuarantineSeconds { get; set; } = 300;
+
     /// <summary>Производитель робота для топиков и заказа.</summary>
     public string Manufacturer { get; set; } = "Tuskrobots";
 
@@ -95,6 +101,11 @@ public sealed class OrderOptions
         if (TrafficWaitMaxSeconds <= TrafficWaitAlarmSeconds)
         {
             return $"Routing:Order:TrafficWaitMaxSeconds должен быть больше TrafficWaitAlarmSeconds ({TrafficWaitAlarmSeconds}), получено {TrafficWaitMaxSeconds}.";
+        }
+
+        if (QuarantineSeconds < 0)
+        {
+            return $"Routing:Order:QuarantineSeconds не может быть отрицательным, получено {QuarantineSeconds}.";
         }
 
         if (string.IsNullOrWhiteSpace(Manufacturer))

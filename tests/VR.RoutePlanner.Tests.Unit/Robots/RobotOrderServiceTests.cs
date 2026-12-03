@@ -830,6 +830,19 @@ public sealed class AgvControllerTests
     }
 
     [Fact]
+    public async Task CreateOrder_QuarantinedRobot_RejectedWithQuarantineReason()
+    {
+        var (service, _, _, states) = RobotOrderServiceTests.Create();
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(null);
+        service.Quarantine.Mark(OrderTestData.Serial, "wo-1-6", service.TimeNow, TimeSpan.FromMinutes(5));
+
+        var error = await Assert.ThrowsAsync<OrderRejectedException>(() =>
+            service.CreateOrderAsync("801", OrderTestData.Serial, "wa4", false, CancellationToken.None));
+
+        Assert.Equal(RobotOrderService.ReasonRobotQuarantined, error.Reason);
+    }
+
+    [Fact]
     public async Task CreateOrder_ActiveOrder_Returns409()
     {
         var (controller, orders, states, _) = Create();
