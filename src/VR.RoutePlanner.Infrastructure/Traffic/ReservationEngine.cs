@@ -127,6 +127,10 @@ public sealed class ReservationEngine : IReservationEngine
             var related = await FindRelatedResourcesAsync(context, guarded, ct).ConfigureAwait(false);
             await LockResourcesAsync(context, related, ct).ConfigureAwait(false);
 
+            // Стоянка робота на узле снимается перед выдачей резервов: иначе ограничение базы
+            // (ресурс + время) увидит свой же резерв HOLD и откажет роботу в его же узле.
+            await ReleaseHoldsAsync(context, request.RobotId, now, ct).ConfigureAwait(false);
+
             var owner = await FindRuleConflictAsync(context, request, guarded, ct).ConfigureAwait(false);
             if (owner is not null)
             {
@@ -701,6 +705,44 @@ public sealed class ReservationEngine : IReservationEngine
         await transaction.CommitAsync(ct).ConfigureAwait(false);
 
         return expired.Count;
+    }
+
+    /// <summary>
+    /// Снимает стоянку робота, чтобы свой же резерв не мешал выдать горизонт заказа:
+    /// ограничение базы проверяет ресурс и время независимо от робота.
+    /// </summary>
+    /// <param name="context">Контекст транзакции.</param>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task ReleaseHoldsAsync(
+        RoutePlannerDbContext context,
+        string robotId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var holds = await context.Reservations
+            .Where(row => row.RobotId == robotId
+                && row.OrderId.StartsWith(TrafficHold.OrderIdPrefix)
+                && (row.Status == (short)ReservationStatus.Reserved
+                    || row.Status == (short)ReservationStatus.Occupied))
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        if (holds.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var record in holds)
+        {
+            var from = record.Status;
+            record.Status = (short)ReservationStatus.Released;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, "стоянка снята: робот получил заказ", now);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
