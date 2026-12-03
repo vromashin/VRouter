@@ -250,7 +250,7 @@ public sealed class ReservationEngine : IReservationEngine
     /// Активный резерв, мешающий хотя бы одному окну по правилам вида ресурса:
     /// встречное направление, занятая вместимость или занятый конфликтующий ресурс.
     /// </summary>
-    private static async Task<ReservationRecord?> FindRuleConflictAsync(
+    private async Task<ReservationRecord?> FindRuleConflictAsync(
         RoutePlannerDbContext context,
         ReservationRequest request,
         IReadOnlyList<ReservationWindow> windows,
@@ -283,6 +283,15 @@ public sealed class ReservationEngine : IReservationEngine
                     || row.Status == (short)ReservationStatus.Occupied))
             .ToListAsync(ct)
             .ConfigureAwait(false);
+
+        // Диагностика выдачи: сколько активных резервов видит проверка и по каким ресурсам.
+        // Нужна, чтобы понять, почему занятый коридор не блокирует второй запрос.
+        _logger.LogInformation(
+            "Робот {Robot}: проверка правил, окон {Windows}, активных резервов к проверке {Active}, чужих {Foreign}",
+            request.RobotId,
+            windows.Count,
+            active.Count,
+            active.Count(row => !string.Equals(row.RobotId, request.RobotId, StringComparison.Ordinal)));
 
         foreach (var window in windows)
         {
