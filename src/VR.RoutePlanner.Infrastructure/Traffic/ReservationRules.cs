@@ -35,6 +35,19 @@ public static class ReservationRules
         ArgumentNullException.ThrowIfNull(active);
         ArgumentNullException.ThrowIfNull(conflicts);
 
+        // Стоянка стоящего робота проверяется только по своему ресурсу: робот не разворачивается,
+        // поэтому соседи по матрице ему не мешают. Иначе два робота, стоящие рядом (например,
+        // в зоне разворота друг друга), не смогли бы оба закрепить место, и узел выглядел бы
+        // свободным для планировщика.
+        if (IsHold(orderId))
+        {
+            return Earliest(active
+                .Where(row => row.ResourceId == window.ResourceId
+                    && IsActive(row)
+                    && !IsOwn(row, robotId))
+                .ToList());
+        }
+
         // Узловой ресурс тоже проверяется по матрице: соседний узел ближе радиуса разворота
         // мешает вращению на месте. Одинаковый ресурс для узлов ловит ограничение базы,
         // поэтому здесь проверяются только соседи.
@@ -141,4 +154,8 @@ public static class ReservationRules
     /// </summary>
     private static bool IsOwn(ReservationRecord row, string robotId) =>
         string.Equals(row.RobotId, robotId, StringComparison.Ordinal);
+
+    /// <summary>Признак резерва-стоянки по идентификатору заказа.</summary>
+    private static bool IsHold(string orderId) =>
+        orderId.StartsWith("HOLD:", StringComparison.Ordinal);
 }

@@ -292,8 +292,9 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         if (!result.Accepted)
         {
-            _logger.LogDebug(
-                "Стоянка робота {Serial} на узле {Node} не закреплена: ресурс занят роботом {Owner}",
+            _logger.LogWarning(
+                "Стоянка робота {Serial} на узле {Node} не закреплена: ресурс занят роботом {Owner}. "
+                + "Узел выглядит свободным для других роботов, нужен разбор",
                 serialNumber,
                 nodeId,
                 result.BlockedRobotId);
