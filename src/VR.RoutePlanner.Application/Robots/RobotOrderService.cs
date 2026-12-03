@@ -2525,7 +2525,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         return PlanActionIds(order.PlanJson).Any(failed.Contains);
     }
 
-    private static IEnumerable<string> PlanActionIds(string? planJson)
+    private static IEnumerable<string> PlanActionIds(string? planJson, int reachedSequence = int.MaxValue)
     {
         var root = ParsePlan(planJson);
         if (root is not { } plan || !plan.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
@@ -2536,6 +2536,17 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var ids = new List<string>();
         foreach (var node in nodes.EnumerateArray())
         {
+            // Действия будущих узлов не ждем: робот до них еще не доехал.
+            var sequence = node.TryGetProperty("sequenceId", out var sequenceValue)
+                && sequenceValue.TryGetInt32(out var number)
+                    ? number
+                    : 0;
+
+            if (sequence > reachedSequence)
+            {
+                continue;
+            }
+
             if (!node.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array)
             {
                 continue;
@@ -2708,6 +2719,37 @@ public sealed class RobotOrderService : IRobotOrderFailure
             || string.Equals(action.ActionStatus, "INITIALIZING", StringComparison.OrdinalIgnoreCase)) == true;
 
     /// <summary>
+    /// Номер узла, до которого робот доехал: сначала ищется по <c>lastNodeId</c> в плане,
+    /// потом берется из состояния. Действия узлов дальше этого номера не ждем.
+    /// </summary>
+    /// <param name="planJson">План заказа.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <returns>Номер достигнутого узла либо <see cref="int.MaxValue"/>, если определить нельзя.</returns>
+    private static int ReachedSequence(string? planJson, RobotSnapshot snapshot)
+    {
+        var root = ParsePlan(planJson);
+        if (root is { } plan
+            && plan.TryGetProperty("nodes", out var nodes)
+            && nodes.ValueKind == JsonValueKind.Array
+            && !string.IsNullOrWhiteSpace(snapshot.LastNodeId))
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.TryGetProperty("nodeId", out var nodeId)
+                    && string.Equals(nodeId.GetString(), snapshot.LastNodeId, StringComparison.Ordinal)
+                    && node.TryGetProperty("sequenceId", out var sequence)
+                    && sequence.TryGetInt32(out var number))
+                {
+                    return number;
+                }
+            }
+        }
+
+        // Узел не найден в плане: опираемся на состояние, иначе ждем все действия (безопасно).
+        return snapshot.LastNodeSequenceId ?? int.MaxValue;
+    }
+
+    /// <summary>
     /// Все действия плана заказа дошли до <c>FINISHED</c>. Действие появляется в
     /// <c>actionStates</c> через несколько десятков миллисекунд после остановки робота,
     /// поэтому его отсутствие означает «еще не началось», а не «выполнено»: заказ не закрывается.
@@ -2715,7 +2757,11 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// </summary>
     private bool ArePlanActionsFinished(RobotOrder order, RobotSnapshot snapshot)
     {
-        var planActionIds = PlanActionIds(order.PlanJson).ToList();
+        // Учитываются только действия узлов, которые робот уже достиг. Действие на конечном
+        // узле не должно блокировать движение к нему: иначе заказ стоит на середине маршрута
+        // в ожидании drop/pick, до которого еще не доехал (стенд: wa68 при действии на wo-1-6).
+        var reachedSequence = ReachedSequence(order.PlanJson, snapshot);
+        var planActionIds = PlanActionIds(order.PlanJson, reachedSequence).ToList();
         if (planActionIds.Count == 0)
         {
             return true;
