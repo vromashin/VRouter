@@ -443,6 +443,65 @@ public sealed class ReservationEngineTests
         }
     }
 
+    [SkippableFact]
+    public async Task TryReserveAsync_ParallelThroughSharedNeighbour_OnlyOnePasses()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(90);
+        var firstRobot = UniqueRobot("S1");
+        var secondRobot = UniqueRobot("S2");
+
+        try
+        {
+            // Два ресурса конфликтуют между собой: проезд через один держит другой.
+            // Без блокировки соседних строк оба процесса видят пустой снимок и выдают оба резерва.
+            await context.Database.ExecuteSqlAsync(
+                $"""
+                 INSERT INTO public."vrt_TrafficConflict"
+                     ("Id", "FirstResourceId", "SecondResourceId", "Kind", "CreatedAt")
+                 VALUES ({Guid.NewGuid()}, {first}, {second}, {(short)TrafficConflictKind.Intersection}, {start})
+                 """);
+
+            using var barrier = new Barrier(2);
+
+            Task<ReservationResult> Attempt(string robot, Guid resource) => Task.Run(
+                async () =>
+                {
+                    barrier.SignalAndWait(TimeSpan.FromSeconds(10));
+                    return await engine.TryReserveAsync(
+                        new ReservationRequest(
+                            robot,
+                            "TSK:" + robot,
+                            Guid.NewGuid(),
+                            [new ReservationWindow(resource, start, start + Window, TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis)]),
+                        CancellationToken.None);
+                });
+
+            var results = await Task.WhenAll(Attempt(firstRobot, first), Attempt(secondRobot, second));
+
+            Assert.Equal(1, results.Count(result => result.Accepted));
+
+            var owners = await context.Reservations
+                .Where(row => row.ResourceId == first || row.ResourceId == second)
+                .Select(row => row.ResourceId)
+                .ToListAsync();
+
+            Assert.Single(owners);
+        }
+        finally
+        {
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_TrafficConflict" WHERE "FirstResourceId" = {first} OR "SecondResourceId" = {first}""");
+            await CleanupAsync(context, firstRobot, secondRobot);
+        }
+    }
+
     private static ReservationEngine CreateEngine(string connection, Action<ReservationOptions>? configure = null)
     {
         var options = new ReservationOptions();

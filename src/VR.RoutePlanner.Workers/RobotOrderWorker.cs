@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Legacy;
 using VR.RoutePlanner.Application.Robots;
+using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Legacy;
 using VR.RoutePlanner.Infrastructure.Mqtt;
 using System.Collections.Concurrent;
@@ -145,8 +146,14 @@ public sealed class RobotOrderWorker : BackgroundService
                     var status = await _orders.ApplyStateAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
                     if (_legacyOptions.Value.WriteAgvsEnabled)
                     {
+                        // В Agvs пишется только заказ в работе: после Completed/Cancelled/Failed
+                        // ссылка очищается, иначе карта показывает робота занятым закрытым заказом.
+                        var current = status is not null && RobotOrderStatuses.IsActive(status.Status)
+                            ? status.OrderId
+                            : null;
+
                         await _legacy
-                            .ApplyAsync(snapshot, status?.OrderId, CancellationToken.None)
+                            .ApplyAsync(snapshot, current, CancellationToken.None)
                             .ConfigureAwait(false);
                     }
                 }

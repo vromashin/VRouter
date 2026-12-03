@@ -47,6 +47,16 @@ public static class RobotOrderStatuses
 
     /// <summary>Отменен.</summary>
     public const string Cancelled = "Cancelled";
+
+    /// <summary>
+    /// Заказ еще в работе: робот выполняет его или ждет подтверждения.
+    /// Терминальные статусы (<c>Completed</c>, <c>Rejected</c>, <c>Failed</c>, <c>Cancelled</c>)
+    /// активными не считаются.
+    /// </summary>
+    /// <param name="status">Статус из <c>vrt_RobotOrder.Status</c>.</param>
+    /// <returns><c>true</c>, если заказ в работе.</returns>
+    public static bool IsActive(string? status) =>
+        status is Sent or Accepted or Executing;
 }
 
 /// <summary>

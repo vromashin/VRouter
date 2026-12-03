@@ -78,68 +78,7 @@ public static class ReservationRules
         return null;
     }
 
-    /// <summary>Активные резервы на том же ресурсе с другим направлением проезда.</summary>
-    private static List<ReservationRecord> Opposite(
-        ReservationWindow window,
-        IReadOnlyList<ReservationRecord> candidates)
-    {
-        var opposite = new List<ReservationRecord>();
-
-        foreach (var row in candidates)
-        {
-            if (row.ResourceId == window.ResourceId && IsOpposite(row.Direction, window.Direction))
-            {
-                opposite.Add(row);
-            }
-        }
-
-        return opposite;
-    }
-
-    /// <summary>Делит строку <c>FirstResourceId</c>/<c>SecondResourceId</c> на пару.</summary>
-    /// <param name="conflict">Строка <c>vrt_TrafficConflict</c>.</param>
-    /// <returns>Пара ресурсов в порядке хранения.</returns>
-    public static (Guid First, Guid Second) Pair(TrafficConflictRecord conflict)
-    {
-        ArgumentNullException.ThrowIfNull(conflict);
-
-        return (conflict.FirstResourceId, conflict.SecondResourceId);
-    }
-
     /// <summary>Занятый конфликтующий ресурс из матрицы <c>vrt_TrafficConflict</c>.</summary>
-    private static ReservationRecord? DirectionalConflict(
-        ReservationWindow window,
-        IReadOnlyList<ReservationRecord> candidates,
-        IReadOnlyList<TrafficConflictRecord> conflicts)
-    {
-        var neighbours = Neighbours(window.ResourceId, conflicts);
-        if (neighbours.Count == 0)
-        {
-            return null;
-        }
-
-        return Earliest(candidates
-            .Where(row => neighbours.Contains(row.ResourceId))
-            .ToList());
-    }
-
-    /// <summary>
-    /// Параллельный ресурс уже занят <c>Capacity</c> роботами того же направления: встречные
-    /// проверены раньше, поэтому здесь считаются только попутные резервы.
-    /// </summary>
-    private static ReservationRecord? CapacityConflict(
-        ReservationWindow window,
-        IReadOnlyList<ReservationRecord> candidates)
-    {
-        var capacity = window.Capacity > 0 ? window.Capacity : 1;
-        var onResource = candidates
-            .Where(row => row.ResourceId == window.ResourceId && !IsOpposite(row.Direction, window.Direction))
-            .ToList();
-
-        return onResource.Count < capacity ? null : Earliest(onResource);
-    }
-
-    /// <summary>Ресурсы, конфликтующие с заданным по матрице <c>vrt_TrafficConflict</c>.</summary>
     private static HashSet<Guid> Neighbours(Guid resourceId, IReadOnlyList<TrafficConflictRecord> conflicts)
     {
         var neighbours = new HashSet<Guid>();
@@ -160,8 +99,7 @@ public static class ReservationRules
     }
 
     /// <summary>Резерв с наименьшим началом окна: он и называется владельцем в отказе.</summary>
-    private static ReservationRecord? Earliest(IReadOnlyList<ReservationRecord> rows)
-    {
+    private static ReservationRecord? Earliest(IReadOnlyList<ReservationRecord> rows)    {
         ReservationRecord? found = null;
 
         foreach (var row in rows)
@@ -178,10 +116,6 @@ public static class ReservationRules
         return found;
     }
 
-    /// <summary>Направление резерва-владельца не совпадает с направлением запроса.</summary>
-    private static bool IsOpposite(short? existing, short? requested) =>
-        existing is null || requested is null || existing != requested;
-
     private static bool IsActive(ReservationRecord row) =>
         row.Status == (short)ReservationStatus.Reserved
         || row.Status == (short)ReservationStatus.Occupied;
@@ -192,7 +126,4 @@ public static class ReservationRules
     /// </summary>
     private static bool IsOwn(ReservationRecord row, string robotId) =>
         string.Equals(row.RobotId, robotId, StringComparison.Ordinal);
-
-    private static bool Overlaps(ReservationWindow window, ReservationRecord row) =>
-        window.Overlaps(row.StartTime, row.EndTime);
 }

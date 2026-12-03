@@ -115,15 +115,19 @@ public sealed class ReservationEngine : IReservationEngine
         await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
         await using var transaction = await context.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        // Направленные и параллельные ресурсы проверяются в транзакции: строка ресурса блокируется,
-        // чтобы два процесса не выдали встречные окна или лишнюю вместимость одновременно.
+        // Направленные и параллельные ресурсы проверяются в транзакции: строки ресурса
+        // и его соседей по матрице конфликтов блокируются, чтобы два процесса не выдали
+        // встречные окна, лишнюю вместимость или проезд через занятое пересечение одновременно.
         var guarded = windows
             .Where(window => window.Kind != TrafficResourceKind.EXCLUSIVE)
             .ToList();
 
         if (guarded.Count > 0)
         {
-            await LockResourcesAsync(context, guarded, ct).ConfigureAwait(false);
+            // Соседи известны до блокировки: матрица vrt_TrafficConflict меняется только при
+            // построении карты, а не во время выдачи резервов.
+            var related = await FindRelatedResourcesAsync(context, guarded, ct).ConfigureAwait(false);
+            await LockResourcesAsync(context, related, ct).ConfigureAwait(false);
 
             var owner = await FindRuleConflictAsync(context, request, guarded, ct).ConfigureAwait(false);
             if (owner is not null)
@@ -217,14 +221,21 @@ public sealed class ReservationEngine : IReservationEngine
     }
 
     /// <summary>
-    /// Блокирует строки <c>vrt_TrafficResource</c> затронутых ресурсов до конца транзакции:
-    /// правила вида ресурса проверяются на одном снимке у всех процессов. Порядок блокировки -
-    /// по возрастанию идентификатора, чтобы процессы не вставали во встречную блокировку.
-    /// SQLite строк не блокирует, там проверка идет без нее.
+    /// Берет транзакционные advisory-блокировки по ресурсам до конца транзакции: правила вида
+    /// ресурса проверяются на одном снимке у всех процессов. Порядок блокировки - по возрастанию
+    /// идентификатора, чтобы процессы не вставали во встречную блокировку.
+    ///
+    /// Блокировка именно advisory, а не <c>SELECT ... FOR UPDATE</c> по строке ресурса: строка
+    /// может отсутствовать в <c>vrt_TrafficResource</c> (новый ресурс, ручной тест), и тогда
+    /// построчная блокировка молча ничего не блокирует. SQLite блокировок строк не имеет, там
+    /// проверка идет без них.
     /// </summary>
+    /// <param name="context">Контекст транзакции выдачи.</param>
+    /// <param name="resourceIds">Ресурсы запроса вместе с соседями по матрице конфликтов.</param>
+    /// <param name="ct">Токен отмены.</param>
     private static async Task LockResourcesAsync(
         RoutePlannerDbContext context,
-        IReadOnlyList<ReservationWindow> windows,
+        IReadOnlyList<Guid> resourceIds,
         CancellationToken ct)
     {
         if (context.Database.ProviderName?.Contains("Npgsql", StringComparison.Ordinal) != true)
@@ -232,8 +243,7 @@ public sealed class ReservationEngine : IReservationEngine
             return;
         }
 
-        var ids = windows
-            .Select(window => window.ResourceId)
+        var ids = resourceIds
             .Distinct()
             .OrderBy(id => id)
             .ToList();
@@ -241,9 +251,48 @@ public sealed class ReservationEngine : IReservationEngine
         foreach (var id in ids)
         {
             await context.Database
-                .ExecuteSqlAsync($"SELECT 1 FROM public.\"vrt_TrafficResource\" WHERE \"Id\" = {id} FOR UPDATE", ct)
+                .ExecuteSqlAsync(
+                    $"SELECT pg_advisory_xact_lock(hashtextextended('vrt-reservation:' || {id}::text, 0))",
+                    ct)
                 .ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Ресурсы, которые надо заблокировать перед проверкой правил: сами окна плюс их соседи
+    /// из <c>vrt_TrafficConflict</c>. Без соседей проверка «занят ли соседний ресурс» видит
+    /// только зафиксированные окна и пропускает одновременную выдачу через пересечение (TOCTOU).
+    /// </summary>
+    /// <param name="context">Контекст транзакции выдачи.</param>
+    /// <param name="windows">Направленные и параллельные окна запроса.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Идентификаторы ресурсов в произвольном порядке.</returns>
+    private static async Task<IReadOnlyList<Guid>> FindRelatedResourcesAsync(
+        RoutePlannerDbContext context,
+        IReadOnlyList<ReservationWindow> windows,
+        CancellationToken ct)
+    {
+        var resourceIds = windows
+            .Select(window => window.ResourceId)
+            .Distinct()
+            .ToList();
+
+        var conflicts = await context.TrafficConflicts
+            .AsNoTracking()
+            .Where(row => resourceIds.Contains(row.FirstResourceId)
+                || resourceIds.Contains(row.SecondResourceId))
+            .Select(row => new { row.FirstResourceId, row.SecondResourceId })
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        var related = new List<Guid>(resourceIds);
+        foreach (var conflict in conflicts)
+        {
+            related.Add(conflict.FirstResourceId);
+            related.Add(conflict.SecondResourceId);
+        }
+
+        return related;
     }
 
     /// <summary>
