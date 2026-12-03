@@ -343,6 +343,37 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Enabled_RobotReportsNewerUpdateId_ContinuationStillIssued()
+    {
+        var fixture = Create(enabled: true);
+
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+
+        // Робот применил наше обновление раньше, чем оно сохранилось: он сообщает номер
+        // на единицу больше нашего. Продление не должно блокироваться навсегда.
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None);
+        var extended = fixture.Orders.Orders[order.OrderId];
+
+        var ahead = Reached(extended, sequenceId: 4, nodeId: "wa4") with
+        {
+            OrderUpdateId = extended.OrderUpdateId + 1,
+        };
+
+        await fixture.Service.ApplyStateAsync(ahead, CancellationToken.None);
+
+        // Номер подтянут к роботу, следующий участок выдан.
+        Assert.Equal(ahead.OrderUpdateId, fixture.Orders.Orders[order.OrderId].OrderUpdateId);
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+    }
+
+    [Fact]
     public async Task Enabled_OrderCompleted_LastNodePassed_SegmentBecomesCompleted()
     {
         var fixture = Create(enabled: true);

@@ -1474,11 +1474,30 @@ public sealed class RobotOrderService : IRobotOrderFailure
             return order;
         }
 
-        // Строка 11 таблицы §3.1: продолжение идет только вровень с нашей версией заказа.
-        if (!string.Equals(snapshot.OrderId, order.OrderId, StringComparison.Ordinal)
-            || snapshot.OrderUpdateId != order.OrderUpdateId)
+        // Строка 11 таблицы §3.1: продолжение идет вровень с нашей версией заказа.
+        // Робот мог применить наше обновление раньше, чем оно сохранилось у нас (публикация
+        // и запись не атомарны): тогда номер робота больше нашего, и прежняя строгая сверка
+        // блокировала продление навсегда - маршрут обрывался на границе участка.
+        if (!string.Equals(snapshot.OrderId, order.OrderId, StringComparison.Ordinal))
         {
             return order;
+        }
+
+        if (snapshot.OrderUpdateId < order.OrderUpdateId)
+        {
+            // Робот еще не применил последнее обновление: продолжение не выдаем.
+            return order;
+        }
+
+        if (snapshot.OrderUpdateId > order.OrderUpdateId)
+        {
+            _logger.LogWarning(
+                "Заказ {OrderId}: робот сообщает orderUpdateId {Robot}, у нас {Ours}: подтягиваем номер и продолжаем выдачу",
+                order.OrderId,
+                snapshot.OrderUpdateId,
+                order.OrderUpdateId);
+
+            order = order with { OrderUpdateId = snapshot.OrderUpdateId };
         }
 
         var orderOptions = _options.Value.Order;
@@ -1630,12 +1649,19 @@ public sealed class RobotOrderService : IRobotOrderFailure
             updatedNodes.Count);
 
         // PlanJson остается полным планом: следующий участок режется из него же.
-        return order with
+        var extended = order with
         {
             OrderUpdateId = order.OrderUpdateId + 1,
             ReleasedNodeCount = updatedNodes.Count,
             Nodes = updatedNodes,
         };
+
+        // Номер обновления сохраняется сразу после публикации: иначе робот уже работает
+        // по новому обновлению, а у нас записан старый номер, и сверка в начале метода
+        // блокирует следующее продление (маршрут обрывается на границе участка).
+        await _orders.SaveAsync(extended, ct).ConfigureAwait(false);
+
+        return extended;
     }
 
     /// <summary>
