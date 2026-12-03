@@ -86,6 +86,17 @@ internal sealed class FakeReservationEngine : IReservationEngine
         return Task.FromResult<IReadOnlyList<ActiveReservation>>(found);
     }
 
+    public Task<IReadOnlyList<string>> GetActiveRobotIdsAsync(CancellationToken ct)
+    {
+        var robots = _rows
+            .Select(row => row.RobotId)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(robot => robot, StringComparer.Ordinal)
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<string>>(robots);
+    }
+
     public Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct)
     {
         Occupied.Add((robotId, lastNodeSequenceId));

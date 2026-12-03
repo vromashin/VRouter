@@ -9,6 +9,11 @@
     <PackageReference Include="Microsoft.Extensions.Options" Version="9.0.4" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Юнит-тесты проверяют служебные отметки заказа (ожидание трафика) без публичного API. -->
+    <InternalsVisibleTo Include="VR.RoutePlanner.Tests.Unit" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

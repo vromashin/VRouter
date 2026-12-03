@@ -24,6 +24,14 @@ public interface IReservationEngine
     Task<IReadOnlyList<ActiveReservation>> GetActiveAsync(ActiveReservationQuery query, CancellationToken ct);
 
     /// <summary>
+    /// Читает роботов, у которых есть активные резервы (<c>RESERVED</c>, <c>OCCUPIED</c>).
+    /// Нужно сторожу офлайна: он сверяет владельцев резервов с живыми состояниями роботов.
+    /// </summary>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Серийные номера роботов без повторов; пустой список, если резервов нет.</returns>
+    Task<IReadOnlyList<string>> GetActiveRobotIdsAsync(CancellationToken ct);
+
+    /// <summary>
     /// Переводит резервы робота в <c>OCCUPIED</c> по пройденному узлу и освобождает пройденные.
     /// </summary>
     /// <param name="robotId">Серийный номер робота.</param>

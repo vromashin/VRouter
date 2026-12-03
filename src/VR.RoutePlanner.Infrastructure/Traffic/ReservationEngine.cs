@@ -448,6 +448,26 @@ public sealed class ReservationEngine : IReservationEngine
     }
 
     /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> GetActiveRobotIdsAsync(CancellationToken ct)
+    {
+        await using var context = await _contextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+
+        var robots = await context.Reservations
+            .AsNoTracking()
+            .Where(row => row.Status == (short)ReservationStatus.Reserved
+                || row.Status == (short)ReservationStatus.Occupied)
+            .Select(row => row.RobotId)
+            .Distinct()
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        return robots
+            .Where(robot => !string.IsNullOrWhiteSpace(robot))
+            .OrderBy(robot => robot, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <inheritdoc />
     public async Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(robotId);

@@ -139,6 +139,9 @@ public sealed class TelemetryWarehouseStateTests
         public Task<ReservationResult> TryReserveAsync(ReservationRequest request, CancellationToken ct) =>
             throw new NotSupportedException();
 
+        public Task<IReadOnlyList<string>> GetActiveRobotIdsAsync(CancellationToken ct) =>
+            throw new NotSupportedException();
+
         public Task<int> MarkOccupiedAsync(string robotId, int lastNodeSequenceId, CancellationToken ct) =>
             throw new NotSupportedException();
 

@@ -100,6 +100,17 @@ public sealed class RobotOrderService
     private readonly ConcurrentDictionary<string, OrderProgress> _progress = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Начало непрерывного ожидания чужого ресурса трафика по заказу. Пока ожидание идет,
+    /// <c>PROGRESS_TIMEOUT</c> не применяется: робот стоит не из-за отказа, а потому что
+    /// уступает дорогу. Без этого честная уступка проваливала заказ (стенд: ORD_00325
+    /// за роботом 98002).
+    /// </summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _trafficWaitSince = new(StringComparer.Ordinal);
+
+    /// <summary>Заказы, по которым тревога о долгом ожидании трафика уже выдана.</summary>
+    private readonly ConcurrentDictionary<string, bool> _trafficWaitReported = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// По одному обработчику на робота: два <c>state</c> подряд не должны дать два продления
     /// с одним <c>orderUpdateId</c> (АС-4) и два разных резерва.
     /// </summary>
@@ -1169,7 +1180,7 @@ public sealed class RobotOrderService
             return updated;
         }
 
-        _updates.TryRemove(updated.OrderId, out _);
+        ForgetOrder(updated.OrderId);
 
         // Завершение заказа закрывает участки: пройденные получают COMPLETED, невыданные
         // освобождаются. Отмена и провал идут прежним путем освобождения.
@@ -1248,6 +1259,7 @@ public sealed class RobotOrderService
             .ConfigureAwait(false);
         await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
         await _telemetry.RecordOrderFinishedAsync(completed, ct).ConfigureAwait(false);
+        ForgetOrder(completed.OrderId);
         _logger.LogInformation(
             "Заказ {OrderId} закрыт по lastNodeId {Node}: робот очистил orderId",
             completed.OrderId,
@@ -1536,6 +1548,10 @@ public sealed class RobotOrderService
 
         if (!reserved.Accepted)
         {
+            // Ожидание чужого ресурса это не отсутствие прогресса: робот уступает по правилам
+            // трафика. Фиксируем начало ожидания, чтобы PROGRESS_TIMEOUT не проваливал заказ.
+            NoteTrafficWait(order.OrderId, now);
+
             // Отказ резерва: участок не остается в PLANNED. Иначе он висит без выдачи, и заказ
             // упирается в него: NextToIssue снова вернет тот же участок на следующем state.
             // Частично взятых резервов у этого участка нет: TryReserveAsync выдает все окна
@@ -1941,6 +1957,7 @@ public sealed class RobotOrderService
                 reason = ReasonUpdateNotAccepted;
             }
             else if (order.Status == RobotOrderStatuses.Executing
+                && !IsWaitingForTraffic(order, now, options)
                 && (now - LastProgressAt(order)).TotalSeconds > options.ProgressTimeoutSeconds)
             {
                 // АС-9: таймаут отсчитывается от последнего прогресса, а не от AcceptedAt.
@@ -1957,7 +1974,7 @@ public sealed class RobotOrderService
                 .ConfigureAwait(false);
             await ReleaseSegmentsAsync(order.OrderId, reason, ct).ConfigureAwait(false);
             await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
-            _updates.TryRemove(order.OrderId, out _);
+            ForgetOrder(order.OrderId);
             _logger.LogWarning("Заказ {OrderId} провален: {Reason}", order.OrderId, reason);
             failed++;
         }
@@ -1973,6 +1990,60 @@ public sealed class RobotOrderService
         _progress.TryGetValue(order.OrderId, out var tracked)
             ? tracked.At
             : order.AcceptedAt ?? order.SentAt ?? order.CreatedAt;
+
+    /// <summary>
+    /// Идет ли ожидание чужого ресурса трафика: робот стоит, потому что дорогу держит другой робот.
+    /// Заказ при этом не проваливается, но долгое ожидание дает тревогу в журнал: разбирать
+    /// должен оператор либо сторож офлайна снимает резерв потерянного робота.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="options">Параметры <c>Routing:Order</c>.</param>
+    /// <returns><c>true</c>, если заказ ждет чужой ресурс.</returns>
+    private bool IsWaitingForTraffic(RobotOrder order, DateTimeOffset now, OrderOptions options)
+    {
+        if (!_trafficWaitSince.TryGetValue(order.OrderId, out var since))
+        {
+            return false;
+        }
+
+        var waitSeconds = (now - since).TotalSeconds;
+        if (waitSeconds >= options.TrafficWaitAlarmSeconds && _trafficWaitReported.TryAdd(order.OrderId, true))
+        {
+            _logger.LogError(
+                "Заказ {OrderId} робота {Serial}: ожидание чужого ресурса трафика {Wait:F0} с, нужен разбор",
+                order.OrderId,
+                order.AgvSerialNumber,
+                waitSeconds);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Отмечает начало ожидания чужого ресурса трафика по заказу. Повторный вызов начало
+    /// не сдвигает: важен момент, когда робот встал в очередь, а не последний отказ.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    /// <param name="now">Момент отказа резерва.</param>
+    internal void NoteTrafficWait(string orderId, DateTimeOffset now)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(orderId);
+        _trafficWaitSince.TryAdd(orderId, now);
+    }
+
+    /// <summary>
+    /// Снимает служебные отметки заказа: публикацию, прогресс и ожидание трафика.
+    /// Вызывается, когда заказ вышел из активных статусов.
+    /// </summary>
+    /// <param name="orderId">Идентификатор заказа.</param>
+    private void ForgetOrder(string orderId)
+    {
+        _updates.TryRemove(orderId, out _);
+        _progress.TryRemove(orderId, out _);
+        _trafficWaitSince.TryRemove(orderId, out _);
+        _trafficWaitReported.TryRemove(orderId, out _);
+    }
 
     /// <summary>
     /// Восстанавливает заказы после рестарта: продолжает те, что подтверждены <c>state</c>,
@@ -2486,6 +2557,10 @@ public sealed class RobotOrderService
         }
 
         _progress[order.OrderId] = new OrderProgress(snapshot.LastNodeId, snapshot.LastNodeSequenceId, now);
+
+        // Робот сдвинулся: ожидание трафика кончилось, счетчик тревоги сбрасывается.
+        _trafficWaitSince.TryRemove(order.OrderId, out _);
+        _trafficWaitReported.TryRemove(order.OrderId, out _);
     }
 
     /// <summary>

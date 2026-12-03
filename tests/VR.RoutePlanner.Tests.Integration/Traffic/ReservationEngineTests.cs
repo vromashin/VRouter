@@ -104,6 +104,41 @@ public sealed class ReservationEngineTests
     }
 
     [SkippableFact]
+    public async Task GetActiveRobotIdsAsync_ReturnsOwnersOfActiveReservations()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var engine = CreateEngine(connection);
+        var start = DateTimeOffset.UtcNow.AddMinutes(20);
+        var robot = UniqueRobot("W");
+
+        try
+        {
+            Assert.True((await engine.TryReserveAsync(
+                new ReservationRequest(
+                    robot,
+                    "TSK:W",
+                    Guid.NewGuid(),
+                    [new ReservationWindow(Guid.NewGuid(), start, start + Window)]),
+                CancellationToken.None)).Accepted);
+
+            var owners = await engine.GetActiveRobotIdsAsync(CancellationToken.None);
+            Assert.Contains(robot, owners);
+
+            await engine.ReleaseAsync(robot, ReservationReleaseReason.RobotOffline, CancellationToken.None);
+
+            var afterRelease = await engine.GetActiveRobotIdsAsync(CancellationToken.None);
+            Assert.DoesNotContain(robot, afterRelease);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+        }
+    }
+
+    [SkippableFact]
     public async Task History_ContainsAllTransitions()
     {
         var connection = TestDatabase.RequireConnection();

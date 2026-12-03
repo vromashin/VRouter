@@ -26,6 +26,12 @@ public sealed class OrderOptions
     /// <summary>Молчание робота по <c>state</c>, после которого заказ проваливается, секунды.</summary>
     public double StateSilenceSeconds { get; set; } = 15;
 
+    /// <summary>
+    /// Ожидание чужого ресурса трафика, после которого в журнал идет тревога, секунды.
+    /// Само ожидание заказ не проваливает: робот уступает по правилам трафика.
+    /// </summary>
+    public double TrafficWaitAlarmSeconds { get; set; } = 120;
+
     /// <summary>Производитель робота для топиков и заказа.</summary>
     public string Manufacturer { get; set; } = "Tuskrobots";
 
@@ -72,6 +78,11 @@ public sealed class OrderOptions
         if (UpdateAcceptTimeoutSeconds <= 0)
         {
             return $"Routing:Order:UpdateAcceptTimeoutSeconds должен быть больше нуля, получено {UpdateAcceptTimeoutSeconds}.";
+        }
+
+        if (TrafficWaitAlarmSeconds <= 0)
+        {
+            return $"Routing:Order:TrafficWaitAlarmSeconds должен быть больше нуля, получено {TrafficWaitAlarmSeconds}.";
         }
 
         if (string.IsNullOrWhiteSpace(Manufacturer))

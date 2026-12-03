@@ -91,6 +91,9 @@ public enum ReservationReleaseReason
 
     /// <summary>Робот переведен на другой заказ.</summary>
     OrderChanged,
+
+    /// <summary>Робот молчит дольше срока сторожа офлайна: резервы сняты принудительно.</summary>
+    RobotOffline,
 }
 
 /// <summary>
@@ -112,6 +115,7 @@ public static class ReservationReasons
         ReservationReleaseReason.Completed => "заказ завершён, резерв освобождён",
         ReservationReleaseReason.Cancelled => "заказ отменён, резерв освобождён",
         ReservationReleaseReason.OrderChanged => "смена заказа, резерв освобождён",
+        ReservationReleaseReason.RobotOffline => "робот молчит, резерв снят сторожем офлайна",
         _ => "резерв освобождён",
     };
 }

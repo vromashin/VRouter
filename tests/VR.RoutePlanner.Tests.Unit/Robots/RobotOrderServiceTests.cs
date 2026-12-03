@@ -590,8 +590,75 @@ public sealed class RobotOrderStateMachineTests
     }
 
     [Fact]
-    public async Task CheckTimeouts_GrowingLastNodeId_KeepsExecuting()
+    public async Task CheckTimeouts_TrafficWait_DoesNotFailOrder()
     {
+        var (service, orders, time, states) = RobotOrderServiceTests.Create();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
+        orders.Orders[order.OrderId] = order;
+
+        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now);
+        states.Snapshots[OrderTestData.Serial] = state;
+        await service.ApplyStateAsync(state, CancellationToken.None);
+
+        // Робот встал в очередь чужого ресурса: ожидание не считается отсутствием прогресса.
+        service.NoteTrafficWait(order.OrderId, time.Now);
+
+        time.Now = time.Now.AddSeconds(300);
+        states.Snapshots[OrderTestData.Serial] = state with { ReceivedAt = time.Now };
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(0, failed);
+        Assert.Equal(RobotOrderStatuses.Executing, orders.Orders[order.OrderId].Status);
+    }
+
+    [Fact]
+    public async Task CheckTimeouts_ProgressAfterTrafficWait_FailsOrderAgain()
+    {
+        var (service, orders, time, states) = RobotOrderServiceTests.Create(nodes: 5, releasedNodes: 5);
+        var order = OrderTestData.Order(
+            status: RobotOrderStatuses.Executing,
+            planJson: OrderTestData.Plan(5),
+            targetNodeId: "wa8") with
+        {
+            Nodes =
+            [
+                OrderTestData.Node("ORD_04331", 0, "wa0"),
+                OrderTestData.Node("ORD_04331", 2, "wa2"),
+                OrderTestData.Node("ORD_04331", 4, "wa4"),
+                OrderTestData.Node("ORD_04331", 6, "wa6"),
+                OrderTestData.Node("ORD_04331", 8, "wa8"),
+            ],
+        };
+        orders.Orders[order.OrderId] = order;
+
+        var state = OrderTestData.Snapshot(
+            order.OrderId,
+            driving: true,
+            lastNodeId: "wa2",
+            lastNodeSequenceId: 2,
+            receivedAt: time.Now);
+        states.Snapshots[OrderTestData.Serial] = state;
+        await service.ApplyStateAsync(state, CancellationToken.None);
+        service.NoteTrafficWait(order.OrderId, time.Now);
+
+        // Ожидание кончилось: робот поехал, отметка ожидания снята, таймаут прогресса снова работает.
+        var moved = state with { LastNodeId = "wa4", LastNodeSequenceId = 4, ReceivedAt = time.Now.AddSeconds(1) };
+        time.Now = time.Now.AddSeconds(1);
+        states.Snapshots[OrderTestData.Serial] = moved;
+        await service.ApplyStateAsync(moved, CancellationToken.None);
+
+        time.Now = time.Now.AddSeconds(300);
+        states.Snapshots[OrderTestData.Serial] = moved with { ReceivedAt = time.Now };
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(1, failed);
+        Assert.Equal(RobotOrderService.ReasonProgressTimeout, orders.Orders[order.OrderId].FailureReason);
+    }
+
+    [Fact]
+    public async Task CheckTimeouts_GrowingLastNodeId_KeepsExecuting()    {
         var (service, orders, time, states) = RobotOrderServiceTests.Create(nodes: 5, releasedNodes: 5);
         var order = OrderTestData.Order(
             status: RobotOrderStatuses.Executing,

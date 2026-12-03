@@ -27,6 +27,22 @@ public sealed class ReservationOptions
     public double SweepSeconds { get; set; } = 30;
 
     /// <summary>
+    /// Период проверки сторожем офлайна, секунды.
+    /// </summary>
+    public double WatchdogSeconds { get; set; } = 30;
+
+    /// <summary>
+    /// Сколько секунд робот может молчать, держа резервы, до тревоги в журнал.
+    /// </summary>
+    public double SilentAlarmSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Сколько секунд робот может молчать, держа резервы, до их принудительного освобождения.
+    /// Значение больше <see cref="SilentAlarmSeconds"/>: сначала оператор видит тревогу.
+    /// </summary>
+    public double SilentReleaseSeconds { get; set; } = 300;
+
+    /// <summary>
     /// Сколько раз повторять вставку окон при <c>deadlock detected</c> (<c>40P01</c>) и
     /// <c>serialization_failure</c> (<c>40001</c>). Первая попытка входит в это число.
     /// </summary>
@@ -69,6 +85,21 @@ public sealed class ReservationOptions
         if (DeadlockRetryDelayMs < 0)
         {
             return $"Routing:Reservation:DeadlockRetryDelayMs не может быть отрицательным, значение {DeadlockRetryDelayMs}.";
+        }
+
+        if (WatchdogSeconds <= 0)
+        {
+            return $"Routing:Reservation:WatchdogSeconds должен быть больше нуля, значение {WatchdogSeconds}.";
+        }
+
+        if (SilentAlarmSeconds <= 0)
+        {
+            return $"Routing:Reservation:SilentAlarmSeconds должен быть больше нуля, значение {SilentAlarmSeconds}.";
+        }
+
+        if (SilentReleaseSeconds <= SilentAlarmSeconds)
+        {
+            return $"Routing:Reservation:SilentReleaseSeconds должен быть больше SilentAlarmSeconds ({SilentAlarmSeconds}), значение {SilentReleaseSeconds}.";
         }
 
         return null;
