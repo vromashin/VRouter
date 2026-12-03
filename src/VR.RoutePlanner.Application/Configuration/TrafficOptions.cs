@@ -59,6 +59,19 @@ public sealed class TrafficOptions
         + (RobotWidthMeters / 2 + ClearanceMeters) * (RobotWidthMeters / 2 + ClearanceMeters));
 
     /// <summary>
+    /// Ручное переопределение радиуса разворота, метры. Ноль означает расчет из габаритов
+    /// (<see cref="RotationRadiusMeters"/>). Нужно, когда на объекте требуется запас больше
+    /// геометрического: например, если робот разворачивается с грузом, выступающим за корпус.
+    /// </summary>
+    public double RotationRadiusOverrideMeters { get; set; }
+
+    /// <summary>
+    /// Фактический радиус зоны разворота: переопределение, если задано, иначе расчет из габаритов.
+    /// </summary>
+    public double EffectiveRotationRadiusMeters =>
+        RotationRadiusOverrideMeters > 0 ? RotationRadiusOverrideMeters : RotationRadiusMeters;
+
+    /// <summary>
     /// Проверяет параметры. Вызывается при старте сервиса и при загрузке карты.
     /// </summary>
     /// <returns>Текст ошибки либо <c>null</c>, если параметры корректны.</returns>
@@ -108,6 +121,11 @@ public sealed class TrafficOptions
         if (MetricsSeconds <= 0)
         {
             return $"Routing:Traffic:MetricsSeconds должен быть больше нуля, получено {MetricsSeconds}.";
+        }
+
+        if (RotationRadiusOverrideMeters < 0)
+        {
+            return $"Routing:Traffic:RotationRadiusOverrideMeters не может быть отрицательным, получено {RotationRadiusOverrideMeters}.";
         }
 
         foreach (var (name, value) in new[] { ("Alpha", Alpha), ("Beta", Beta), ("Gamma", Gamma) })

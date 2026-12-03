@@ -390,7 +390,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             classified,
             mapVersionId,
             traffic.RobotWidthMeters,
-            traffic.RotationRadiusMeters);
+            traffic.EffectiveRotationRadiusMeters);
 
         resources.Sort((left, right) => string.CompareOrdinal(left.Code, right.Code));
         resourceEdges.Sort(CompareResourceEdges);
