@@ -62,9 +62,7 @@ public sealed record RobotSnapshot(
     bool NewBaseRequest = false,
     IReadOnlyList<RobotActionState>? ActionStates = null,
     IReadOnlyList<RobotEdgeState>? EdgeStates = null,
-    bool Charging = false,
-    bool Paused = false,
-    bool FieldViolation = false);
+    bool Charging = false);
 
 /// <summary>
 /// Состояние действия робота из <c>state.actionStates</c>.

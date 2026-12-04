@@ -390,8 +390,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             classified,
             mapVersionId,
             traffic.RobotWidthMeters,
-            // Зазор задает защитное поле: оно больше габаритов и радиуса разворота.
-            Math.Max(traffic.EffectiveRotationRadiusMeters, traffic.SafetyFieldMeters));
+            traffic.EffectiveRotationRadiusMeters);
 
         resources.Sort((left, right) => string.CompareOrdinal(left.Code, right.Code));
         resourceEdges.Sort(CompareResourceEdges);

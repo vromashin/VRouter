@@ -657,70 +657,7 @@ public sealed class RobotOrderStateMachineTests
         Assert.Equal(RobotOrderService.ReasonProgressTimeout, orders.Orders[order.OrderId].FailureReason);
     }
 
-    [Fact]
-    public async Task CheckTimeouts_RetryHoldsRobotGate_StateWaitsForRetry()
-    {
-        var created = RobotOrderServiceTests.CreateWithTraffic();
-        var service = created.Service;
-        var orders = created.Orders;
-        var time = created.Time;
-        var states = created.States;
-        var traffic = created.Traffic;
-
-        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
-        orders.Orders[order.OrderId] = order;
-
-        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now);
-        states.Snapshots[OrderTestData.Serial] = state;
-
-        // Заказ ждет чужой ресурс: проверка таймаутов начнет повтор выдачи.
-        service.NoteTrafficWait(order.OrderId, time.Now);
-
-        var retryEntered = new TaskCompletionSource();
-        var releaseRetry = new TaskCompletionSource();
-
-        traffic.ReserveHook = _ =>
-        {
-            retryEntered.TrySetResult();
-            releaseRetry.Task.GetAwaiter().GetResult();
-        };
-
-        var check = Task.Run(() => service.CheckTimeoutsAsync(CancellationToken.None));
-        await retryEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-        // Пока повтор держит gate робота, обработка состояния того же робота не проходит.
-        var apply = Task.Run(() => service.ApplyStateAsync(state, CancellationToken.None));
-        var finishedEarly = await Task.WhenAny(apply, Task.Delay(200));
-        Assert.NotSame(apply, finishedEarly);
-
-        releaseRetry.TrySetResult();
-        await check.WaitAsync(TimeSpan.FromSeconds(5));
-        await apply.WaitAsync(TimeSpan.FromSeconds(5));
-    }
-
-    [Fact]
-    public async Task CheckTimeouts_FieldViolation_DoesNotFailByProgressTimeout()
-    {
-        var (service, orders, time, states) = RobotOrderServiceTests.Create();
-        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
-        orders.Orders[order.OrderId] = order;
-
-        // Робот исправен, но заблокирован защитным полем: это не отсутствие прогресса по его вине.
-        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now)
-            with { FieldViolation = true };
-        states.Snapshots[OrderTestData.Serial] = state;
-        await service.ApplyStateAsync(state, CancellationToken.None);
-
-        time.Now = time.Now.AddSeconds(300);
-        states.Snapshots[OrderTestData.Serial] = state with { ReceivedAt = time.Now };
-
-        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
-
-        Assert.Equal(0, failed);
-        Assert.Equal(RobotOrderStatuses.Executing, orders.Orders[order.OrderId].Status);
-    }
-
-    [Fact]
+[Fact]
     public async Task CheckTimeouts_LongTrafficWait_FailsOrderWithTrafficWaitTimeout()
     {
         var (service, orders, time, states) = RobotOrderServiceTests.Create();

@@ -379,9 +379,6 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
 
     public int Sweeps { get; private set; }
 
-    /// <summary>Вызывается при попытке выдать резерв: тест может задержать выдачу.</summary>
-    public Action<string>? ReserveHook { get; set; }
-
     public Application.Traffic.TrafficReservationResult OrderResult { get; set; } =
         Application.Traffic.TrafficReservationResult.Accept();
 
@@ -412,10 +409,6 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
         Application.Traffic.RouteTimeline? timeline = null,
         Application.Traffic.TrafficTaskPriority? priority = null)
     {
-        // Тест гонки: обработчик может задержать выдачу, чтобы проверить, что повтор
-        // из проверки таймаутов держит gate робота.
-        ReserveHook?.Invoke(snapshot.SerialNumber);
-
         Reservations.Add((snapshot.SerialNumber, planJson));
         Timelines.Add(timeline);
         Priorities.Add(priority);

@@ -35,9 +35,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <summary>Код причины отказа при взаимной блокировке трафика.</summary>
     public const string ReasonTrafficDeadlock = "TRAFFIC_DEADLOCK";
 
-    /// <summary>Код причины отказа, когда робота держит защитное поле (fieldViolation).</summary>
-    public const string ReasonFieldViolation = "ROBOT_FIELD_VIOLATION";
-
     /// <summary>Код причины отказа при слишком долгом ожидании чужого ресурса трафика.</summary>
     public const string ReasonTrafficWaitTimeout = "TRAFFIC_WAIT_TIMEOUT";
 
@@ -2047,9 +2044,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
             {
                 // Стоящий робот новых state не присылает, поэтому ожидание не закончится само:
                 // пробуем резерв заново каждый тик. Держатель мог уехать, и путь уже свободен.
-                // Повтор идет под gate робота: иначе он может выдать резерв одновременно
-                // с обработкой state и сдвинуть Occupied раньше, чем робот доехал.
-                await RetryTrafficUnderGateAsync(order, snapshot, ct).ConfigureAwait(false);
+                await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
             }
 
             if (order.Status == RobotOrderStatuses.Sent
@@ -2081,27 +2076,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 // Д-9: обновление не повторяется и cancelOrder не отправляется; робот остается
                 // в последнем подтвержденном узле, решение за оператором.
                 reason = ReasonUpdateNotAccepted;
-            }
-            else if (order.Status == RobotOrderStatuses.Executing
-                && snapshot?.FieldViolation == true)
-            {
-                // Защитное поле: робот исправен и имеет маршрут, но физически заблокирован
-                // (лидар видит препятствие или другого робота в поле). Это не отсутствие
-                // прогресса по вине робота, поэтому PROGRESS_TIMEOUT не применяем.
-                NoteTrafficWait(order.OrderId, now);
-
-                if (WaitSeconds(order, now) > options.TrafficWaitMaxSeconds)
-                {
-                    reason = ReasonFieldViolation;
-                }
-                else if (!_trafficWaitReported.ContainsKey(order.OrderId))
-                {
-                    _trafficWaitReported[order.OrderId] = true;
-                    _logger.LogWarning(
-                        "Заказ {OrderId}: робот {Serial} заблокирован защитным полем (fieldViolation), ждет освобождения",
-                        order.OrderId,
-                        order.AgvSerialNumber);
-                }
             }
             else if (order.Status == RobotOrderStatuses.Executing
                 && IsWaitingForTraffic(order, now, options))
@@ -2148,34 +2122,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _progress.TryGetValue(order.OrderId, out var tracked)
             ? tracked.At
             : order.AcceptedAt ?? order.SentAt ?? order.CreatedAt;
-
-    /// <summary>
-    /// Повторяет выдачу резерва под тем же gate, что и обработка <c>state</c> робота.
-    ///
-    /// Зачем: без gate повтор из проверки таймаутов и обработка состояния могли идти
-    /// одновременно. Тогда резерв выдавался дважды, либо <c>MarkOccupiedAsync</c> сдвигал
-    /// резерв в <c>OCCUPIED</c> раньше, чем робот физически доехал до ресурса, и встречный
-    /// робот получал разрешение на тот же участок.
-    /// </summary>
-    /// <param name="order">Заказ в работе.</param>
-    /// <param name="snapshot">Последнее состояние робота.</param>
-    /// <param name="ct">Токен отмены.</param>
-    private async Task RetryTrafficUnderGateAsync(
-        RobotOrder order,
-        RobotSnapshot snapshot,
-        CancellationToken ct)
-    {
-        var gate = _serialGates.GetOrAdd(order.AgvSerialNumber, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
 
     /// <summary>
     /// Повторяет запрос резерва для стоящего робота. Робот, который ждет чужой ресурс, новых
@@ -2337,8 +2283,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
         RobotSnapshot? snapshot,
         DateTimeOffset now)
     {
-        // При блокировке защитным полем робот исправен: карантин ему не нужен, иначе
-        // WMS не сможет выдать задачу, как только поле освободится.
         if (reason is not (ReasonProgressTimeout or ReasonTrafficWaitTimeout or ReasonTrafficDeadlock))
         {
             return;

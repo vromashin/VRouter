@@ -71,19 +71,6 @@ public static class WorkingNodeStopResolver
 
         // Стеллажи на карте выровнены по осям: курс к паллете должен быть кратен 90 градусам.
         // Иначе диагональный подход дает 45 градусов и вилы смотрят мимо стеллажа.
-        // Ориентация рабочего узла задана в карте (Nodes.Theta): берем её, а не выводим из
-        // топологии. Иначе угол зависит от того, с какого ребра робот подъехал, и паллета
-        // берется не под прямым углом. Вычисление из подхода остается запасным вариантом.
-        // Признак "theta задана" - положительный допуск AllowedDeviationTheta: в данных карты
-        // 0 и NULL означают "допуск не задан", ноль как угол при этом может быть курсом в +X.
-        if (WorkingNodeGeometry.IsWorking(node)
-            && (node.AllowedDeviationTheta is > 0 || Math.Abs(node.Theta) > 1e-6))
-        {
-            var heading = Math.Atan2(Math.Sin(node.Theta), Math.Cos(node.Theta));
-            var fixedStop = WorkingNodeGeometry.StopPoint(node, heading, approachX, approachY);
-            return new WorkingNodeStop(approachX, approachY, heading, fixedStop.X, fixedStop.Y);
-        }
-
         var rawTheta = WorkingNodeGeometry.Course(approachX, approachY, node.X, node.Y);
         var quarter = Math.PI / 2;
         var theta = Math.Round(rawTheta / quarter) * quarter;

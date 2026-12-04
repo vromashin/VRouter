@@ -67,7 +67,6 @@ public static class RobotStateParser
 
             var position = ReadObject(root, "agvPosition");
             var battery = ReadObject(root, "batteryState");
-            var safety = ReadObject(root, "safetyState");
 
             snapshot = new RobotSnapshot(
                 serialNumber!,
@@ -89,9 +88,7 @@ public static class RobotStateParser
             ReadBool(root, "newBaseRequest"),
             ReadActionStates(root),
             ReadEdgeStates(root),
-            ReadBool(battery, "charging"),
-            ReadBool(root, "paused"),
-            ReadBool(safety, "fieldViolation"));
+            ReadBool(battery, "charging"));
 
             return true;
         }

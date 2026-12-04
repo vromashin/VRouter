@@ -51,15 +51,6 @@ public sealed class TrafficOptions
     public double RequiredPassageWidthMeters => RobotWidthMeters + ClearanceMeters;
 
     /// <summary>
-    /// Радиус защитного поля робота: на этом расстоянии срабатывает fieldViolation.
-    ///
-    /// Поле больше габаритов и радиуса разворота, поэтому именно оно задает минимальный
-    /// зазор между роботами. Без него второй робот встает внутри поля первого, ловит
-    /// fieldViolation и замирает, хотя резервы формально не пересекались.
-    /// </summary>
-    public double SafetyFieldMeters { get; set; } = 1.8;
-
-    /// <summary>
     /// Радиус заметаемой окружности при развороте на месте: половина диагонали корпуса
     /// с зазором. Внутри этого радиуса другой робот мешает вращению.
     /// </summary>
@@ -125,11 +116,6 @@ public sealed class TrafficOptions
         if (EscalationTimeoutSeconds <= 0)
         {
             return $"Routing:Traffic:EscalationTimeoutSeconds должен быть больше нуля, получено {EscalationTimeoutSeconds}.";
-        }
-
-        if (SafetyFieldMeters <= 0)
-        {
-            return $"Routing:Traffic:SafetyFieldMeters должен быть больше нуля, получено {SafetyFieldMeters}.";
         }
 
         if (MetricsSeconds <= 0)
