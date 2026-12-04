@@ -28,6 +28,9 @@ public sealed class RobotOrderWorker : BackgroundService
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _serialGates =
         new(StringComparer.Ordinal);
 
+    /// <summary>Очередь состояния роботов: по одному обработчику на робота, порядок FIFO.</summary>
+    private RobotStateQueue<RobotSnapshot>? _stateQueue;
+
     /// <summary>
     /// Создает сервис ведения заказов.
     /// </summary>
@@ -65,6 +68,13 @@ public sealed class RobotOrderWorker : BackgroundService
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Состояние одного робота обрабатывается по одному и в порядке поступления:
+        // иначе более старый снимок ложится в базу последним и откатывает прогресс.
+        _stateQueue = new RobotStateQueue<RobotSnapshot>(
+            snapshot => snapshot.SerialNumber,
+            ProcessSnapshotAsync,
+            stoppingToken);
+
         _reader.SnapshotReceived += OnSnapshotReceived;
         _reader.VisualizationReceived += OnVisualizationReceived;
 
@@ -98,6 +108,12 @@ public sealed class RobotOrderWorker : BackgroundService
         {
             _reader.SnapshotReceived -= OnSnapshotReceived;
             _reader.VisualizationReceived -= OnVisualizationReceived;
+
+            if (_stateQueue is not null)
+            {
+                await _stateQueue.DisposeAsync().ConfigureAwait(false);
+                _stateQueue = null;
+            }
         }
     }
 
@@ -132,39 +148,48 @@ public sealed class RobotOrderWorker : BackgroundService
 
     private void OnSnapshotReceived(object? sender, Application.Robots.RobotSnapshot snapshot)
     {
-        _ = Task.Run(
-            async () =>
-            {
-                // Сериализация по роботу: два state подряд не должны переставлять запись сессии,
-                // статус заказа и legacy-строку (риск Р-4). Автомат заказа сериализует себя сам.
-                var gate = _serialGates.GetOrAdd(snapshot.SerialNumber, _ => new SemaphoreSlim(1, 1));
-                await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try
-                {
-                    var payload = _reader.GetLatestPayload(snapshot.SerialNumber);
-                    await _sessions.SaveAsync(snapshot, payload, CancellationToken.None).ConfigureAwait(false);
-                    var status = await _orders.ApplyStateAsync(snapshot, CancellationToken.None).ConfigureAwait(false);
-                    if (_legacyOptions.Value.WriteAgvsEnabled)
-                    {
-                        // В Agvs пишется только заказ в работе: после Completed/Cancelled/Failed
-                        // ссылка очищается, иначе карта показывает робота занятым закрытым заказом.
-                        var current = status is not null && RobotOrderStatuses.IsActive(status.Status)
-                            ? status.OrderId
-                            : null;
+        // Порядок сообщений одного робота сохраняет очередь: отдельная задача на каждое
+        // сообщение могла прийти в обработку не по порядку.
+        _stateQueue?.Enqueue(snapshot);
+    }
 
-                        await _legacy
-                            .ApplyAsync(snapshot, current, CancellationToken.None)
-                            .ConfigureAwait(false);
-                    }
-                }
-                catch (Exception exception)
-                {
-                    _logger.LogError(exception, "Ошибка обновления заказа по state робота {Serial}", snapshot.SerialNumber);
-                }
-                finally
-                {
-                    gate.Release();
-                }
-            });
+    private async Task ProcessSnapshotAsync(
+        Application.Robots.RobotSnapshot snapshot,
+        CancellationToken ct)
+    {
+        // Сериализация по роботу: два state подряд не должны переставлять запись сессии,
+        // статус заказа и legacy-строку (риск Р-4). Автомат заказа сериализует себя сам.
+        var gate = _serialGates.GetOrAdd(snapshot.SerialNumber, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var payload = _reader.GetLatestPayload(snapshot.SerialNumber);
+            await _sessions.SaveAsync(snapshot, payload, ct).ConfigureAwait(false);
+            var status = await _orders.ApplyStateAsync(snapshot, ct).ConfigureAwait(false);
+            if (_legacyOptions.Value.WriteAgvsEnabled)
+            {
+                // В Agvs пишется только заказ в работе: после Completed/Cancelled/Failed
+                // ссылка очищается, иначе карта показывает робота занятым закрытым заказом.
+                var current = status is not null && RobotOrderStatuses.IsActive(status.Status)
+                    ? status.OrderId
+                    : null;
+
+                await _legacy
+                    .ApplyAsync(snapshot, current, ct)
+                    .ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // штатная остановка
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception, "Ошибка обновления заказа по state робота {Serial}", snapshot.SerialNumber);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 }
