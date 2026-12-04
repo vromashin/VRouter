@@ -74,10 +74,10 @@ public static class WorkingNodeStopResolver
         // Ориентация рабочего узла задана в карте (Nodes.Theta): берем её, а не выводим из
         // топологии. Иначе угол зависит от того, с какого ребра робот подъехал, и паллета
         // берется не под прямым углом. Вычисление из подхода остается запасным вариантом.
-        // Признак "theta задана" - заполненный допуск AllowedDeviationTheta: ноль сам по себе
-        // неоднозначен (может быть курсом в +X, а может быть незаполненным полем).
+        // Признак "theta задана" - положительный допуск AllowedDeviationTheta: в данных карты
+        // 0 и NULL означают "допуск не задан", ноль как угол при этом может быть курсом в +X.
         if (WorkingNodeGeometry.IsWorking(node)
-            && (node.AllowedDeviationTheta is not null || Math.Abs(node.Theta) > 1e-6))
+            && (node.AllowedDeviationTheta is > 0 || Math.Abs(node.Theta) > 1e-6))
         {
             var heading = Math.Atan2(Math.Sin(node.Theta), Math.Cos(node.Theta));
             var fixedStop = WorkingNodeGeometry.StopPoint(node, heading, approachX, approachY);
