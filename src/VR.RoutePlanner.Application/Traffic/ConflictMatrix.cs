@@ -321,7 +321,14 @@ public static class ConflictMatrix
                 continue;
             }
 
-            foreach (var nodeId in resource.NodeIds)
+            // Соседство по КОНЦЕВЫМ узлам: в NodeIds лежат все узлы вдоль траектории,
+            // и степень такого узла почти всегда больше двух (было 4 пары на карту).
+            if (resource.NodeIds.Count < 2)
+            {
+                continue;
+            }
+
+            foreach (var nodeId in new[] { resource.NodeIds[0], resource.NodeIds[^1] })
             {
                 if (!byNode.TryGetValue(nodeId, out var list))
                 {
