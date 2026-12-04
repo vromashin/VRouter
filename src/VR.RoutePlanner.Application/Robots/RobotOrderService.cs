@@ -2044,7 +2044,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
             {
                 // Стоящий робот новых state не присылает, поэтому ожидание не закончится само:
                 // пробуем резерв заново каждый тик. Держатель мог уехать, и путь уже свободен.
-                await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
+                // Повтор идет под gate робота: иначе он может выдать резерв одновременно
+                // с обработкой state и сдвинуть Occupied раньше, чем робот доехал.
+                await RetryTrafficUnderGateAsync(order, snapshot, ct).ConfigureAwait(false);
             }
 
             if (order.Status == RobotOrderStatuses.Sent
@@ -2122,6 +2124,34 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _progress.TryGetValue(order.OrderId, out var tracked)
             ? tracked.At
             : order.AcceptedAt ?? order.SentAt ?? order.CreatedAt;
+
+    /// <summary>
+    /// Повторяет выдачу резерва под тем же gate, что и обработка <c>state</c> робота.
+    ///
+    /// Зачем: без gate повтор из проверки таймаутов и обработка состояния могли идти
+    /// одновременно. Тогда резерв выдавался дважды, либо <c>MarkOccupiedAsync</c> сдвигал
+    /// резерв в <c>OCCUPIED</c> раньше, чем робот физически доехал до ресурса, и встречный
+    /// робот получал разрешение на тот же участок.
+    /// </summary>
+    /// <param name="order">Заказ в работе.</param>
+    /// <param name="snapshot">Последнее состояние робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task RetryTrafficUnderGateAsync(
+        RobotOrder order,
+        RobotSnapshot snapshot,
+        CancellationToken ct)
+    {
+        var gate = _serialGates.GetOrAdd(order.AgvSerialNumber, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 
     /// <summary>
     /// Повторяет запрос резерва для стоящего робота. Робот, который ждет чужой ресурс, новых
