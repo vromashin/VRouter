@@ -373,6 +373,22 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var to = graph.Nodes.Values.FirstOrDefault(node => node.NodeId == targetNodeId);
         if (from is null || to is null)
         {
+            // Диагностика: без нее отказ NODE_NOT_FOUND не отличить от пустой карты,
+            // отсутствия состояния робота и опечатки в коде узла.
+            _logger.LogWarning(
+                "Заказ {Serial} -> {Target}: узел не разрешен. Карта {Map}: узлов {Nodes}; "
+                + "робот: состояние {State}, lastNodeId {LastNode}, позиция {X}/{Y}; узел старта {From}, цель {To}",
+                serialNumber,
+                targetNodeId,
+                mapId,
+                graph.Nodes.Count,
+                snapshot is null ? "нет" : "есть",
+                snapshot?.LastNodeId ?? "-",
+                snapshot?.PositionX,
+                snapshot?.PositionY,
+                from?.NodeId ?? "нет",
+                to?.NodeId ?? "нет");
+
             throw new OrderRejectedException(RoutePlanReason.NodeNotFound, "Узел старта или цели не найден на карте.");
         }
 
