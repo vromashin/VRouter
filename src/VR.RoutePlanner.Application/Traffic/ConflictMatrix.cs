@@ -49,6 +49,7 @@ public static class ConflictMatrix
 
         AddSharedNodeConflicts(resources, found);
         AddIntersectionConflicts(resources, robotWidthMeters, found);
+        AddCorridorChainConflicts(resources, found);
         AddRotationZoneConflicts(resources, rotationRadiusMeters, found);
 
         return found
@@ -297,6 +298,60 @@ public static class ConflictMatrix
                     found.Add((pair.First, pair.Second, TrafficConflictKind.Intersection));
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Соседние звенья коридора: рёбра, сходящиеся в проходном узле (в узле сходятся ровно
+    /// два ребра). Занятое ребро держит и соседнее, поэтому второй робот ждет на входе
+    /// в коридор, а не заезжает на соседнее звено внутрь защитного поля первого.
+    /// </summary>
+    /// <param name="resources">Классифицированные ресурсы карты.</param>
+    /// <param name="found">Накопитель конфликтов.</param>
+    private static void AddCorridorChainConflicts(
+        IReadOnlyList<ClassifiedResource> resources,
+        HashSet<(Guid, Guid, TrafficConflictKind)> found)
+    {
+        var byNode = new Dictionary<Guid, List<int>>();
+        for (var index = 0; index < resources.Count; index++)
+        {
+            var resource = resources[index];
+            if (resource.IsNodeResource)
+            {
+                continue;
+            }
+
+            foreach (var nodeId in resource.NodeIds)
+            {
+                if (!byNode.TryGetValue(nodeId, out var list))
+                {
+                    list = new List<int>();
+                    byNode[nodeId] = list;
+                }
+
+                if (!list.Contains(index))
+                {
+                    list.Add(index);
+                }
+            }
+        }
+
+        foreach (var (_, edges) in byNode.OrderBy(pair => pair.Key))
+        {
+            // Проходной узел: ровно два ребра. В перекрестке (3+) работают другие виды,
+            // и блокировать там все пары нельзя: встанет весь перекресток.
+            if (edges.Count != 2)
+            {
+                continue;
+            }
+
+            var pair = Order(resources[edges[0]].ResourceId, resources[edges[1]].ResourceId);
+            if (pair.First == pair.Second)
+            {
+                continue;
+            }
+
+            found.Add((pair.First, pair.Second, TrafficConflictKind.CorridorBuffer));
         }
     }
 

@@ -34,8 +34,10 @@ public sealed class TrafficConflictMatrixTests
     }
 
     [Fact]
-    public void Build_ParallelResourcesOnSharedNode_HaveNoConflict()
+    public void Build_EdgesOnSharedPassThroughNode_HaveCorridorBuffer()
     {
+        // Проходной узел: два ребра сходятся. Занятое ребро должно держать соседнее,
+        // иначе второй робот заезжает внутрь защитного поля первого.
         var node = Guid.NewGuid();
         var resources = new[]
         {
@@ -45,7 +47,25 @@ public sealed class TrafficConflictMatrixTests
 
         var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2);
 
-        Assert.Empty(conflicts);
+        var conflict = Assert.Single(conflicts);
+        Assert.Equal(TrafficConflictKind.CorridorBuffer, conflict.Kind);
+    }
+
+    [Fact]
+    public void Build_EdgesOnSharedCrossingNode_NoCorridorBuffer()
+    {
+        // Перекресток: три ребра. Блокировать все пары нельзя, иначе встанет весь перекресток.
+        var node = Guid.NewGuid();
+        var resources = new[]
+        {
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, node, Line(0, 0, 4, 0)),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, node, Line(0, 5, 4, 5)),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, node, Line(9, 0, 9, 4)),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2);
+
+        Assert.DoesNotContain(conflicts, item => item.Kind == TrafficConflictKind.CorridorBuffer);
     }
 
     [Fact]
