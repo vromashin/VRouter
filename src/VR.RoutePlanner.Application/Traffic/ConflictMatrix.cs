@@ -312,23 +312,41 @@ public static class ConflictMatrix
         IReadOnlyList<ClassifiedResource> resources,
         HashSet<(Guid, Guid, TrafficConflictKind)> found)
     {
-        var byNode = new Dictionary<Guid, List<int>>();
+        // Сначала сворачиваем ресурсы в ФИЗИЧЕСКИЕ рёбра: на одно ребро карты приходится
+        // два ресурса (прямое и обратное направление), и без свертки в узле оказывалось
+        // 4 ресурса вместо 2, из-за чего пар почти не появлялось.
+        var physical = new Dictionary<(Guid A, Guid B), int>();
         for (var index = 0; index < resources.Count; index++)
         {
             var resource = resources[index];
-            if (resource.IsNodeResource)
+            if (resource.IsNodeResource || resource.NodeIds.Count < 2)
             {
                 continue;
             }
 
-            // Соседство по КОНЦЕВЫМ узлам: в NodeIds лежат все узлы вдоль траектории,
-            // и степень такого узла почти всегда больше двух (было 4 пары на карту).
-            if (resource.NodeIds.Count < 2)
-            {
-                continue;
-            }
+            var first = resource.NodeIds[0];
+            var last = resource.NodeIds[^1];
+            var key = first.CompareTo(last) <= 0 ? (first, last) : (last, first);
 
-            foreach (var nodeId in new[] { resource.NodeIds[0], resource.NodeIds[^1] })
+            // Из двух ресурсов одного ребра берем канонический: меньший ResourceId.
+            if (physical.TryGetValue(key, out var existing))
+            {
+                if (resources[existing].ResourceId.CompareTo(resource.ResourceId) > 0)
+                {
+                    physical[key] = index;
+                }
+            }
+            else
+            {
+                physical[key] = index;
+            }
+        }
+
+        // Теперь группируем физические рёбра по концевым узлам.
+        var byNode = new Dictionary<Guid, List<int>>();
+        foreach (var (key, index) in physical)
+        {
+            foreach (var nodeId in new[] { key.A, key.B })
             {
                 if (!byNode.TryGetValue(nodeId, out var list))
                 {
@@ -345,8 +363,8 @@ public static class ConflictMatrix
 
         foreach (var (_, edges) in byNode.OrderBy(pair => pair.Key))
         {
-            // Проходной узел: ровно два ребра. В перекрестке (3+) работают другие виды,
-            // и блокировать там все пары нельзя: встанет весь перекресток.
+            // Проходной узел: ровно два физических ребра. В перекрестке (3+) работают
+            // другие виды конфликтов, иначе встанет весь перекресток.
             if (edges.Count != 2)
             {
                 continue;
