@@ -792,7 +792,7 @@ public static class VdaOrderBuilder
             new JsonObject { ["key"] = "containerY", ["value"] = containerY },
             new JsonObject { ["key"] = "containerTheta", ["value"] = containerTheta },
             new JsonObject { ["key"] = "onlyFork", ["value"] = true },
-            new JsonObject { ["key"] = "autoReturnNode", ["value"] = true },
+            new JsonObject { ["key"] = "autoReturnNode", ["value"] = false },
             new JsonObject { ["key"] = "noScan", ["value"] = false },
             new JsonObject { ["key"] = "adjustWithoutOA", ["value"] = true },
         };

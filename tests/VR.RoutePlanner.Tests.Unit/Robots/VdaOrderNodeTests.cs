@@ -54,7 +54,8 @@ public sealed class VdaOrderNodeTests
         Assert.Equal(slot.Y, parameters[2]!["value"]!.GetValue<double>(), 9);
         Assert.Equal(0.0, parameters[3]!["value"]!.GetValue<double>(), 9);
         Assert.True(parameters[4]!["value"]!.GetValue<bool>());
-        Assert.True(parameters[5]!["value"]!.GetValue<bool>());
+        // Эталон 2.5 (assumptions.md:64): autoReturnNode = false, вилы не возвращаются в узел.
+        Assert.False(parameters[5]!["value"]!.GetValue<bool>());
         Assert.False(parameters[6]!["value"]!.GetValue<bool>());
         Assert.True(parameters[7]!["value"]!.GetValue<bool>());
 
