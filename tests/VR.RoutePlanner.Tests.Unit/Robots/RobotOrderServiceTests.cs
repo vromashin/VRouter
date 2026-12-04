@@ -869,6 +869,22 @@ public sealed class AgvControllerTests
     }
 
     [Fact]
+    public async Task CreateOrder_NoLiveStateButLastKnown_OrderCreated()
+    {
+        // После рестарта стенда живого state еще нет, но последняя позиция есть в базе:
+        // заказ должен создаваться, а не падать с NODE_NOT_FOUND.
+        var (controller, _, states, _) = Create();
+        states.LastKnown[OrderTestData.Serial] = OrderTestData.Snapshot(null);
+
+        var result = await controller.CreateOrderAsync(
+            OrderTestData.Serial,
+            new AgvOrderBody("801", "wa4", false),
+            CancellationToken.None);
+
+        Assert.IsNotType<ObjectResult>(result);
+    }
+
+    [Fact]
     public async Task CreateOrder_NoRobotState_Returns404()
     {
         var (controller, _, _, _) = Create();

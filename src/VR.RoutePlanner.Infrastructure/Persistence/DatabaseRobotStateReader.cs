@@ -106,6 +106,25 @@ public sealed class DatabaseRobotStateReader : IRobotStateReader
     }
 
     /// <inheritdoc />
+    public async Task<RobotSnapshot?> GetLastKnownAsync(string serialNumber, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
+
+        var fromMemory = await _memory.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+        if (fromMemory is not null)
+        {
+            return WithVisualization(fromMemory);
+        }
+
+        // Свежесть здесь не проверяется намеренно: для планирования нужна последняя известная
+        // позиция. Сразу после рестарта стенда живого state еще нет, и строгая проверка
+        // давала ложное «узел не найден» на существующей карте.
+        var session = await _sessions.GetAsync(serialNumber, ct).ConfigureAwait(false);
+
+        return session is null ? null : WithVisualization(ToSnapshot(session));
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyCollection<RobotSnapshot>> GetAllAsync(CancellationToken ct)
     {
         var now = _time.GetUtcNow();

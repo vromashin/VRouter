@@ -78,6 +78,10 @@ public sealed class MqttRobotStateReader : IRobotStateReader, IRobotVisualizatio
             string.IsNullOrWhiteSpace(serialNumber) ? null : _snapshots.GetValueOrDefault(serialNumber));
     }
 
+    /// <inheritdoc />
+    public Task<RobotSnapshot?> GetLastKnownAsync(string serialNumber, CancellationToken ct) =>
+        GetLatestAsync(serialNumber, ct);
+
     /// <summary>
     /// Обрабатывает сообщение <c>visualization</c>: запоминает позицию и телеметрию.
     /// </summary>

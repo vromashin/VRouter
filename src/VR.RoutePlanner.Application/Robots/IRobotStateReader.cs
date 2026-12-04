@@ -15,6 +15,18 @@ public interface IRobotStateReader
     Task<RobotSnapshot?> GetLatestAsync(string serialNumber, CancellationToken ct);
 
     /// <summary>
+    /// Отдает последнее известное состояние робота без проверки свежести.
+    ///
+    /// Нужно при создании заказа: для планирования важна последняя известная позиция,
+    /// а не свежая телеметрия. Сразу после рестарта стенда свежего <c>state</c> еще нет,
+    /// и строгая проверка давала ложное «узел не найден».
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Последнее известное состояние либо <c>null</c>.</returns>
+    Task<RobotSnapshot?> GetLastKnownAsync(string serialNumber, CancellationToken ct);
+
+    /// <summary>
     /// Отдает последние состояния всех роботов.
     /// </summary>
     /// <param name="ct">Токен отмены.</param>

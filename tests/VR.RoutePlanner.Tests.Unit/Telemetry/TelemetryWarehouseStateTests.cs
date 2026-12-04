@@ -109,6 +109,9 @@ public sealed class TelemetryWarehouseStateTests
                 .ToList();
         }
 
+        public Task<RobotSnapshot?> GetLastKnownAsync(string serialNumber, CancellationToken ct) =>
+            GetLatestAsync(serialNumber, ct);
+
         public Task<RobotSnapshot?> GetLatestAsync(string serialNumber, CancellationToken ct) =>
             Task.FromResult<RobotSnapshot?>(_states.FirstOrDefault(state => state.SerialNumber == serialNumber));
 

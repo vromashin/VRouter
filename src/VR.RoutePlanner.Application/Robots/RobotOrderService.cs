@@ -357,7 +357,11 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         // Прежний orderId в state робота — норма: заказ публикуется сразу, без cancelOrder
         // и ожидания очистки состояния (Д-8 spec-order-updates).
-        var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+        // Работаем с последним известным состоянием: если живого state еще нет (сервис только
+        // поднялся, робот молчит), берем последнее из базы. Иначе создание заказа ложно падает
+        // с NODE_NOT_FOUND на существующей карте.
+        var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false)
+            ?? await _states.GetLastKnownAsync(serialNumber, ct).ConfigureAwait(false);
 
         var graph = await _graphs.LoadAsync(mapId, ct).ConfigureAwait(false);
         if (graph is null)

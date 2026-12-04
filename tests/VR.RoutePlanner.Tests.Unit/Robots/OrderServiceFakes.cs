@@ -165,6 +165,14 @@ internal sealed class FakeStateReader : IRobotStateReader
     /// </summary>
     public Func<string, RobotSnapshot?>? Provider { get; set; }
 
+    /// <summary>
+    /// Состояния, которые известны только из базы: живой телеметрии нет (сервис только поднялся).
+    /// </summary>
+    public Dictionary<string, RobotSnapshot> LastKnown { get; } = new(StringComparer.Ordinal);
+
+    public Task<RobotSnapshot?> GetLastKnownAsync(string serialNumber, CancellationToken ct) =>
+        Task.FromResult(Snapshots.GetValueOrDefault(serialNumber) ?? LastKnown.GetValueOrDefault(serialNumber));
+
     public Task<RobotSnapshot?> GetLatestAsync(string serialNumber, CancellationToken ct)
     {
         if (Provider is not null)
