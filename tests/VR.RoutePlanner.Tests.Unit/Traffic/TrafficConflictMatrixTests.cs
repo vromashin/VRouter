@@ -34,6 +34,36 @@ public sealed class TrafficConflictMatrixTests
     }
 
     [Fact]
+    public void Build_ParallelEdgesCloserThanSafetyField_GiveParallelProximity()
+    {
+        var resources = new[]
+        {
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, Node(1), Line(0, 0, 4, 0)),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, Node(2), Line(0, 1.42, 4, 1.42)),
+        };
+
+        // Рёбра не пересекаются, но лежат ближе защитного поля: роботы встанут в полях друг друга.
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 0.9, rotationRadiusMeters: 0, safetyFieldMeters: 1.8);
+
+        var conflict = Assert.Single(conflicts);
+        Assert.Equal(TrafficConflictKind.ParallelProximity, conflict.Kind);
+    }
+
+    [Fact]
+    public void Build_ParallelEdgesFartherThanSafetyField_NoParallelProximity()
+    {
+        var resources = new[]
+        {
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, Node(1), Line(0, 0, 4, 0)),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, false, Node(2), Line(0, 3.0, 4, 3.0)),
+        };
+
+        var conflicts = ConflictMatrix.Build(resources, MapVersionId, 0.9, rotationRadiusMeters: 0, safetyFieldMeters: 1.8);
+
+        Assert.DoesNotContain(conflicts, item => item.Kind == TrafficConflictKind.ParallelProximity);
+    }
+
+    [Fact]
     public void Build_ParallelResourcesOnSharedNode_HaveNoConflict()
     {
         var node = Guid.NewGuid();
