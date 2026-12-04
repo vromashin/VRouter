@@ -22,8 +22,7 @@ public static class ConflictMatrix
         IReadOnlyList<ClassifiedResource> resources,
         Guid mapVersionId,
         double robotWidthMeters,
-        double rotationRadiusMeters = 0,
-        double safetyFieldMeters = 0)
+        double rotationRadiusMeters = 0)
     {
         ArgumentNullException.ThrowIfNull(resources);
 
@@ -50,7 +49,6 @@ public static class ConflictMatrix
 
         AddSharedNodeConflicts(resources, found);
         AddIntersectionConflicts(resources, robotWidthMeters, found);
-        AddParallelProximityConflicts(resources, safetyFieldMeters, found);
         AddRotationZoneConflicts(resources, rotationRadiusMeters, found);
 
         return found
@@ -297,111 +295,6 @@ public static class ConflictMatrix
                     }
 
                     found.Add((pair.First, pair.Second, TrafficConflictKind.Intersection));
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// Пары рёбер, лежащих ближе защитного поля. Пересекающиеся рёбра уже помечены
-    /// <see cref="TrafficConflictKind.Intersection"/>, поэтому здесь они пропускаются.
-    /// Именно этот конфликт не даёт двум роботам одновременно войти в один коридор
-    /// с противоположных концов: раньше такие рёбра считались независимыми.
-    /// </summary>
-    /// <param name="resources">Классифицированные ресурсы карты.</param>
-    /// <param name="safetyFieldMeters">Радиус защитного поля; ноль выключает проверку.</param>
-    /// <param name="found">Накопитель конфликтов.</param>
-    private static void AddParallelProximityConflicts(
-        IReadOnlyList<ClassifiedResource> resources,
-        double safetyFieldMeters,
-        HashSet<(Guid, Guid, TrafficConflictKind)> found)
-    {
-        if (safetyFieldMeters <= 0)
-        {
-            return;
-        }
-
-        var cellSize = Math.Max(safetyFieldMeters, 0.1);
-        var grid = new Dictionary<(int, int), Dictionary<int, List<MapPoint>>>();
-        for (var index = 0; index < resources.Count; index++)
-        {
-            var resource = resources[index];
-            if (resource.IsNodeResource)
-            {
-                continue;
-            }
-
-            foreach (var point in resource.Points)
-            {
-                var cell = ((int)Math.Floor(point.X / cellSize), (int)Math.Floor(point.Y / cellSize));
-                if (!grid.TryGetValue(cell, out var inCell))
-                {
-                    inCell = new Dictionary<int, List<MapPoint>>();
-                    grid[cell] = inCell;
-                }
-
-                if (!inCell.TryGetValue(index, out var points))
-                {
-                    points = new List<MapPoint>();
-                    inCell[index] = points;
-                }
-
-                points.Add(point);
-            }
-        }
-
-        foreach (var cell in grid.Keys.OrderBy(item => item.Item1).ThenBy(item => item.Item2))
-        {
-            var vicinity = new Dictionary<int, List<MapPoint>>();
-            for (var dx = -1; dx <= 1; dx++)
-            {
-                for (var dy = -1; dy <= 1; dy++)
-                {
-                    if (!grid.TryGetValue((cell.Item1 + dx, cell.Item2 + dy), out var neighbour))
-                    {
-                        continue;
-                    }
-
-                    foreach (var (index, points) in neighbour)
-                    {
-                        if (!vicinity.TryGetValue(index, out var merged))
-                        {
-                            merged = new List<MapPoint>();
-                            vicinity[index] = merged;
-                        }
-
-                        merged.AddRange(points);
-                    }
-                }
-            }
-
-            if (vicinity.Count < 2)
-            {
-                continue;
-            }
-
-            var indexes = vicinity.Keys.OrderBy(index => index).ToList();
-            for (var i = 0; i < indexes.Count; i++)
-            {
-                for (var j = i + 1; j < indexes.Count; j++)
-                {
-                    if (MinDistance(vicinity[indexes[i]], vicinity[indexes[j]]) >= safetyFieldMeters)
-                    {
-                        continue;
-                    }
-
-                    var pair = Order(resources[indexes[i]].ResourceId, resources[indexes[j]].ResourceId);
-                    if (pair.First == pair.Second)
-                    {
-                        continue;
-                    }
-
-                    if (found.Contains((pair.First, pair.Second, TrafficConflictKind.Intersection)))
-                    {
-                        continue;
-                    }
-
-                    found.Add((pair.First, pair.Second, TrafficConflictKind.ParallelProximity));
                 }
             }
         }
