@@ -699,6 +699,28 @@ public sealed class RobotOrderStateMachineTests
     }
 
     [Fact]
+    public async Task CheckTimeouts_FieldViolation_DoesNotFailByProgressTimeout()
+    {
+        var (service, orders, time, states) = RobotOrderServiceTests.Create();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
+        orders.Orders[order.OrderId] = order;
+
+        // Робот исправен, но заблокирован защитным полем: это не отсутствие прогресса по его вине.
+        var state = OrderTestData.Snapshot(order.OrderId, driving: true, lastNodeId: "wa2", receivedAt: time.Now)
+            with { FieldViolation = true };
+        states.Snapshots[OrderTestData.Serial] = state;
+        await service.ApplyStateAsync(state, CancellationToken.None);
+
+        time.Now = time.Now.AddSeconds(300);
+        states.Snapshots[OrderTestData.Serial] = state with { ReceivedAt = time.Now };
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(0, failed);
+        Assert.Equal(RobotOrderStatuses.Executing, orders.Orders[order.OrderId].Status);
+    }
+
+    [Fact]
     public async Task CheckTimeouts_LongTrafficWait_FailsOrderWithTrafficWaitTimeout()
     {
         var (service, orders, time, states) = RobotOrderServiceTests.Create();

@@ -35,6 +35,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <summary>Код причины отказа при взаимной блокировке трафика.</summary>
     public const string ReasonTrafficDeadlock = "TRAFFIC_DEADLOCK";
 
+    /// <summary>Код причины отказа, когда робота держит защитное поле (fieldViolation).</summary>
+    public const string ReasonFieldViolation = "ROBOT_FIELD_VIOLATION";
+
     /// <summary>Код причины отказа при слишком долгом ожидании чужого ресурса трафика.</summary>
     public const string ReasonTrafficWaitTimeout = "TRAFFIC_WAIT_TIMEOUT";
 
@@ -2080,6 +2083,27 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 reason = ReasonUpdateNotAccepted;
             }
             else if (order.Status == RobotOrderStatuses.Executing
+                && snapshot?.FieldViolation == true)
+            {
+                // Защитное поле: робот исправен и имеет маршрут, но физически заблокирован
+                // (лидар видит препятствие или другого робота в поле). Это не отсутствие
+                // прогресса по вине робота, поэтому PROGRESS_TIMEOUT не применяем.
+                NoteTrafficWait(order.OrderId, now);
+
+                if (WaitSeconds(order, now) > options.TrafficWaitMaxSeconds)
+                {
+                    reason = ReasonFieldViolation;
+                }
+                else if (!_trafficWaitReported.ContainsKey(order.OrderId))
+                {
+                    _trafficWaitReported[order.OrderId] = true;
+                    _logger.LogWarning(
+                        "Заказ {OrderId}: робот {Serial} заблокирован защитным полем (fieldViolation), ждет освобождения",
+                        order.OrderId,
+                        order.AgvSerialNumber);
+                }
+            }
+            else if (order.Status == RobotOrderStatuses.Executing
                 && IsWaitingForTraffic(order, now, options))
             {
                 // Ожидание чужого ресурса трафика заказ не проваливает, но и бесконечным быть
@@ -2313,6 +2337,8 @@ public sealed class RobotOrderService : IRobotOrderFailure
         RobotSnapshot? snapshot,
         DateTimeOffset now)
     {
+        // При блокировке защитным полем робот исправен: карантин ему не нужен, иначе
+        // WMS не сможет выдать задачу, как только поле освободится.
         if (reason is not (ReasonProgressTimeout or ReasonTrafficWaitTimeout or ReasonTrafficDeadlock))
         {
             return;
