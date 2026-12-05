@@ -58,6 +58,9 @@ mkdir -p "$BASE/robotssimulator/build"
 cd "$BASE/robotssimulator/build" || exit 1
 qmake ../RobotsSimulator.pro && make -j"$(nproc)"
 
+echo "=== assets (без RNS: их сборка требует objnetnode.h, нашим роботам не нужен) ==="
+( cd "$BASE/robotssimulator/assets" 2>/dev/null && qmake assets.pro >/dev/null 2>&1 && make -j"$(nproc)" -k >/dev/null 2>&1 ) || true
+
 echo "=== результат ==="
 ls -la "$BASE/bin_RobotsSimulator/linux/" 2>/dev/null | head -20
 find "$BASE" -name 'RobotsSimulatorService' -newermt '-3 hours' 2>/dev/null
