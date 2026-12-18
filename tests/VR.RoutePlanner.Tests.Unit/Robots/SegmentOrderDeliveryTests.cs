@@ -109,6 +109,54 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Enabled_StaleProgressBeyondPublishedChunk_DoesNotExtendOrReserve()
+    {
+        var fixture = Create(enabled: true);
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801", Serial, "wa6", hasLoad: false, "wa6", "pick", CancellationToken.None);
+        var requests = fixture.Engine.Requests.Count;
+
+        // Симулятор после нового заказа еще присылает последний узел прошлого маршрута:
+        // номер больше опубликованного участка, прогрессом текущего заказа он не считается.
+        await fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 6, nodeId: "wa6"), CancellationToken.None);
+
+        var saved = fixture.Orders.Orders[order.OrderId];
+        Assert.Equal(0, saved.OrderUpdateId);
+        Assert.DoesNotContain(saved.Nodes, node => node.Reached);
+        Assert.Single(fixture.Publisher.Orders);
+        Assert.Equal(requests, fixture.Engine.Requests.Count);
+        Assert.Equal(
+            [RouteSegmentStatus.Reserved, RouteSegmentStatus.Planned],
+            fixture.Store.Statuses(order.OrderId));
+    }
+
+    [Fact]
+    public async Task Enabled_TimeoutRetryWithStaleProgress_DoesNotExtendOrReserve()
+    {
+        var fixture = Create(enabled: true);
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801", Serial, "wa6", hasLoad: false, "wa6", "pick", CancellationToken.None);
+        var requests = fixture.Engine.Requests.Count;
+
+        // Пришел state исполнения с чужим номером узла, он сохранен как последний снимок робота.
+        var saved = await fixture.Service.ApplyStateAsync(
+            Reached(order, sequenceId: 6, nodeId: "wa6"), CancellationToken.None);
+        Assert.Equal(RobotOrderStatuses.Executing, saved!.Status);
+        fixture.States.Snapshots[Serial] = Reached(saved, sequenceId: 6, nodeId: "wa6");
+
+        // Таймер повторяет выдачу по последнему снимку: тот же чужой прогресс не должен продлить заказ.
+        await fixture.Service.CheckTimeoutsAsync(CancellationToken.None);
+
+        var after = fixture.Orders.Orders[order.OrderId];
+        Assert.Equal(0, after.OrderUpdateId);
+        Assert.Single(fixture.Publisher.Orders);
+        Assert.Equal(requests, fixture.Engine.Requests.Count);
+        Assert.Equal(
+            [RouteSegmentStatus.Reserved, RouteSegmentStatus.Planned],
+            fixture.Store.Statuses(order.OrderId));
+    }
+
+    [Fact]
     public async Task Enabled_ContinuationWithoutPreplannedSegment_CreatesNextSegmentWithOwnKey()
     {
         var fixture = Create(enabled: true);
@@ -740,7 +788,7 @@ public sealed class SegmentOrderDeliveryTests
             segments: segments,
             segmentFlow: flow);
 
-        return new Fixture(service, orders, publisher, engine, store, logger, flow, time);
+        return new Fixture(service, orders, publisher, engine, store, logger, flow, time, states);
     }
 
     private static WarehouseNode Node(string code, double x, double y) => new(
@@ -784,7 +832,8 @@ public sealed class SegmentOrderDeliveryTests
         InMemorySegmentStore Store,
         RecordingLogger<RobotOrderService> Logger,
         SegmentOrderFlow Flow,
-        TestTimeProvider Time);
+        TestTimeProvider Time,
+        FakeStateReader States);
 
     /// <summary>
     /// Хранилище участков в памяти: ключ идемпотентности, смена статуса только из ожидаемого,

@@ -52,6 +52,9 @@ public sealed class RoutePlannerDbContext : DbContext
     /// <summary>Узлы заказов роботам.</summary>
     public DbSet<RobotOrderNodeRecord> RobotOrderNodes => Set<RobotOrderNodeRecord>();
 
+    /// <summary>Устойчивые инциденты эвакуации и лимиты попыток.</summary>
+    public DbSet<EvacuationIncidentRecord> EvacuationIncidents => Set<EvacuationIncidentRecord>();
+
     /// <summary>Резервы ресурсов на интервалы времени.</summary>
     public DbSet<ReservationRecord> Reservations => Set<ReservationRecord>();
 
@@ -279,6 +282,33 @@ public sealed class RoutePlannerDbContext : DbContext
             builder.Property(record => record.WidthSource).HasMaxLength(16).IsRequired();
             builder.Property(record => record.ResourceCount).IsRequired();
             builder.Property(record => record.ImpassableCount).IsRequired();
+        });
+
+        modelBuilder.Entity<EvacuationIncidentRecord>(builder =>
+        {
+            builder.ToTable("vrt_EvacuationIncident", "public");
+            builder.HasKey(record => record.Id);
+            builder.Property(record => record.IncidentKey).HasMaxLength(128).IsRequired();
+            builder.Property(record => record.MapId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.RobotId).HasMaxLength(64).IsRequired();
+            builder.Property(record => record.IncidentCycleKey).HasMaxLength(512);
+            builder.Property(record => record.Participants).HasMaxLength(512);
+            builder.Property(record => record.Resources).HasMaxLength(512);
+            builder.Property(record => record.FromNodeId).HasMaxLength(64);
+            builder.Property(record => record.TargetNodeId).HasMaxLength(64);
+            builder.Property(record => record.OrderId).HasMaxLength(64);
+            builder.Property(record => record.Status).HasMaxLength(32).IsRequired();
+            builder.Property(record => record.Reason).HasMaxLength(256);
+            builder.Property(record => record.Attempts).IsRequired();
+            builder.Property(record => record.ForbiddenTargets).HasMaxLength(512);
+            builder.Property(record => record.OperatorResolution).HasMaxLength(256);
+            builder.HasIndex(record => record.IncidentKey)
+                .IsUnique()
+                .HasDatabaseName("UQ_vrt_EvacuationIncident_Key");
+            builder.HasIndex(record => new { record.RobotId, record.Status })
+                .HasDatabaseName("IX_vrt_EvacuationIncident_Robot");
+            builder.HasIndex(record => new { record.MapId, record.Status })
+                .HasDatabaseName("IX_vrt_EvacuationIncident_Map");
         });
 
         modelBuilder.Entity<RmsMapRecord>(builder =>

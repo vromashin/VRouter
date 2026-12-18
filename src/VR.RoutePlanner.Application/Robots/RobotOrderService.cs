@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Evacuation;
 using VR.RoutePlanner.Application.Graph;
 using VR.RoutePlanner.Application.Planning;
 using VR.RoutePlanner.Application.Telemetry;
@@ -105,6 +106,12 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// </summary>
     private readonly RobotQuarantine _quarantine;
 
+    /// <summary>Признак груза для безопасной эвакуации после провала; без него эвакуация запрещена.</summary>
+    private readonly IEvacuationLoadReader? _loads;
+
+    /// <summary>Наблюдатель ожиданий: заявка на эвакуацию после terminal-провала.</summary>
+    private readonly EvacuationCycleObserver? _evacuationObserver;
+
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotOrderService> _logger;
@@ -166,6 +173,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <param name="telemetry">
     /// Наполнение телеметрии (этап 4.5); <c>null</c> — записи не собираются, поток заказа не меняется.
     /// </param>
+    /// <param name="loads">
+    /// Признак груза для эвакуации после провала; <c>null</c> — груз неизвестен, робот не эвакуируется.
+    /// </param>
+    /// <param name="evacuationObserver">Граф ожиданий и заявки на эвакуацию после провала.</param>
     public RobotOrderService(
         IPathPlanner planner,
         IVdaOrderComposer composer,
@@ -183,7 +194,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
         SegmentOrderPlanner? segments = null,
         SegmentOrderFlow? segmentFlow = null,
         OrderTelemetryRecorder? telemetry = null,
-        RobotQuarantine? quarantine = null)
+        RobotQuarantine? quarantine = null,
+        IEvacuationLoadReader? loads = null,
+        EvacuationCycleObserver? evacuationObserver = null)
     {
         _ = simulatorReset;
         ArgumentNullException.ThrowIfNull(planner);
@@ -215,6 +228,8 @@ public sealed class RobotOrderService : IRobotOrderFailure
         _segmentFlow = segmentFlow;
         _telemetry = telemetry ?? OrderTelemetryRecorder.Disabled;
         _quarantine = quarantine ?? new RobotQuarantine();
+        _loads = loads;
+        _evacuationObserver = evacuationObserver;
     }
 
     /// <summary>
@@ -279,6 +294,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// Приоритет задачи для очереди направления этапа 6: источник, бизнес-приоритет и
     /// <c>isHighestPriority</c>. <c>null</c> - источник определяется по префиксу <c>OrderId</c>.
     /// </param>
+    /// <param name="allowQuarantined">
+    /// Разрешить служебный заказ роботу на карантине после провала: автопереезд на стоянку
+    /// обязан увести робота с общего узла маршрута, иначе он блокирует остальных.
+    /// </param>
     /// <returns>Созданный заказ.</returns>
     /// <exception cref="OrderInProgressException">У робота уже есть незавершенный заказ.</exception>
     /// <exception cref="OrderRejectedException">Заказ не создан: карта, узел или маршрут недоступны.</exception>
@@ -294,7 +313,8 @@ public sealed class RobotOrderService : IRobotOrderFailure
         string? targetNodeActionBlockingType = null,
         IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
         string? orderIdOverride = null,
-        TrafficTaskPriority? priority = null)
+        TrafficTaskPriority? priority = null,
+        bool allowQuarantined = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mapId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
@@ -308,7 +328,15 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         // Робот, который только что застрял и не сдвинулся, новый заказ не получает: иначе WMS
         // повторяет задачу, робот встает на том же месте и снова блокирует соседей.
-        if (_quarantine.IsQuarantined(serialNumber, now))
+        // Штатный заказ-эвакуация разрешен только в ожидании эвакуации; подтвержденный
+        // карантин не обходится и allowQuarantined для заказа-эвакуации.
+        var evacuationOrder = !string.IsNullOrWhiteSpace(orderIdOverride)
+            && orderIdOverride.StartsWith(EvacuationService.OrderIdPrefix, StringComparison.Ordinal);
+        var pendingEvacuation = evacuationOrder && _quarantine.IsPendingEvacuation(serialNumber, now);
+        if (_quarantine.IsQuarantined(serialNumber, now)
+            && (evacuationOrder
+                ? !pendingEvacuation
+                : !allowQuarantined))
         {
             _logger.LogWarning(
                 "Заказ роботу {Serial} отклонен: карантин после провала заказа, до снятия новый заказ не выдается",
@@ -331,10 +359,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
             throw new OrderInProgressException(current.OrderId, current.Status);
         }
 
-        // У робота без заказа может стоять резерв-стоянка на его узле: перед выдачей нового
-        // заказа ее надо снять, иначе ограничение базы не даст занять тот же узел.
-        await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
-
+        // Стоянка робота на его узле не снимается заранее: собственный HOLD снимает
+        // ReservationEngine внутри транзакции выдачи резерва. Если выдача отклонена чужим
+        // резервом, транзакция откатывается и стоянка остается. Раньше снятие здесь
+        // оставляло физически стоящего робота без HOLD после отказа создать заказ.
         if (!string.IsNullOrWhiteSpace(orderIdOverride))
         {
             // О-7: заказ задачи пересоздается с тем же TSK:-идентификатором (робот уже стоял в узле,
@@ -468,6 +496,22 @@ public sealed class RobotOrderService : IRobotOrderFailure
             : orderIdOverride;
         var headerId = _headers.Next();
 
+        // Этап 4: времена ресурсов маршрута и сверка их окон с активными резервами. При
+        // Routing:Segments:Enabled окна резервов берутся по каждому ресурсу, а не одним
+        // интервалом на весь горизонт. Blocked: заказ не публикуется, причина и ресурс в журнал,
+        // диспетчер задач обрабатывает этот конфликт как CAPACITY_BLOCKED.
+        var segmentPlan = await PlanSegmentsAsync(
+                mapId,
+                serialNumber,
+                orderId,
+                plan.Route,
+                graph,
+                hasLoad,
+                now,
+                ct)
+            .ConfigureAwait(false);
+        var route = RouteFromChosenLegs(plan.Route, segmentPlan.Legs, graph);
+
         // Маршрут кончился на узле подхода (цель внутри слота непроезжая): действие pick/drop
         // ставится в последнем узле маршрута, координаты паллеты берутся у целевого узла.
         var approachTarget = plan.ApproachNodeId is not null
@@ -476,7 +520,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
             : null;
 
         var fullRequest = new VdaOrderRequest(
-            plan.Route,
+            route,
             graph,
             mapId,
             orderId,
@@ -509,21 +553,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // В PlanJson лежит полный план: нарезка нужна только для отправки и обновлений.
         var planJson = composer.Compose(fullRequest);
 
-        // Этап 4: времена ресурсов маршрута и сверка их окон с активными резервами. При
-        // Routing:Segments:Enabled окна резервов берутся по каждому ресурсу, а не одним
-        // интервалом на весь горизонт. Blocked: заказ не публикуется, причина и ресурс в журнал,
-        // диспетчер задач обрабатывает этот конфликт как CAPACITY_BLOCKED.
-        var segmentPlan = await PlanSegmentsAsync(
-                mapId,
-                serialNumber,
-                orderId,
-                plan.Route,
-                graph,
-                hasLoad,
-                now,
-                ct)
-            .ConfigureAwait(false);
-
         // Этап 4, шаг 4: при Routing:Segments:Enabled робот получает первый участок, а остальные
         // участки держатся в полном плане и уходят обновлениями заказа по мере прохождения.
         // Участок режется по горизонту в безопасной точке ожидания, поэтому робот всегда может
@@ -532,7 +561,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
             orderId,
             serialNumber,
             planJson,
-            plan.Route,
+            route,
             segmentPlan.Segments);
 
         var planNodeCount = CountNodes(planJson);
@@ -559,31 +588,43 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 segmentPlanSplit is null ? planJson : orderJson,
                 ct,
                 segmentPlan.Timeline,
-                priority)
+                priority,
+                fullPlanJson: segmentPlanSplit is null ? null : planJson)
             .ConfigureAwait(false);
 
         // Очередь направления этапа 6 не выдала разрешение проезда: это ожидание, а не отказ
         // заказа. Заказ не публикуется, диспетчер возвращает задачу в очередь с причиной
         // DIRECTION_QUEUE: робот освобождается и повторяет попытку следующим проходом.
-        if (!traffic.Accepted && traffic.ReasonCode == TrafficReservationResult.ReasonDirectionQueue)
+        if (!traffic.Accepted)
         {
-            _logger.LogWarning(
-                "Заказ {OrderId} робота {Serial}: разрешение направления не выдано, ресурс {Resource}, позиция в очереди {Position}",
-                orderId,
-                serialNumber,
-                traffic.BlockedResourceCode,
-                traffic.QueuePosition);
+            if (traffic.ReasonCode == TrafficReservationResult.ReasonDirectionQueue)
+            {
+                _logger.LogWarning(
+                    "Заказ {OrderId} робота {Serial}: разрешение направления не выдано, ресурс {Resource}, позиция в очереди {Position}",
+                    orderId,
+                    serialNumber,
+                    traffic.BlockedResourceCode,
+                    traffic.QueuePosition);
 
-            throw new OrderRejectedException(
-                TrafficReservationResult.ReasonDirectionQueue,
-                $"Очередь направления: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.");
-        }
+                throw new OrderRejectedException(
+                    TrafficReservationResult.ReasonDirectionQueue,
+                    $"Очередь направления: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.");
+            }
 
-        if (!traffic.Accepted && traffic.ReasonCode == TrafficReservationResult.ReasonBlocked)
-        {
+            if (traffic.ReasonCode == TrafficReservationResult.ReasonBlocked)
+            {
+                throw new OrderRejectedException(
+                    TrafficReservationResult.ReasonBlocked,
+                    $"Коридор занят роботом {traffic.BlockedBySerial}: ресурс {traffic.BlockedResourceCode}.",
+                    traffic.BlockedBySerial,
+                    traffic.BlockedResourceCode);
+            }
+
+            // Нет ресурса или расчет не сопоставлен с планом: заказ не сохранен и не
+            // опубликован, иначе робот поедет без резерва.
             throw new OrderRejectedException(
-                TrafficReservationResult.ReasonBlocked,
-                $"Коридор занят роботом {traffic.BlockedBySerial}: ресурс {traffic.BlockedResourceCode}.");
+                traffic.ReasonCode ?? TrafficReservationResult.ReasonNoResource,
+                $"Трафик заказа не выдан: ресурс {traffic.BlockedResourceCode ?? "нет ресурса"}.");
         }
 
         var nodes = BuildNodes(planJson, orderId, chunk);
@@ -683,6 +724,87 @@ public sealed class RobotOrderService : IRobotOrderFailure
     }
 
     /// <summary>
+    /// Причина отказа резерва, которую лечит ожидание чужого ресурса или очереди направления.
+    /// Структурный <see cref="TrafficReservationResult.ReasonNoResource"/> ожиданием не является.
+    /// </summary>
+    /// <param name="reason">Код причины отказа.</param>
+    /// <returns><c>true</c>, если ресурс занят или идет очередь направления.</returns>
+    private static bool IsTrafficWaitReason(string? reason) =>
+        reason is TrafficReservationResult.ReasonBlocked
+            or TrafficReservationResult.ReasonDirectionQueue;
+
+    /// <summary>
+    /// Маршрут для сборки VDA-сообщения по выбранным ногам расчета: если планировщик трафика
+    /// взял обход, публикуется именно он, а не исходный маршрут A*. Без выбранных ног
+    /// (расчет пропущен или маршрут пуст) остается исходный маршрут.
+    /// </summary>
+    /// <param name="original">Исходный маршрут A*.</param>
+    /// <param name="legs">Выбранные ребра расчета; <c>null</c> или пусто, если обхода не было.</param>
+    /// <param name="graph">Граф карты для определения направления ребер.</param>
+    /// <returns>Маршрут выбранного варианта.</returns>
+    private static PlannedRoute RouteFromChosenLegs(
+        PlannedRoute original,
+        IReadOnlyList<RouteTimeLeg>? legs,
+        WarehouseGraph graph)
+    {
+        if (legs is null || legs.Count == 0)
+        {
+            return original;
+        }
+
+        var edges = new Dictionary<string, WarehouseEdge>(StringComparer.Ordinal);
+        foreach (var list in graph.Edges.Values)
+        {
+            foreach (var edge in list)
+            {
+                edges.TryAdd(edge.EdgeId, edge);
+            }
+        }
+
+        var segments = new List<RouteSegment>(legs.Count);
+        var totalMeters = 0.0;
+        var minClearance = double.PositiveInfinity;
+        foreach (var leg in legs)
+        {
+            if (!edges.TryGetValue(leg.EdgeCode, out var edge))
+            {
+                return original;
+            }
+
+            var direction = graph.Nodes.TryGetValue(edge.FromNodeId, out var fromNode)
+                && string.Equals(fromNode.NodeId, leg.FromNode.NodeCode, StringComparison.Ordinal)
+                ? RouteEdgeDirection.Forward
+                : RouteEdgeDirection.Backward;
+            segments.Add(new RouteSegment(
+                leg.EdgeCode,
+                direction,
+                leg.LengthMeters,
+                SpeedMetersPerSecond: 0,
+                leg.ClearanceMeters,
+                CostSeconds: 0,
+                CumulativeSeconds: 0,
+                IsNarrow: false,
+                leg.EdgeResourceId,
+                Passable: true));
+            totalMeters += leg.LengthMeters;
+            if (leg.ClearanceMeters < minClearance)
+            {
+                minClearance = leg.ClearanceMeters;
+            }
+        }
+
+        return new PlannedRoute(
+            segments,
+            totalMeters,
+            TotalSeconds: 0,
+            TotalCost: 0,
+            TurnCount: 0,
+            minClearance,
+            PredictedRisk: original.PredictedRisk,
+            original.Reason);
+    }
+
+    /// <summary>
     /// Планирует заказ с безопасными интервалами: времена ресурсов маршрута и сверка их окон
     /// с активными резервами. При выключенном <c>Routing:Segments:Enabled</c> или отсутствии
     /// планировщика возвращается пропуск расчета, и окна резервов считаются прежним путем.
@@ -736,7 +858,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
             throw new OrderRejectedException(
                 TrafficReservationResult.ReasonBlocked,
-                $"Коридор занят роботом {planned.BlockedByRobotId}: ресурс {planned.BlockedResourceCode}.");
+                $"Коридор занят роботом {planned.BlockedByRobotId}: ресурс {planned.BlockedResourceCode}.",
+                planned.BlockedByRobotId,
+                planned.BlockedResourceCode);
         }
 
         if (planned.HasTimeline)
@@ -920,17 +1044,52 @@ public sealed class RobotOrderService : IRobotOrderFailure
             ?? throw new OrderRejectedException(ReasonOrderNotActive, $"Заказ {orderId} не найден.");
 
         // Общий с ApplyStateAsync обработчик робота: продление и смена плеча не дают
-        // двух сообщений с одним orderUpdateId.
+        // двух сообщений с одним orderUpdateId. Ожидание чужого трафика идет вне семафора:
+        // под ним state не обрабатывался, и заказ проваливался по PROGRESS_TIMEOUT.
         var gate = _serialGates.GetOrAdd(order.AgvSerialNumber, _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        while (true)
         {
-            return await AppendLegCoreAsync(orderId, targetNodeId, hasLoad, anchorActionType, targetActionType, ct)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            gate.Release();
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            RobotOrder? appended;
+            TrafficWaitPendingException? pending;
+            try
+            {
+                appended = await AppendLegCoreAsync(orderId, targetNodeId, hasLoad, anchorActionType, targetActionType, ct)
+                    .ConfigureAwait(false);
+                pending = null;
+            }
+            catch (TrafficWaitPendingException wait)
+            {
+                appended = null;
+                pending = wait;
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+            if (appended is not null)
+            {
+                return appended;
+            }
+
+            NoteTrafficWait(pending!.OrderId, _time.GetUtcNow());
+            _logger.LogWarning(
+                "Заказ {OrderId}: плечо к {Node} ждёт освобождения ресурса {Resource} робота {Owner}",
+                pending.OrderId,
+                pending.NodeId,
+                pending.ResourceCode,
+                pending.OwnerSerial);
+
+            await Task.Delay(TimeSpan.FromSeconds(1), _time, ct).ConfigureAwait(false);
+
+            var fresh = await _orders.GetAsync(pending.OrderId, ct).ConfigureAwait(false);
+            if (fresh is null || !ExtendStatuses.Contains(fresh.Status))
+            {
+                throw new OrderRejectedException(
+                    ReasonOrderNotActive,
+                    $"Заказ {pending.OrderId} завершился до выдачи плеча к {pending.NodeId}.");
+            }
         }
     }
 
@@ -1020,8 +1179,23 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var lastLeg = string.Equals(to.NodeId, order.TargetNodeId, StringComparison.Ordinal);
         var updateId = order.OrderUpdateId + 1;
         var now = _time.GetUtcNow();
+
+        // В режиме участков новое плечо считается по ресурсам до сборки сообщения:
+        // обход планера меняет маршрут, и публиковать нужно именно выбранный обход.
+        var legTimeline = await PlanSegmentsAsync(
+                mapId!,
+                order.AgvSerialNumber,
+                order.OrderId,
+                plan.Route,
+                graph,
+                hasLoad,
+                now,
+                ct)
+            .ConfigureAwait(false);
+        var route = RouteFromChosenLegs(plan.Route, legTimeline.Legs, graph);
+
         var request = new VdaOrderRequest(
-            plan.Route,
+            route,
             graph,
             mapId!,
             order.OrderId,
@@ -1066,6 +1240,41 @@ public sealed class RobotOrderService : IRobotOrderFailure
             ReleasedNodeCount = chunk.NodeCount,
             Nodes = BuildNodes(planJson, order.OrderId, chunk),
         };
+
+        var reserved = await _traffic
+            .TryReserveForOrderAsync(
+                snapshot!,
+                messageJson,
+                ct,
+                legTimeline.Timeline,
+                priority: null,
+                fullPlanJson: planJson)
+            .ConfigureAwait(false);
+        if (!reserved.Accepted)
+        {
+            if (IsTrafficWaitReason(reserved.ReasonCode))
+            {
+                throw new TrafficWaitPendingException(
+                    order.OrderId,
+                    to.NodeId,
+                    reserved.BlockedResourceCode,
+                    reserved.BlockedBySerial);
+            }
+
+            // Структурный отказ плана или ресурса повтором не лечится: останавливаемся
+            // с явным отказом, а не держим заказ в ожидании трафика до таймаута.
+            _logger.LogWarning(
+                "Заказ {OrderId}: плечо к {Node} не выдано, {Reason}: ресурс {Resource}",
+                order.OrderId,
+                to.NodeId,
+                reserved.ReasonCode ?? TrafficReservationResult.ReasonNoResource,
+                reserved.BlockedResourceCode);
+            throw new OrderRejectedException(
+                reserved.ReasonCode ?? TrafficReservationResult.ReasonNoResource,
+                $"Плечо к {to.NodeId} не выдано: ресурс {reserved.BlockedResourceCode ?? "нет ресурса"}.",
+                reserved.BlockedBySerial,
+                reserved.BlockedResourceCode);
+        }
 
         // Сначала сохранение, затем публикация: плечо уходит роботу только после того, как заказ
         // с новым orderUpdateId записан в vrt_RobotOrder. Иначе при ошибке записи робот получил бы
@@ -1140,6 +1349,14 @@ public sealed class RobotOrderService : IRobotOrderFailure
         if (order is null)
         {
             return null;
+        }
+
+        // На первом state после выдачи нового заказа робот может еще присылать последний узел
+        // и номера прошлого заказа, пока не обработал новое сообщение. Такой прогресс не относится
+        // к опубликованному куску: иначе заказ мгновенно продлевается без резерва ресурсов.
+        if (_segmentFlow is { IsEnabled: true })
+        {
+            snapshot = WithoutUnpublishedProgress(snapshot, order);
         }
 
         _telemetry.ObserveOrderState(order, snapshot);
@@ -1499,10 +1716,20 @@ public sealed class RobotOrderService : IRobotOrderFailure
         SegmentOrderFlow flow,
         CancellationToken ct)
     {
+        // Список активных заказов читается без дочерних узлов: для продления нужны узлы
+        // плана, иначе неизвестен последний опубликованный узел и проверка прогресса не работает.
+        if (order.Nodes.Count == 0)
+        {
+            order = await _orders.GetAsync(order.OrderId, ct).ConfigureAwait(false) ?? order;
+        }
+
         if (string.IsNullOrWhiteSpace(order.PlanJson) || !ExtendStatuses.Contains(order.Status))
         {
             return order;
         }
+
+        // Снимок из хранилища (повтор выдачи по таймеру) тоже может нести чужой прогресс.
+        snapshot = WithoutUnpublishedProgress(snapshot, order);
 
         // Строка 11 таблицы §3.1: продолжение идет вровень с нашей версией заказа.
         // Робот мог применить наше обновление раньше, чем оно сохранилось у нас (публикация
@@ -1633,30 +1860,44 @@ public sealed class RobotOrderService : IRobotOrderFailure
         }
 
         var reserved = await _traffic
-            .TryReserveForOrderAsync(snapshot, updateJson, ct)
+            .TryReserveForOrderAsync(snapshot, updateJson, ct, fullPlanJson: order.PlanJson)
             .ConfigureAwait(false);
 
         _lastUpdate[order.AgvSerialNumber] = now;
 
         if (!reserved.Accepted)
         {
-            // Ожидание чужого ресурса это не отсутствие прогресса: робот уступает по правилам
-            // трафика. Фиксируем начало ожидания, чтобы PROGRESS_TIMEOUT не проваливал заказ.
-            NoteTrafficWait(order.OrderId, now);
+            if (IsTrafficWaitReason(reserved.ReasonCode))
+            {
+                // Ожидание чужого ресурса это не отсутствие прогресса: робот уступает по правилам
+                // трафика. Фиксируем начало ожидания, чтобы PROGRESS_TIMEOUT не проваливал заказ.
+                NoteTrafficWait(order.OrderId, now);
 
-            // Отказ резерва по занятости: участок остается PLANNED и уходит в ожидание.
-            // Раньше он помечался FAILED и выходил из выдачи, из-за этого маршрут обрывался
-            // на середине: робот доезжал до конца изданного участка и стоял без продолжения.
-            // Теперь участок вернется в выдачу при следующей проверке (CheckTimeouts повторяет
-            // выдачу каждую итерацию), как только держатель ресурса уедет.
-            _logger.LogWarning(
-                "Заказ {OrderId}: участок {Sequence} ждёт освобождения ресурса {Resource} (робот {Owner}): "
-                + "продолжение будет выдано после освобождения, робот стоит на узле {Node}",
-                order.OrderId,
-                next.Sequence,
-                reserved.BlockedResourceCode,
-                reserved.BlockedBySerial,
-                current.LastNodeSequenceId);
+                // Отказ резерва по занятости: участок остается PLANNED и уходит в ожидание.
+                // Раньше он помечался FAILED и выходил из выдачи, из-за этого маршрут обрывался
+                // на середине: робот доезжал до конца изданного участка и стоял без продолжения.
+                // Теперь участок вернется в выдачу при следующей проверке (CheckTimeouts повторяет
+                // выдачу каждую итерацию), как только держатель ресурса уедет.
+                _logger.LogWarning(
+                    "Заказ {OrderId}: участок {Sequence} ждёт освобождения ресурса {Resource} (робот {Owner}): "
+                    + "продолжение будет выдано после освобождения, робот стоит на узле {Node}",
+                    order.OrderId,
+                    next.Sequence,
+                    reserved.BlockedResourceCode,
+                    reserved.BlockedBySerial,
+                    current.LastNodeSequenceId);
+            }
+            else
+            {
+                // Структурный отказ плана/ресурса не ожидание: без отметки ожидания
+                // сработает штатный таймаут прогресса с явной диагностикой.
+                _logger.LogError(
+                    "Заказ {OrderId}: участок {Sequence} не выдан, {Reason}: ресурс {Resource}",
+                    order.OrderId,
+                    next.Sequence,
+                    reserved.ReasonCode ?? TrafficReservationResult.ReasonNoResource,
+                    reserved.BlockedResourceCode);
+            }
 
             return order;
         }
@@ -1976,15 +2217,17 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         var failed = order with { Status = RobotOrderStatuses.Failed, FailureReason = reason };
 
+        var now = _time.GetUtcNow();
+        var held = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+
         await _orders.SaveAsync(failed, ct).ConfigureAwait(false);
         await ReleaseSegmentsAsync(failed.OrderId, reason, ct).ConfigureAwait(false);
         await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
         ForgetOrder(failed.OrderId);
-        QuarantineAfterFailure(serialNumber, reason, null, _time.GetUtcNow());
+        await QuarantineAfterFailureAsync(serialNumber, reason, held, now, ct).ConfigureAwait(false);
 
         // Робот остался стоять там, где застрял: место закрепляем за ним, чтобы сосед
         // не планировал проезд через занятый узел.
-        var held = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
         if (held is not null)
         {
             await HoldPositionAsync(held, ct).ConfigureAwait(false);
@@ -2106,12 +2349,54 @@ public sealed class RobotOrderService : IRobotOrderFailure
             await ReleaseSegmentsAsync(order.OrderId, reason, ct).ConfigureAwait(false);
             await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
             ForgetOrder(order.OrderId);
-            QuarantineAfterFailure(order.AgvSerialNumber, reason, snapshot, now);
+            await QuarantineAfterFailureAsync(order.AgvSerialNumber, reason, snapshot, now, ct).ConfigureAwait(false);
+
+            // Стоящий робот остается закрепленным за узлом: таймер не освобождает HOLD.
+            if (snapshot is not null)
+            {
+                await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
+            }
+
             _logger.LogWarning("Заказ {OrderId} провален: {Reason}", order.OrderId, reason);
             failed++;
         }
 
         return failed;
+    }
+
+    /// <summary>
+    /// Убирает из снимка прогресс, который не мог быть достигнут в опубликованной части заказа:
+    /// номер последнего узла больше последнего выданного роботу узла. Узлы и ребра такого снимка
+    /// тоже отбрасываются, чтобы не отмечать пройденными и неопубликованные узлы плана.
+    /// </summary>
+    /// <param name="snapshot">Снимок робота из <c>state</c>.</param>
+    /// <param name="order">Заказ, по которому идет обработка.</param>
+    /// <returns>Снимок без недостоверного прогресса.</returns>
+    private static RobotSnapshot WithoutUnpublishedProgress(RobotSnapshot snapshot, RobotOrder order)
+    {
+        if (snapshot.LastNodeSequenceId is not { } sequence || order.Nodes.Count == 0)
+        {
+            return snapshot;
+        }
+
+        var publishedThrough = order.Nodes
+            .Where(node => node.Released)
+            .Select(node => node.SequenceId)
+            .DefaultIfEmpty(-1)
+            .Max();
+
+        if (sequence <= publishedThrough)
+        {
+            return snapshot;
+        }
+
+        return snapshot with
+        {
+            LastNodeId = null,
+            LastNodeSequenceId = null,
+            NodeStates = Array.Empty<RobotNodeState>(),
+            EdgeStates = Array.Empty<RobotEdgeState>(),
+        };
     }
 
     /// <summary>
@@ -2277,13 +2562,14 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <param name="reason">Причина провала заказа.</param>
     /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
     /// <param name="now">Текущий момент.</param>
-    private void QuarantineAfterFailure(
+    private async Task QuarantineAfterFailureAsync(
         string serialNumber,
         string reason,
         RobotSnapshot? snapshot,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        CancellationToken ct)
     {
-        if (reason is not (ReasonProgressTimeout or ReasonTrafficWaitTimeout or ReasonTrafficDeadlock))
+        if (reason is not (ReasonProgressTimeout or ReasonTrafficWaitTimeout or ReasonTrafficDeadlock or ReasonStateSilence))
         {
             return;
         }
@@ -2294,12 +2580,88 @@ public sealed class RobotOrderService : IRobotOrderFailure
             return;
         }
 
-        _quarantine.Mark(serialNumber, snapshot?.LastNodeId, now, TimeSpan.FromSeconds(seconds));
+        var duration = TimeSpan.FromSeconds(seconds);
+        var safe = await IsSafeForEvacuationAsync(serialNumber, snapshot, now, ct).ConfigureAwait(false);
+        if (safe)
+        {
+            // До применения карантина пробуем безопасно увести пустого робота на свободную
+            // стоянку штатным заказом-эвакуацией. Карантин навешивается после прибытия.
+            _quarantine.MarkPendingEvacuation(serialNumber, snapshot?.LastNodeId, now, duration);
+            _evacuationObserver?.RecordFailure(
+                serialNumber,
+                snapshot?.MapId,
+                snapshot?.LastNodeId,
+                reason,
+                safe: true,
+                now);
+            _logger.LogWarning(
+                "Робот {Serial} ожидает безопасной эвакуации до карантина после провала заказа: {Reason}",
+                serialNumber,
+                reason);
+            return;
+        }
+
+        // Неопределенность (груз, ошибка, устаревшее состояние, неизвестная позиция):
+        // робота не двигаем, оставляем в карантине и заводим операторский инцидент.
+        _quarantine.Mark(serialNumber, snapshot?.LastNodeId, now, duration);
+        _evacuationObserver?.RecordFailure(
+            serialNumber,
+            snapshot?.MapId,
+            snapshot?.LastNodeId,
+            reason,
+            safe: false,
+            now);
         _logger.LogWarning(
             "Робот {Serial} на карантине {Seconds:F0} с после провала заказа: {Reason}, нужен разбор",
             serialNumber,
             seconds,
             reason);
+    }
+
+    /// <summary>
+    /// Предварительная проверка безопасности эвакуации после провала: свежий ONLINE,
+    /// не движется, без ошибок и активных действий, известны карта и узел, груз достоверно
+    /// отсутствует. Любая неизвестность дает <c>false</c> (fail closed).
+    /// </summary>
+    private async Task<bool> IsSafeForEvacuationAsync(
+        string serialNumber,
+        RobotSnapshot? snapshot,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (snapshot is null || _loads is null)
+        {
+            return false;
+        }
+
+        if (!string.Equals(snapshot.ConnectionState, "ONLINE", StringComparison.OrdinalIgnoreCase)
+            || (now - snapshot.ReceivedAt).TotalSeconds > _options.Value.Order.StateSilenceSeconds
+            || snapshot.Driving
+            || snapshot.Errors.Count > 0
+            || string.IsNullOrWhiteSpace(snapshot.MapId)
+            || string.IsNullOrWhiteSpace(snapshot.LastNodeId)
+            || (snapshot.ActionStates?.Any(action =>
+                string.Equals(action.ActionStatus, "PENDING", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(action.ActionStatus, "WAITING", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(action.ActionStatus, "INITIALIZING", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(action.ActionStatus, "RUNNING", StringComparison.OrdinalIgnoreCase)) ?? false))
+        {
+            return false;
+        }
+
+        try
+        {
+            var loaded = await _loads.GetLoadedRobotsAsync(now, ct).ConfigureAwait(false);
+            return !loaded.Contains(serialNumber);
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogError(
+                exception,
+                "Робот {Serial}: признак груза неизвестен при провале заказа, эвакуация запрещена",
+                serialNumber);
+            return false;
+        }
     }
 
     /// <summary>
@@ -2917,6 +3279,29 @@ public sealed class RobotOrderService : IRobotOrderFailure
             OrderId = orderId,
         };
 
+    /// <summary>
+    /// Плечо не зарезервировано из-за чужого ресурса: повтор ожидается вне семафора робота,
+    /// чтобы обработка <c>state</c> и продление заказа продолжались.
+    /// </summary>
+    private sealed class TrafficWaitPendingException(
+        string orderId,
+        string nodeId,
+        string? resourceCode,
+        string? ownerSerial) : Exception
+    {
+        /// <summary>Заказ, чье плечо ждет ресурс.</summary>
+        public string OrderId { get; } = orderId;
+
+        /// <summary>Цель плеча.</summary>
+        public string NodeId { get; } = nodeId;
+
+        /// <summary>Код занятого ресурса.</summary>
+        public string? ResourceCode { get; } = resourceCode;
+
+        /// <summary>Робот-владелец ресурса.</summary>
+        public string? OwnerSerial { get; } = ownerSerial;
+    }
+
     /// <summary>Последний замеченный прогресс заказа.</summary>
     private sealed record OrderProgress(string? LastNodeId, int? LastNodeSequenceId, DateTimeOffset At);
 
@@ -2954,12 +3339,26 @@ public sealed class OrderRejectedException : Exception
     /// <summary>Создает исключение.</summary>
     /// <param name="reason">Код причины.</param>
     /// <param name="message">Текст.</param>
-    public OrderRejectedException(string reason, string message)
+    /// <param name="blockedByRobotId">Робот-владелец конфликтного ресурса либо <c>null</c>.</param>
+    /// <param name="blockedResourceCode">Код конфликтного ресурса либо <c>null</c>.</param>
+    public OrderRejectedException(
+        string reason,
+        string message,
+        string? blockedByRobotId = null,
+        string? blockedResourceCode = null)
         : base(message)
     {
         Reason = reason;
+        BlockedByRobotId = blockedByRobotId;
+        BlockedResourceCode = blockedResourceCode;
     }
 
     /// <summary>Код причины.</summary>
     public string Reason { get; }
+
+    /// <summary>Робот-владелец конфликтного ресурса: ребро CAPACITY_BLOCKED.</summary>
+    public string? BlockedByRobotId { get; }
+
+    /// <summary>Код конфликтного ресурса: ребро CAPACITY_BLOCKED.</summary>
+    public string? BlockedResourceCode { get; }
 }

@@ -64,7 +64,9 @@ public sealed class SimpleTaskWorkerParallelTests
         Assert.Equal(FirstSerial, run.SerialNumber);
 
         // Заказ закрывается только после последнего плеча: иначе исполнение создаст следующий.
+        MarkAtPick(stand);
         await WaitLastLegAsync(stand);
+        MarkUnloaded(stand);
         var order = Assert.Single(stand.Orders.Snapshot());
         await stand.Orders.SaveAsync(order with { Status = RobotOrderStatuses.Completed }, cts.Token);
 
@@ -90,7 +92,9 @@ public sealed class SimpleTaskWorkerParallelTests
         await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
         Assert.Equal(2, stand.Queue.Count);
 
+        MarkAtPick(stand);
         await WaitLastLegAsync(stand);
+        MarkUnloaded(stand);
         var first = Assert.Single(stand.Orders.Snapshot());
         Assert.Equal("TSK:T-A", first.OrderId);
         await stand.Orders.SaveAsync(first with { Status = RobotOrderStatuses.Completed }, cts.Token);
@@ -158,6 +162,24 @@ public sealed class SimpleTaskWorkerParallelTests
             stand.Log.Entries,
             entry => entry.Message.Contains("остановкой сервиса", StringComparison.Ordinal));
         Assert.All(stand.Registry.Running(), run => Assert.Equal(RobotTaskRunState.Running, run.State));
+    }
+
+    /// <summary>Робот доехал до точки подбора и взял груз: следующее плечо можно публиковать.</summary>
+    private static void MarkAtPick(WorkerStand stand)
+    {
+        var row = stand.Agvs.Rows.First();
+        row.LastNodeId = stand.Pick.NodeId;
+        row.Driving = false;
+        row.HasLoad = true;
+    }
+
+    /// <summary>Робот доехал до точки выгрузки и снял груз: робот свободен.</summary>
+    private static void MarkUnloaded(WorkerStand stand)
+    {
+        var row = stand.Agvs.Rows.First();
+        row.LastNodeId = stand.Drop.NodeId;
+        row.Driving = false;
+        row.HasLoad = false;
     }
 
     /// <summary>Стенд с двумя свободными роботами в начале карты.</summary>

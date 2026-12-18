@@ -390,7 +390,10 @@ public sealed class RobotRelocationService
                     targetNodeActionType: isCharging ? ChargingNodeAction.ActionType : null,
                     targetNodeActionBlockingType: isCharging ? ChargingNodeAction.BlockingType : null,
                     targetNodeActionParameters: parameters,
-                    priority: TrafficTaskPriority.Auto())
+                    priority: TrafficTaskPriority.Auto(),
+                    // Уход на стоянку после провала обязателен и во время карантина: иначе
+                    // робот остается на узле общего маршрута со стоянкой HOLD и блокирует других.
+                    allowQuarantined: true)
                 .ConfigureAwait(false);
 
             _reservations[target.NodeId] = new NodeReservation(snapshot.SerialNumber, _time.GetUtcNow());

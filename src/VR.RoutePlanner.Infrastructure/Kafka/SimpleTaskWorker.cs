@@ -74,6 +74,7 @@ public sealed class SimpleTaskWorker : BackgroundService
     private readonly IOptions<Application.Configuration.ChargingOptions> _chargingOptions;
     private readonly TimeProvider _time;
     private readonly ILogger<SimpleTaskWorker> logger;
+    private readonly Application.Evacuation.EvacuationCycleObserver? _evacuationObserver;
 
     private readonly DateTimeOffset _startedAt;
 
@@ -145,6 +146,7 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// </param>
     /// <param name="time">Источник времени: ожидание в очереди и время постановки.</param>
     /// <param name="logger">Журнал.</param>
+    /// <param name="evacuationObserver">Граф отказов CAPACITY_BLOCKED для эвакуации; <c>null</c> отключает запись.</param>
     public SimpleTaskWorker(
         IOptions<KafkaOptions> options,
         RobotOrderService orders,
@@ -160,7 +162,8 @@ public sealed class SimpleTaskWorker : BackgroundService
         IOptions<Application.Configuration.ChargingOptions> chargingOptions,
         TaskOffsetTracker offsets,
         TimeProvider time,
-        ILogger<SimpleTaskWorker> logger)
+        ILogger<SimpleTaskWorker> logger,
+        Application.Evacuation.EvacuationCycleObserver? evacuationObserver = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(orders);
@@ -194,6 +197,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         _offsets = offsets;
         _time = time;
         this.logger = logger;
+        _evacuationObserver = evacuationObserver;
         _startedAt = time.GetUtcNow();
     }
 
@@ -1546,6 +1550,32 @@ public sealed class SimpleTaskWorker : BackgroundService
                 serialNumber,
                 exception.Message);
 
+            var observedAt = _time.GetUtcNow();
+            if (!string.IsNullOrWhiteSpace(exception.BlockedByRobotId))
+            {
+                _evacuationObserver?.RecordBlocked(
+                    serialNumber,
+                    exception.BlockedByRobotId,
+                    exception.BlockedResourceCode,
+                    fromNodeId: null,
+                    observedAt);
+            }
+            else
+            {
+                // Владелец не назван (очередь направления, HOLD, физический узел): ребро идет
+                // к типизированному узлу, а не строится robot-to-robot по null.
+                _evacuationObserver?.RecordBlockedUnknownOwner(
+                    serialNumber,
+                    VR.RoutePlanner.Application.Evacuation.EvacuationEdgeKind.CapacityBlocked,
+                    exception.BlockedResourceCode,
+                    resourceId: null,
+                    direction: null,
+                    task.TaskId,
+                    orderId: null,
+                    fromNodeId: null,
+                    observedAt);
+            }
+
             // Свободных кандидатов нет: задача возвращается в очередь с причиной CAPACITY_BLOCKED.
             RequeueCapacityBlocked(task, serialNumber, enqueuedAt);
             return;
@@ -2001,12 +2031,29 @@ public sealed class SimpleTaskWorker : BackgroundService
         var taskOrderId = TaskOrderId(task.TaskId);
         RobotOrder? order = null;
         string? previousTarget = null;
+        WmsTaskAction? previousAction = null;
 
         for (var index = 0; index < task.Actions.Count; index++)
         {
             var action = task.Actions[index];
             var hasLoad = action.ActionType != WmsTaskParser.PickUp;
             var last = index == task.Actions.Count - 1;
+
+            // Следующее плечо резервируется и публикуется только после того, как робот
+            // реально закончил действие предыдущего плеча: заранее взятые резервы двух плеч
+            // на пересекающихся маршрутах дают взаимный цикл (стенд: 98001 и 98002).
+            if (previousAction is not null
+                && order is not null
+                && order.Status != RobotOrderStatuses.Completed)
+            {
+                await WaitPreviousActionDoneAsync(
+                        serialNumber,
+                        order.OrderId,
+                        previousTarget!,
+                        previousAction,
+                        ct)
+                    .ConfigureAwait(false);
+            }
 
             // Действие вил на узле-якоре — действие предыдущего плеча задачи: оно уходит
             // в сообщении, которое начинается на узле, где робот его выполняет.
@@ -2041,6 +2088,9 @@ public sealed class SimpleTaskWorker : BackgroundService
                             task.CreatedAt == DateTimeOffset.MinValue ? null : task.CreatedAt,
                             RobotTaskQueueItem.WmsKey(task.TaskId)))
                     .ConfigureAwait(false);
+
+                // Задача опубликована: отказы этой задаче больше не являются неопубликованными.
+                _evacuationObserver?.ClearRobot(serialNumber);
             }
             else
             {
@@ -2058,6 +2108,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             order = orders.EnsureTaskOrder(order, taskOrderId);
 
             previousTarget = action.Location;
+            previousAction = action;
             _registry.SetOrderId(task.TaskId, order.OrderId);
             logger.LogInformation(
                 "Задача {TaskId}: шаг {Location} под заказом {OrderId}, версия {Version}",
@@ -2073,6 +2124,57 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Тип действия вил задачи WMS в терминах VDA 5050.</summary>
     private static string ForkActionType(int actionType) =>
         actionType == WmsTaskParser.PickUp ? "pick" : "drop";
+
+    /// <summary>
+    /// Ждет прихода робота в узел предыдущего плеча. Действие вил на этом узле приходит
+    /// в сообщении следующего плеча (П-2: действие ставится на узле-якоре), поэтому ждать
+    /// <c>HasLoad</c> бессмысленно и приводит к взаимному ожиданию: робот ждет действие,
+    /// а действие ждет следующее сообщение. До прихода узла следующее плечо не резервируется,
+    /// чтобы не держать резервы двух плеч одновременно.
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="orderId">Заказ задачи.</param>
+    /// <param name="targetNodeId">Узел действия предыдущего плеча.</param>
+    /// <param name="action">Выполненное действие.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task WaitPreviousActionDoneAsync(
+        string serialNumber,
+        string orderId,
+        string targetNodeId,
+        WmsTaskAction action,
+        CancellationToken ct)
+    {
+        var deadline = _time.GetUtcNow().AddMinutes(15);
+        while (!ct.IsCancellationRequested)
+        {
+            var current = await _orderRepository.GetAsync(orderId, ct).ConfigureAwait(false);
+            if (current is not null && !ActiveOrderStatuses.Contains(current.Status))
+            {
+                throw new InvalidOperationException(
+                    $"Заказ {orderId} завершился со статусом {current.Status} до плеча к {targetNodeId}.");
+            }
+
+            var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
+            var robot = rows.FirstOrDefault(row =>
+                string.Equals(row.SerialNumber, serialNumber, StringComparison.Ordinal));
+            if (robot is not null
+                && string.Equals(robot.LastNodeId, targetNodeId, StringComparison.Ordinal)
+                && !robot.Driving)
+            {
+                return;
+            }
+
+            if (_time.GetUtcNow() >= deadline)
+            {
+                throw new TimeoutException(
+                    $"Робот {serialNumber} не выполнил действие на узле {targetNodeId} за отведенное время.");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(1), _time, ct).ConfigureAwait(false);
+        }
+
+        ct.ThrowIfCancellationRequested();
+    }
 
     /// <summary>
     /// Ждет, пока уйдет последний чанк плеча: сообщение следующего плеча продолжает заказ

@@ -183,7 +183,9 @@ public sealed class RobotOrderServiceTests
         FakePublisher? publisher = null,
         Application.Planning.IPathPlanner? planner = null,
         IRobotOrderNumberSource? numbers = null,
-        Application.Traffic.SegmentOrderFlow? segmentFlow = null)
+        Application.Traffic.SegmentOrderFlow? segmentFlow = null,
+        Application.Evacuation.IEvacuationLoadReader? loads = null,
+        Application.Evacuation.EvacuationCycleObserver? evacuationObserver = null)
     {
         var orders = new FakeOrderRepository();
         var states = new FakeStateReader();
@@ -204,7 +206,9 @@ public sealed class RobotOrderServiceTests
             time,
             NullLogger<RobotOrderService>.Instance,
             traffic ?? trafficFake,
-            segmentFlow: segmentFlow);
+            segmentFlow: segmentFlow,
+            loads: loads,
+            evacuationObserver: evacuationObserver);
 
         return (service, orders, time, states, trafficFake);
     }
@@ -587,6 +591,39 @@ public sealed class RobotOrderStateMachineTests
 
         Assert.Equal(1, failed);
         Assert.Equal(RobotOrderService.ReasonProgressTimeout, orders.Orders[order.OrderId].FailureReason);
+    }
+
+    [Fact]
+    public async Task CreateOrder_HardQuarantine_EvacuationOrderRejectedEvenWithAllowQuarantined()
+    {
+        var (service, _, _, states) = RobotOrderServiceTests.Create();
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(null);
+        service.Quarantine.MarkPendingEvacuation(OrderTestData.Serial, "wa0", service.TimeNow, TimeSpan.FromMinutes(5));
+
+        var pendingOrder = await service.CreateTaskOrderAsync(
+            "801",
+            OrderTestData.Serial,
+            "wa4",
+            false,
+            "wa4",
+            null,
+            CancellationToken.None,
+            orderIdOverride: "EVAC_pending_1");
+        Assert.NotNull(pendingOrder);
+
+        service.Quarantine.Mark(OrderTestData.Serial, "wa0", service.TimeNow, TimeSpan.FromMinutes(5));
+        var error = await Assert.ThrowsAsync<OrderRejectedException>(() =>
+            service.CreateTaskOrderAsync(
+                "801",
+                OrderTestData.Serial,
+                "wa4",
+                false,
+                "wa4",
+                null,
+                CancellationToken.None,
+                orderIdOverride: "EVAC_hard_2",
+                allowQuarantined: true));
+        Assert.Equal(RobotOrderService.ReasonRobotQuarantined, error.Reason);
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Evacuation;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Graph;
@@ -51,6 +52,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     private readonly IOptions<ChargingOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<RobotRelocationWorker> _logger;
+    private readonly EvacuationService? _evacuation;
 
     /// <summary>Начало простоя робота: по нему считается ожидание до парковки.</summary>
     private readonly Dictionary<string, DateTimeOffset> _idleSince = new(StringComparer.Ordinal);
@@ -114,6 +116,7 @@ public sealed class RobotRelocationWorker : BackgroundService
     /// <param name="options">Параметры <c>Routing:Charging</c>.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
+    /// <param name="evacuation">Автоматическая эвакуация из циклов отказов; <c>null</c> отключает ее.</param>
     public RobotRelocationWorker(
         IRobotStateReader states,
         IRobotOrderRepository orders,
@@ -123,7 +126,8 @@ public sealed class RobotRelocationWorker : BackgroundService
         IRobotOperationLock robotLock,
         IOptions<ChargingOptions> options,
         TimeProvider time,
-        ILogger<RobotRelocationWorker> logger)
+        ILogger<RobotRelocationWorker> logger,
+        EvacuationService? evacuation = null)
     {
         ArgumentNullException.ThrowIfNull(states);
         ArgumentNullException.ThrowIfNull(orders);
@@ -144,6 +148,7 @@ public sealed class RobotRelocationWorker : BackgroundService
         _options = options;
         _time = time;
         _logger = logger;
+        _evacuation = evacuation;
     }
 
     /// <inheritdoc />
@@ -282,6 +287,38 @@ public sealed class RobotRelocationWorker : BackgroundService
         if (released > 0)
         {
             _logger.LogDebug("Снято резервов узлов: {Count}", released);
+        }
+
+        // 6. Автоматическая эвакуация свободных роботов из циклов CAPACITY_BLOCKED.
+        await TickEvacuationAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task TickEvacuationAsync(CancellationToken ct)
+    {
+        if (_evacuation is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var result = await _evacuation.TickAsync(ct).ConfigureAwait(false);
+            if (result.Diagnostics > 0 || result.CandidatesChecked > 0)
+            {
+                _logger.LogDebug(
+                    "Эвакуация: циклов {Cycles}, кандидатов {Candidates}, заказов {Orders}, пауз {Paused}, эскалаций {Escalated}, прибытий {Arrived}, диагностик {Diagnostics}",
+                    result.CyclesFound,
+                    result.CandidatesChecked,
+                    result.OrdersCreated,
+                    result.Paused,
+                    result.Escalated,
+                    result.Arrived,
+                    result.Diagnostics);
+            }
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogError(exception, "Тик автоматической эвакуации завершился ошибкой");
         }
     }
 

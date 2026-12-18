@@ -386,11 +386,15 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             .ToDictionary(group => group.Key, group => group.First().TrafficResourceId);
 
         var conflicts = BuildConflicts(passableInfos, edges, resourceByEdge, profile, nodeResourceIds);
+
+        // Зона разворота должна покрывать защитное поле: иначе соседние узел и рабочая точка
+        // ближе поля остаются без конфликта, и второй робот заезжает внутрь поля первого.
+        var conflictRadius = Math.Max(traffic.EffectiveRotationRadiusMeters, traffic.SafetyFieldMeters);
         var trafficConflicts = ConflictMatrix.Build(
             classified,
             mapVersionId,
             traffic.RobotWidthMeters,
-            traffic.EffectiveRotationRadiusMeters);
+            conflictRadius);
 
         resources.Sort((left, right) => string.CompareOrdinal(left.Code, right.Code));
         resourceEdges.Sort(CompareResourceEdges);

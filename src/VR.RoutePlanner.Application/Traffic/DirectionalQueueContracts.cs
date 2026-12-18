@@ -67,23 +67,42 @@ public sealed record DirectionalQueueDecision(bool Granted, short Direction, int
 /// <param name="Position">Место в очереди направления начиная с 1.</param>
 /// <param name="WaitSeconds">Сколько секунд робот стоит в очереди.</param>
 /// <param name="Priority">Значение <c>P</c> из формулы приоритета.</param>
+/// <param name="EnqueuedAt">Момент постановки в очередь: не меняется при повторе задачи.</param>
+/// <param name="TaskKey">Ключ задачи в очереди задач либо <c>null</c>.</param>
 public sealed record DirectionalQueueEntrySnapshot(
     string RobotId,
     short Direction,
     int Position,
     double WaitSeconds,
-    double Priority);
+    double Priority,
+    DateTimeOffset? EnqueuedAt = null,
+    string? TaskKey = null);
 
 /// <summary>
-/// Снимок очереди одного направленного ресурса: выданное направление или ожидание.
+/// Держатель разрешения направленного ресурса: робот, направление и момент подтверждения.
+/// </summary>
+/// <param name="RobotId">Серийный номер робота.</param>
+/// <param name="Direction">Направление проезда.</param>
+/// <param name="AcquiredAt">Момент подтверждения проезда (выдачи резерва).</param>
+public sealed record DirectionalQueueHolderSnapshot(
+    string RobotId,
+    short Direction,
+    DateTimeOffset? AcquiredAt = null);
+
+/// <summary>
+/// Снимок очереди одного направленного ресурса: выданное направление, держатели и ожидание.
+/// <see cref="GrantedDirection"/> это только последнее выданное направление, владельцем ресурса
+/// он не считается: владельцы перечислены в <see cref="Holders"/>.
 /// </summary>
 /// <param name="ResourceId">Ресурс <c>vrt_TrafficResource.Id</c>.</param>
 /// <param name="GrantedDirection">Направление, которое держит разрешение; <c>null</c>, если ресурс свободен.</param>
 /// <param name="Waiting">Ожидающие в порядке допуска: сначала голодающие, затем по приоритету.</param>
+/// <param name="Holders">Роботы, подтвердившие разрешение и не освободившие ресурс.</param>
 public sealed record DirectionalQueueResourceSnapshot(
     Guid ResourceId,
     short? GrantedDirection,
-    IReadOnlyList<DirectionalQueueEntrySnapshot> Waiting);
+    IReadOnlyList<DirectionalQueueEntrySnapshot> Waiting,
+    IReadOnlyList<DirectionalQueueHolderSnapshot>? Holders = null);
 
 /// <summary>
 /// Снимок всех очередей направленных ресурсов: журнал и телеметрия этапа 6.
@@ -119,8 +138,16 @@ public interface IDirectionalQueue
     bool Confirm(string robotId, Guid resourceId, DateTimeOffset now);
 
     /// <summary>
-    /// Снимает робота со всех очередей и освобождает выданные ему направления: отмена заказа,
-    /// завершение работы и освобождение резервов.
+    /// Снимает только выданные роботу разрешения направления. Ожидание в очереди сохраняется:
+    /// отказ выдать задачу и повтор той же задачи не должны сбрасывать время постановки и
+    /// starvation, иначе встречные направления никогда не переключатся.
+    /// </summary>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <returns>Сколько выданных разрешений снято.</returns>
+    int ReleaseHolders(string robotId);
+
+    /// <summary>
+    /// Снимает робота со всех очередей направления: отмена заказа и завершение работы.
     /// </summary>
     /// <param name="robotId">Серийный номер робота.</param>
     /// <returns>Сколько записей снято: ожидание и выданные разрешения.</returns>

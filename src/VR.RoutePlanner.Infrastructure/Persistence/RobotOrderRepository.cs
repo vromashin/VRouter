@@ -155,6 +155,23 @@ public sealed class RobotOrderRepository : IRobotOrderRepository
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
+        var allNodes = rows
+            .Select(row => row.OrderId)
+            .ToHashSet(StringComparer.Ordinal);
+        var nodesByOrder = (await context.RobotOrderNodes
+                .AsNoTracking()
+                .Where(node => allNodes.Contains(node.OrderId))
+                .OrderBy(node => node.SequenceId)
+                .ToListAsync(ct)
+                .ConfigureAwait(false))
+            .GroupBy(node => node.OrderId, StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => (IReadOnlyList<RobotOrderNode>)group
+                    .Select(node => new RobotOrderNode(node.OrderId, node.SequenceId, node.NodeId, node.Released, node.Reached, node.ActionCount))
+                    .ToList(),
+                StringComparer.Ordinal);
+
         return rows
             .Select(row => new RobotOrder(
                 row.OrderId,
@@ -170,7 +187,9 @@ public sealed class RobotOrderRepository : IRobotOrderRepository
                 row.AcceptedAt,
                 row.CompletedAt,
                 row.FailureReason,
-                Array.Empty<RobotOrderNode>()))
+                nodesByOrder.TryGetValue(row.OrderId, out var nodes)
+                    ? nodes
+                    : Array.Empty<RobotOrderNode>()))
             .ToList();
     }
 

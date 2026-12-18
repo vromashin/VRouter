@@ -72,6 +72,15 @@ public sealed class TrafficOptions
         RotationRadiusOverrideMeters > 0 ? RotationRadiusOverrideMeters : RotationRadiusMeters;
 
     /// <summary>
+    /// Защитное поле вдоль маршрута, метры: буфер добирает следующие ребра, пока сумма длин
+    /// не достигнет этого значения. Не меньше 1,8 м.
+    /// </summary>
+    public double SafetyFieldMeters { get; set; } = 1.8;
+
+    /// <summary>Максимум буферных ребер на одну базовую проходку ребра горизонта.</summary>
+    public int MaxBufferedEdges { get; set; } = 3;
+
+    /// <summary>
     /// Проверяет параметры. Вызывается при старте сервиса и при загрузке карты.
     /// </summary>
     /// <returns>Текст ошибки либо <c>null</c>, если параметры корректны.</returns>
@@ -126,6 +135,21 @@ public sealed class TrafficOptions
         if (RotationRadiusOverrideMeters < 0)
         {
             return $"Routing:Traffic:RotationRadiusOverrideMeters не может быть отрицательным, получено {RotationRadiusOverrideMeters}.";
+        }
+
+        if (double.IsNaN(SafetyFieldMeters) || double.IsInfinity(SafetyFieldMeters))
+        {
+            return $"Routing:Traffic:SafetyFieldMeters должен быть конечным числом, получено {SafetyFieldMeters}.";
+        }
+
+        if (SafetyFieldMeters < 1.8)
+        {
+            return $"Routing:Traffic:SafetyFieldMeters не может быть меньше 1.8, получено {SafetyFieldMeters}.";
+        }
+
+        if (MaxBufferedEdges < 1 || MaxBufferedEdges > 32)
+        {
+            return $"Routing:Traffic:MaxBufferedEdges должен быть в диапазоне 1..32, получено {MaxBufferedEdges}.";
         }
 
         foreach (var (name, value) in new[] { ("Alpha", Alpha), ("Beta", Beta), ("Gamma", Gamma) })

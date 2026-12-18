@@ -282,6 +282,27 @@ public sealed class TaskOrderServiceTests
     }
 
     [Fact]
+    public async Task CreateTaskOrder_TrafficBlocked_DoesNotReleaseRobotHold()
+    {
+        var stand = new TaskOrderStand();
+        stand.State(stand.Start.NodeId, stand.Start.X, stand.Start.Y);
+        stand.Traffic.Blocked[OrderTestData.Serial] =
+            (Guid.NewGuid(), "98002", "801-tusk-forklift-1102-CZ-wa104");
+
+        await Assert.ThrowsAsync<OrderRejectedException>(() => stand.Service.CreateTaskOrderAsync(
+            OrderFixtures.MapId,
+            OrderTestData.Serial,
+            stand.Pick.NodeId,
+            false,
+            stand.Drop.NodeId,
+            targetActionType: null,
+            CancellationToken.None));
+
+        // Стоянка снимается только транзакцией выдачи: при отказе чужим резервом она остается.
+        Assert.Empty(stand.Traffic.Releases);
+    }
+
+    [Fact]
     public async Task CreateTaskOrder_SaveFails_DoesNotPublishToRobot()
     {
         var stand = new TaskOrderStand();
@@ -634,11 +655,14 @@ public sealed class SimpleTaskWorkerLegTests
             positionX: stand.Start.X,
             positionY: stand.Start.Y));
         stand.AtPick("TSK:T-1");
+        var agvs = new FakeAgvRepository();
+        var agvAtPick = agvs.Add(OrderTestData.Serial, stand.Pick.X, stand.Pick.Y, hasLoad: true);
+        agvAtPick.LastNodeId = stand.Pick.NodeId;
 
         var worker = new SimpleTaskWorker(
             new FixedOptions<KafkaOptions>(new KafkaOptions()),
             stand.Service,
-            new EmptyAgvRepository(),
+            agvs,
             stand.Orders,
             new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
             new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
@@ -795,23 +819,30 @@ public sealed class SimpleTaskWorkerLegTests
             new WmsTaskAction(2, stand.Drop.NodeId, WmsTaskParser.DropOff),
         ]);
 
-    private static SimpleTaskWorker CreateWorker(TaskOrderStand stand) => new(
-        new FixedOptions<KafkaOptions>(new KafkaOptions()),
-        stand.Service,
-        new EmptyAgvRepository(),
-        stand.Orders,
-        new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
-        new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
-        new RobotTaskRegistry(stand.Time),
-        new RobotOperationLock(),
-        stand.OperatorTasks,
-        new FakeTaskEventPublisher(),
-        new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
-        new FixedOptions<ChargingOptions>(new ChargingOptions()),
-        new TaskOffsetTracker(),
-        stand.Time,
-        NullLogger<SimpleTaskWorker>.Instance)
+    private static SimpleTaskWorker CreateWorker(TaskOrderStand stand)
     {
-        PollInterval = TimeSpan.FromMilliseconds(10),
-    };
+        var agvs = new FakeAgvRepository();
+        var row = agvs.Add(OrderTestData.Serial, stand.Pick.X, stand.Pick.Y, hasLoad: true);
+        row.LastNodeId = stand.Pick.NodeId;
+
+        return new SimpleTaskWorker(
+            new FixedOptions<KafkaOptions>(new KafkaOptions()),
+            stand.Service,
+            agvs,
+            stand.Orders,
+            new FakeGraphRepository(OrderFixtures.TwoEdgeGraph().Graph),
+            new RobotTaskQueue(new FixedOptions<TaskQueueOptions>(new TaskQueueOptions()), stand.Time),
+            new RobotTaskRegistry(stand.Time),
+            new RobotOperationLock(),
+            stand.OperatorTasks,
+            new FakeTaskEventPublisher(),
+            new FixedOptions<RoutePlannerOptions>(PlanningFixtures.Options()),
+            new FixedOptions<ChargingOptions>(new ChargingOptions()),
+            new TaskOffsetTracker(),
+            stand.Time,
+            NullLogger<SimpleTaskWorker>.Instance)
+        {
+            PollInterval = TimeSpan.FromMilliseconds(10),
+        };
+    }
 }

@@ -22,12 +22,17 @@ cat > /tmp/t31.sql <<'SQL'
 update "vrt_RobotOrder" set "Status"='Cancelled', "FailureReason"='MANUAL_UNBLOCK', "CompletedAt"=now()
 where "Status" in ('Sent','Accepted','Executing');
 update "vrt_Reservation" set "Status"=3, "UpdatedAt"=now() where "Status" in (1,2);
+DO $$ BEGIN IF to_regclass('public."vrt_EvacuationIncident"') IS NOT NULL THEN DELETE FROM public."vrt_EvacuationIncident"; END IF; END $$;
 select count(*) as active_orders from "vrt_RobotOrder" where "Status" in ('Sent','Accepted','Executing');
 select count(*) as active_res from "vrt_Reservation" where "Status" in (1,2);
 SQL
 echo valex024771 | $S -u postgres psql -d rms -f /tmp/t31.sql 2>/dev/null | grep -v 'Pager usage'
 
 echo "=== 3. рестарт симулятора ==="
+echo "=== очистка удержанных состояний MQTT ==="
+for s in 98001 98002 98003; do
+  mosquitto_pub -h 127.0.0.1 -p 1883 -u rcs -P ntls1234 -r -n -t "APR/v2/Tuskrobots/$s/state"
+done
 echo valex024771 | $S systemctl restart robots.simulator
 sleep 30
 

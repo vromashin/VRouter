@@ -132,6 +132,106 @@ public sealed class RouteTimelineTests
         Assert.Equal(Start.AddSeconds(9), edgeTime.Departure);
     }
 
+    [Fact]
+    public void Calculate_RecordsPassageMetadataPerLeg()
+    {
+        var wa1 = Node("wa1", SafeWaitPoint.WaypointNodeType);
+        var wa2 = Node("wa2", SafeWaitPoint.WaypointNodeType);
+        var wa3 = Node("wa3", SafeWaitPoint.WaypointNodeType);
+        var firstResource = Guid.NewGuid();
+        var secondResource = Guid.NewGuid();
+
+        var timeline = Calculator().Calculate(
+            [
+                Leg("801-wa1-wa2", firstResource, wa1, wa2, 10, turnDegrees: 0),
+                Leg("801-wa2-wa3", secondResource, wa2, wa3, 10, turnDegrees: 0),
+            ],
+            Start,
+            hasLoad: false);
+
+        Assert.Equal(2, timeline.EdgePassages.Count);
+
+        var first = timeline.EdgePassages[0];
+        Assert.Equal(firstResource, first.ResourceId);
+        Assert.Equal("801-wa1-wa2", first.EdgeCode);
+        Assert.Equal("wa1", first.FromNodeCode);
+        Assert.Equal("wa2", first.ToNodeCode);
+        Assert.Equal(10, first.LengthMeters);
+        Assert.Equal(0, first.Index);
+        Assert.Equal(Start.AddSeconds(-2), first.WindowStart);
+        Assert.Equal(Start.AddSeconds(7), first.WindowEnd);
+
+        var second = timeline.EdgePassages[1];
+        Assert.Equal(secondResource, second.ResourceId);
+        Assert.Equal("801-wa2-wa3", second.EdgeCode);
+        Assert.Equal("wa2", second.FromNodeCode);
+        Assert.Equal("wa3", second.ToNodeCode);
+        Assert.Equal(1, second.Index);
+
+        var firstEntry = timeline.Find(firstResource);
+        Assert.NotNull(firstEntry);
+        Assert.Equal(first, Assert.Single(firstEntry.EdgePassages));
+        var secondEntry = timeline.Find(secondResource);
+        Assert.NotNull(secondEntry);
+        Assert.Equal([second], secondEntry.EdgePassages);
+    }
+
+    [Fact]
+    public void Calculate_SameResourceOnTwoLegs_MergesEnvelopeAndKeepsPassages()
+    {
+        var wa1 = Node("wa1", SafeWaitPoint.WaypointNodeType);
+        var wa2 = Node("wa2", SafeWaitPoint.WaypointNodeType);
+        var wa3 = Node("wa3", SafeWaitPoint.WaypointNodeType);
+        var resource = Guid.NewGuid();
+
+        var timeline = Calculator().Calculate(
+            [
+                Leg("801-wa1-wa2", resource, wa1, wa2, 10, turnDegrees: 0),
+                Leg("801-wa2-wa3", resource, wa2, wa3, 4, turnDegrees: 0),
+            ],
+            Start,
+            hasLoad: false);
+
+        var entry = Assert.Single(timeline.Entries, item => item.ResourceId == resource);
+        Assert.Equal(Start, entry.Arrival);
+        Assert.Equal(Start.AddSeconds(7), entry.Departure);
+        Assert.Equal(Start.AddSeconds(-2), entry.WindowStart);
+        Assert.Equal(Start.AddSeconds(9), entry.WindowEnd);
+
+        Assert.Equal(2, entry.EdgePassages.Count);
+        Assert.Equal(2, timeline.EdgePassages.Count);
+        Assert.Equal([0, 1], entry.EdgePassages.Select(passage => passage.Index));
+        Assert.Equal(["801-wa1-wa2", "801-wa2-wa3"], entry.EdgePassages.Select(passage => passage.EdgeCode));
+        Assert.Equal(Start.AddSeconds(3), entry.EdgePassages[1].WindowStart);
+        Assert.Equal(Start.AddSeconds(9), entry.EdgePassages[1].WindowEnd);
+        Assert.NotEqual(entry.EdgePassages[0].WindowStart, entry.EdgePassages[1].WindowStart);
+    }
+
+    [Fact]
+    public void Calculate_OppositeDirectionSameResource_KeepsEndpointsAndOrder()
+    {
+        var wa1 = Node("wa1", SafeWaitPoint.WaypointNodeType);
+        var wa2 = Node("wa2", SafeWaitPoint.WaypointNodeType);
+        var wa3 = Node("wa3", SafeWaitPoint.WaypointNodeType);
+        var resource = Guid.NewGuid();
+
+        var timeline = Calculator().Calculate(
+            [
+                Leg("801-wa1-wa2", resource, wa1, wa2, 6, turnDegrees: 0),
+                Leg("801-wa2-wa3", resource, wa2, wa1, 6, turnDegrees: 0),
+            ],
+            Start,
+            hasLoad: false);
+
+        Assert.Equal(2, timeline.EdgePassages.Count);
+        Assert.Equal(("wa1", "wa2"), (timeline.EdgePassages[0].FromNodeCode, timeline.EdgePassages[0].ToNodeCode));
+        Assert.Equal(("wa2", "wa1"), (timeline.EdgePassages[1].FromNodeCode, timeline.EdgePassages[1].ToNodeCode));
+        Assert.True(timeline.EdgePassages[0].WindowStart < timeline.EdgePassages[1].WindowStart);
+
+        var entry = Assert.Single(timeline.Entries, item => item.ResourceId == resource);
+        Assert.Equal(2, entry.EdgePassages.Count);
+    }
+
     private static RouteTimeNode Node(string code, string nodeType) =>
         new(code, Guid.NewGuid(), nodeType);
 

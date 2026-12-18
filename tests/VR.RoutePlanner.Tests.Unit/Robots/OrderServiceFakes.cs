@@ -298,6 +298,8 @@ internal sealed class FakeComposer : IVdaOrderComposer
             {
                 edgeId = $"801-e{index}",
                 sequenceId = (index * 2) + 1,
+                startNodeId = $"wa{index * 2}",
+                endNodeId = $"wa{(index + 1) * 2}",
                 released = true,
             })
             .ToList();
@@ -407,7 +409,8 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
         string? planJson,
         CancellationToken ct,
         Application.Traffic.RouteTimeline? timeline = null,
-        Application.Traffic.TrafficTaskPriority? priority = null)
+        Application.Traffic.TrafficTaskPriority? priority = null,
+        string? fullPlanJson = null)
     {
         Reservations.Add((snapshot.SerialNumber, planJson));
         Timelines.Add(timeline);

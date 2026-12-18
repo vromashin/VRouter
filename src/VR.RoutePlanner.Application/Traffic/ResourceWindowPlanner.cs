@@ -13,6 +13,8 @@ namespace VR.RoutePlanner.Application.Traffic;
 /// <param name="EndTime">Конец чужого окна.</param>
 /// <param name="Kind">Вид ресурса из <c>vrt_Reservation.Kind</c>.</param>
 /// <param name="Direction">Направление резерва 1 или 2 для направленного ресурса.</param>
+/// <param name="OrderId">Заказ резерва: HOLD отличается по префиксу <c>HOLD:</c>.</param>
+/// <param name="ResourceCode">Код ресурса <c>vrt_TrafficResource.Code</c> либо <c>null</c>.</param>
 public sealed record ActiveReservation(
     Guid ResourceId,
     string RobotId,
@@ -20,8 +22,13 @@ public sealed record ActiveReservation(
     DateTimeOffset StartTime,
     DateTimeOffset EndTime,
     TrafficResourceKind Kind = TrafficResourceKind.EXCLUSIVE,
-    short? Direction = null)
+    short? Direction = null,
+    string? OrderId = null,
+    string? ResourceCode = null)
 {
+    /// <summary>Резерв является закреплением стоянки робота (HOLD), а не заказом.</summary>
+    public bool IsHold => OrderId?.StartsWith("HOLD:", StringComparison.Ordinal) ?? false;
+
     /// <summary>Резерв держит ресурс: учитывается при проверке безопасного интервала.</summary>
     public bool IsActive => Status is ReservationStatus.Reserved or ReservationStatus.Occupied;
 }

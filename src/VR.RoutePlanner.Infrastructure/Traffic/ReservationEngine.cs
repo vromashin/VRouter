@@ -149,8 +149,55 @@ public sealed class ReservationEngine : IReservationEngine
             }
         }
 
-        var records = new List<ReservationRecord>(windows.Count);
+        // Новый расчет заказа заменяет прежние резервы этого же заказа: горизонт продолжения
+        // может снова включать уже зарезервированные узлы и ребра. Если не снять их в этой же
+        // транзакции, ограничение базы (ресурс + время) отвергнет вставку своего же резерва.
+        if (!request.OrderId.StartsWith(TrafficHold.OrderIdPrefix, StringComparison.Ordinal))
+        {
+            await ReleaseOrderReservationsAsync(context, request.RobotId, request.OrderId, now, ct)
+                .ConfigureAwait(false);
+        }
+
+        // Физически занятый роботом ресурс (Occupied) не снимается: новый расчет не может
+        // заменить его будущим Reserved. Пересекающуюся часть окна не вставляем, иначе
+        // ограничение базы отвергнет свой же резерв; остаток после занятого интервала сохраняем.
+        var occupiedOwn = await context.Reservations
+            .AsNoTracking()
+            .Where(row => row.RobotId == request.RobotId
+                && row.OrderId == request.OrderId
+                && row.Status == (short)ReservationStatus.Occupied)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        var insertable = new List<ReservationWindow>(windows.Count);
         foreach (var window in windows)
+        {
+            var start = window.StartTime;
+            var end = window.EndTime;
+            foreach (var occupied in occupiedOwn.Where(row => row.ResourceId == window.ResourceId))
+            {
+                if (occupied.EndTime <= start || occupied.StartTime >= end)
+                {
+                    continue;
+                }
+
+                if (occupied.StartTime <= start)
+                {
+                    start = occupied.EndTime;
+                }
+                else
+                {
+                    end = occupied.StartTime;
+                }
+            }
+
+            if (start < end)
+            {
+                insertable.Add(window with { StartTime = start, EndTime = end });
+            }
+        }
+
+        var records = new List<ReservationRecord>(insertable.Count);
+        foreach (var window in insertable)
         {
             var record = new ReservationRecord
             {
@@ -473,6 +520,7 @@ public sealed class ReservationEngine : IReservationEngine
             {
                 row.ResourceId,
                 row.RobotId,
+                row.OrderId,
                 row.Status,
                 row.Kind,
                 row.Direction,
@@ -491,7 +539,8 @@ public sealed class ReservationEngine : IReservationEngine
                 row.StartTime,
                 row.EndTime,
                 (TrafficResourceKind)row.Kind,
-                Direction: row.Direction))
+                Direction: row.Direction,
+                OrderId: row.OrderId))
             .OrderBy(reservation => reservation.ResourceId)
             .ThenBy(reservation => reservation.StartTime)
             .ThenBy(reservation => reservation.RobotId, StringComparer.Ordinal)
@@ -511,6 +560,7 @@ public sealed class ReservationEngine : IReservationEngine
             {
                 row.ResourceId,
                 row.RobotId,
+                row.OrderId,
                 row.Status,
                 row.Kind,
                 row.Direction,
@@ -528,7 +578,8 @@ public sealed class ReservationEngine : IReservationEngine
                 row.StartTime,
                 row.EndTime,
                 (TrafficResourceKind)row.Kind,
-                Direction: row.Direction))
+                Direction: row.Direction,
+                OrderId: row.OrderId))
             .OrderBy(reservation => reservation.RobotId, StringComparer.Ordinal)
             .ThenBy(reservation => reservation.ResourceId)
             .ToList();
@@ -705,6 +756,45 @@ public sealed class ReservationEngine : IReservationEngine
         await transaction.CommitAsync(ct).ConfigureAwait(false);
 
         return expired.Count;
+    }
+
+    /// <summary>
+    /// Снимает активные резервы заказа робота в текущей транзакции перед выдачей нового расчета.
+    /// Откат транзакции вернет их, если новый резерв не удастся сохранить.
+    /// </summary>
+    /// <param name="context">Контекст транзакции.</param>
+    /// <param name="robotId">Серийный номер робота.</param>
+    /// <param name="orderId">Заказ, чей расчет обновляется.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task ReleaseOrderReservationsAsync(
+        RoutePlannerDbContext context,
+        string robotId,
+        string orderId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var own = await context.Reservations
+            .Where(row => row.RobotId == robotId
+                && row.OrderId == orderId
+                && row.Status == (short)ReservationStatus.Reserved)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+
+        if (own.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var record in own)
+        {
+            var from = record.Status;
+            record.Status = (short)ReservationStatus.Released;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, "резерв заменен новым расчетом заказа", now);
+        }
+
+        await context.SaveChangesAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -906,6 +996,12 @@ public sealed class ReservationEngine : IReservationEngine
 
         foreach (var record in active)
         {
+            // Найденная выше реберная позиция с признаком IsEdge = true не перезаписывается.
+            if (positions.ContainsKey(record.Id))
+            {
+                continue;
+            }
+
             if (nodePositions.TryGetValue((record.OrderId, record.ResourceId), out var nodeSequence))
             {
                 positions[record.Id] = (nodeSequence, false);

@@ -23,13 +23,18 @@ public interface ITrafficCoordinator
     /// Приоритет задачи для очереди направленного ресурса: источник, бизнес-приоритет и
     /// <c>isHighestPriority</c>. <c>null</c> - источник определяется по префиксу <c>OrderId</c>.
     /// </param>
+    /// <param name="fullPlanJson">
+    /// Полный сохраненный план заказа для сверки прохождений и буфера, если <paramref name="planJson"/>
+    /// содержит только выданный участок. <c>null</c> - брать <paramref name="planJson"/>.
+    /// </param>
     /// <returns>Принятый итог либо отказ с причиной.</returns>
     Task<TrafficReservationResult> TryReserveForOrderAsync(
         RobotSnapshot snapshot,
         string? planJson,
         CancellationToken ct,
         RouteTimeline? timeline = null,
-        TrafficTaskPriority? priority = null);
+        TrafficTaskPriority? priority = null,
+        string? fullPlanJson = null);
 
     /// <summary>
     /// Продлевает горизонт по новому <c>state</c>: пройденное уходит в грейс, недостающее

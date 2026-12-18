@@ -52,6 +52,7 @@ public sealed record RouteVariantOption(
 /// <param name="BannedResourceIds">Ресурсы, запрещенные обходом.</param>
 /// <param name="Segments">Участки выдачи движения по горизонту; пусто при отказе.</param>
 /// <param name="Options">Рассмотренные варианты: выбранный первым, затем отклоненные.</param>
+/// <param name="Legs">Выбранные ребра рассчитанного варианта, в том числе обхода.</param>
 public sealed record SegmentRoutePlan(
     SegmentRouteOutcome Outcome,
     RouteTimeline Timeline,
@@ -61,7 +62,8 @@ public sealed record SegmentRoutePlan(
     string? BlockedByRobotId = null,
     IReadOnlyCollection<Guid>? BannedResourceIds = null,
     IReadOnlyList<RouteSegmentRange>? Segments = null,
-    IReadOnlyList<RouteVariantOption>? Options = null)
+    IReadOnlyList<RouteVariantOption>? Options = null,
+    IReadOnlyList<RouteTimeLeg>? Legs = null)
 {
     /// <summary>Маршрут заблокирован: ни сдвиг, ни обход не помогли.</summary>
     public bool IsBlocked => Outcome == SegmentRouteOutcome.Blocked;
@@ -225,11 +227,13 @@ public sealed class SegmentRoutePlanner
             CollectWaits(legs),
             BannedResourceIds: withBanned ? banned : null,
             Segments: Split(legs, request),
-            Options: WithChosen(legs, timeline, outcome, considered));
+            Options: WithChosen(legs, timeline, outcome, considered),
+            Legs: legs);
 
         // Каждый шаг либо снимает одно ожидание, либо берет один обход: число шагов ограничено
         // числом ресурсов и предельным числом обходов.
         var maxRounds = timeline.Entries.Count + MaxDetours + 2;
+        ResourceWindowDecision? lastConflict = null;
 
         for (var round = 0; round < maxRounds; round++)
         {
@@ -240,6 +244,11 @@ public sealed class SegmentRoutePlanner
 
             var active = await LoadActiveAsync(request, timeline, ct).ConfigureAwait(false);
             var conflict = FindConflict(timeline, active);
+            if (conflict is not null)
+            {
+                lastConflict = conflict;
+            }
+
             if (conflict is null)
             {
                 var outcome = detours > 0
@@ -300,6 +309,18 @@ public sealed class SegmentRoutePlanner
                 conflict.Resource.ResourceId,
                 conflict.Resource.ResourceCode,
                 conflict.BlockedByRobotId);
+        }
+
+        // Раунды исчерпаны без сходимости: возвращаем последний реальный конфликт, а не
+        // последний ресурс маршрута. Раньше диагностика показывала конечный узел и владельца
+        // (null), по ней нельзя было понять, какой резерв мешал и кого ждать.
+        if (lastConflict is not null)
+        {
+            return SegmentRoutePlan.Blocked(
+                timeline,
+                lastConflict.Resource.ResourceId,
+                lastConflict.Resource.ResourceCode,
+                lastConflict.BlockedByRobotId);
         }
 
         var last = timeline.Entries[^1];

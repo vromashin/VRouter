@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Evacuation;
 using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Traffic;
@@ -34,6 +35,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private readonly ISegmentTimelineCache _timelineCache;
     private readonly TimeProvider _time;
     private readonly ILogger<TrafficCoordinator> _logger;
+    private readonly EvacuationCycleObserver? _evacuation;
+    private readonly IRobotStateReader? _states;
 
     /// <summary>
     /// Создает диспетчер трафика.
@@ -49,6 +52,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="timelineCache">Посчитанные времена маршрута по роботу.</param>
     /// <param name="time">Источник времени.</param>
     /// <param name="logger">Журнал.</param>
+    /// <param name="evacuation">Граф ожиданий: ожидание направленной очереди и держатели.</param>
+    /// <param name="states">Последние состояния роботов: положение держателей в диагностике.</param>
     public TrafficCoordinator(
         ITrafficResourceLookup lookup,
         IReservationEngine engine,
@@ -60,7 +65,9 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         IOptions<SegmentOptions> segments,
         ISegmentTimelineCache timelineCache,
         TimeProvider time,
-        ILogger<TrafficCoordinator> logger)
+        ILogger<TrafficCoordinator> logger,
+        EvacuationCycleObserver? evacuation = null,
+        IRobotStateReader? states = null)
     {
         ArgumentNullException.ThrowIfNull(lookup);
         ArgumentNullException.ThrowIfNull(engine);
@@ -85,6 +92,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         _timelineCache = timelineCache;
         _time = time;
         _logger = logger;
+        _evacuation = evacuation;
+        _states = states;
     }
 
     /// <inheritdoc />
@@ -93,7 +102,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         string? planJson,
         CancellationToken ct,
         RouteTimeline? timeline = null,
-        TrafficTaskPriority? priority = null)
+        TrafficTaskPriority? priority = null,
+        string? fullPlanJson = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
 
@@ -104,7 +114,20 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         }
 
         var now = _time.GetUtcNow();
-        var windows = BuildWindows(value.Horizon, value.Map, snapshot, now, timeline);
+        var built = BuildWindows(
+            value.Horizon,
+            value.Map,
+            snapshot,
+            fullPlanJson ?? planJson,
+            now,
+            timeline);
+        if (built.Refusal is not null)
+        {
+            _metrics.Refused(built.Refusal.ReasonCode ?? TrafficReservationResult.ReasonNoResource);
+            return built.Refusal;
+        }
+
+        var windows = built.Windows;
         if (windows.Count == 0)
         {
             return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -113,17 +136,50 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         // Направленные ресурсы проходят арбитраж очереди до резерва: пока разрешение не выдано,
         // окна в движок не уходят и робот получает отказ с местом в очереди направления.
         var directional = DirectionalWindows(windows);
-        var directionRefusal = AskDirectionQueue(snapshot, value.Horizon, directional, now, priority);
+        var directionRefusal = AskDirectionQueue(
+            snapshot,
+            value.Horizon,
+            built.ResourceCodes,
+            directional,
+            now,
+            priority);
         if (directionRefusal is not null)
         {
-            // Владелец направленного ресурса здесь не называется: детектор блокировок найдет
-            // его сам по активным резервам.
+            // Владелец направленного ресурса из GrantedDirection не выводится: ожидание
+            // относится к узлу очереди/Direction, а владельцев называют держатели и резервы.
             _waits.NoteBlocked(
                 snapshot.SerialNumber,
                 directionRefusal.BlockedResourceId,
                 null,
                 now,
                 snapshot.LastNodeId);
+
+            var refused = directional.FirstOrDefault(item =>
+                item.Window.ResourceId == directionRefusal.BlockedResourceId);
+            var refusedDirection = refused.Window is null ? (short?)null : refused.Direction;
+            if (directionRefusal.BlockedResourceId is { } refusedId && refusedDirection is { } direction)
+            {
+                _evacuation?.RecordDirectionWait(
+                    snapshot.SerialNumber,
+                    refusedId,
+                    directionRefusal.BlockedResourceCode,
+                    direction,
+                    directionRefusal.QueuePosition ?? 0,
+                    priority?.TaskKey,
+                    OrderId(snapshot),
+                    snapshot.LastNodeId,
+                    now);
+            }
+
+            await LogQueueDiagnosticsAsync(
+                snapshot,
+                directionRefusal.BlockedResourceId,
+                directionRefusal.BlockedResourceCode,
+                refusedDirection,
+                directionRefusal.QueuePosition ?? 0,
+                now,
+                ct).ConfigureAwait(false);
+
             _metrics.Refused(directionRefusal.ReasonCode);
             return directionRefusal;
         }
@@ -170,7 +226,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         var result = await _engine.TryReserveAsync(request, ct).ConfigureAwait(false);
         if (!result.Accepted)
         {
-            var resourceCode = ResourceCode(value.Horizon, result.BlockedResourceId);
+            var resourceCode = ResourceCode(value.Horizon, built.ResourceCodes, result.BlockedResourceId);
             _logger.LogInformation(
                 "Робот {Serial}: заказ {Order} не выдан, трафик занят ресурсом {Resource} робота {Owner}",
                 snapshot.SerialNumber,
@@ -201,6 +257,12 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         foreach (var (window, _) in directional)
         {
             _queue.Confirm(snapshot.SerialNumber, window.ResourceId, now);
+            _evacuation?.RecordHolder(
+                snapshot.SerialNumber,
+                window.ResourceId,
+                built.ResourceCodes.TryGetValue(window.ResourceId, out var confirmedCode) ? confirmedCode : null,
+                EvacuationEdgeKind.DirectionalQueue,
+                now);
         }
 
         return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -323,9 +385,10 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(agvSerialNumber);
 
-        // Очередь направления снимается всегда: и при завершении, и при отмене робот не держит
-        // разрешение проезда, а ожидающие противоположного направления получают ход.
-        var left = _queue.Leave(agvSerialNumber);
+        // Очередь направления: выданные разрешения снимаются при завершении, отмене и отказе,
+        // но ожидание сохраняется. Иначе повтор задачи каждые несколько секунд сбрасывал
+        // время постановки, starvation не наступал и встречное направление не получало ход.
+        var left = _queue.ReleaseHolders(agvSerialNumber);
         FinishWait(agvSerialNumber, _time.GetUtcNow());
         if (left > 0)
         {
@@ -366,13 +429,15 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="horizon">Горизонт ресурсов впереди робота.</param>
     /// <param name="map">Разрешение ресурсов карты: версия карты для расчета.</param>
     /// <param name="snapshot">Снимок робота: ключ расчета и заказ.</param>
+    /// <param name="planJson">Полный сохраненный план заказа: сверка прохождений и порядка.</param>
     /// <param name="now">Текущий момент: начало горизонта.</param>
     /// <param name="timeline">Времена ресурсов, посчитанные при выдаче заказа; <c>null</c> - взять из кэша.</param>
-    /// <returns>Окна в порядке вставки.</returns>
-    private IReadOnlyList<ReservationWindow> BuildWindows(
+    /// <returns>Окна в порядке вставки, коды ресурсов либо отказ до движка.</returns>
+    private BuiltWindows BuildWindows(
         TrafficHorizon horizon,
         ITrafficResourceMap map,
         RobotSnapshot snapshot,
+        string? planJson,
         DateTimeOffset now,
         RouteTimeline? timeline)
     {
@@ -382,28 +447,98 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         if (horizon.Entries.Count == 0)
         {
-            return [];
+            return new BuiltWindows([]);
         }
 
         if (!_segments.Value.Enabled)
         {
-            return WithRules(horizon, HorizonWindows(horizon, now));
+            return new BuiltWindows(WithRules(horizon, HorizonWindows(horizon, now)));
         }
 
         // Приоритет у расчета, переданного вызывающим: при выдаче заказа в state еще старый
         // orderId, поэтому ключ заказа в кэше с ним не совпадает.
+        var fromCache = timeline is null;
         var timed = timeline ?? CachedTimeline(snapshot, map);
         if (timed is not null)
         {
-            var windows = BuildTimedWindows(horizon, timed, now);
-            if (windows.Count > 0)
+            if (HasPassages(timed))
             {
-                return WithRules(horizon, windows);
+                var options = _options.Value;
+                var buffered = TrafficRouteBufferBuilder.Build(
+                    horizon,
+                    map,
+                    timed,
+                    planJson,
+                    snapshot.LastNodeSequenceId,
+                    options.ReleaseHorizonNodes,
+                    now,
+                    options.Traffic.SafetyFieldMeters,
+                    options.Traffic.MaxBufferedEdges);
+                foreach (var warning in buffered.Warnings)
+                {
+                    _logger.LogWarning(
+                        "Робот {Serial}: {Warning}",
+                        snapshot.SerialNumber,
+                        warning);
+                }
+
+                if (buffered.FailureCode is not null)
+                {
+                    if (fromCache)
+                    {
+                        // Расчет из кэша мог остаться от прошлого маршрута: его не сверяем
+                        // с новым планом и не останавливаем выдачу, работает резерв горизонта.
+                        _logger.LogWarning(
+                            "Робот {Serial}: кэш расчета не сопоставлен с планом, {Message}; применяется резерв горизонта без расчета времени",
+                            snapshot.SerialNumber,
+                            buffered.FailureMessage);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Робот {Serial}: выдача движения остановлена до резерва, {Message} (TRAFFIC_NO_RESOURCE)",
+                            snapshot.SerialNumber,
+                            buffered.FailureMessage);
+                        return new BuiltWindows(
+                            [],
+                            buffered.ResourceCodes,
+                            TrafficReservationResult.NoResource(buffered.FailureCode));
+                    }
+                }
+                else if (buffered.Windows.Count > 0)
+                {
+                    return new BuiltWindows(buffered.Windows, buffered.ResourceCodes);
+                }
+                else
+                {
+                    // Все окна расчета истекли: прежний путь резервирует горизонт целиком.
+                    // Буфер не строится, режим виден в журнале.
+                    _logger.LogWarning(
+                        "Робот {Serial}: окна расчета истекли, буфер не строится, применяется резерв горизонта без расчета времени",
+                        snapshot.SerialNumber);
+                }
+            }
+            else
+            {
+                var windows = BuildTimedWindows(horizon, timed, now);
+                if (windows.Count > 0)
+                {
+                    return new BuiltWindows(WithRules(horizon, windows));
+                }
             }
         }
 
-        return WithRules(horizon, HorizonWindows(horizon, now));
+        return new BuiltWindows(WithRules(horizon, HorizonWindows(horizon, now)));
     }
+
+    /// <summary>
+    /// Есть ли в расчете метаданные физических прохождений ребер: без них работает прежний путь.
+    /// </summary>
+    /// <param name="timeline">Времена ресурсов маршрута.</param>
+    /// <returns><c>true</c>, если метаданные прохождений доступны.</returns>
+    private static bool HasPassages(RouteTimeline timeline) =>
+        timeline.EdgePassages.Count > 0
+        || timeline.Entries.Any(entry => entry.EdgePassages.Count > 0);
 
     /// <summary>
     /// Окна направленных ресурсов: только они проходят арбитраж очереди направления. Окно без
@@ -432,6 +567,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// </summary>
     /// <param name="snapshot">Снимок робота.</param>
     /// <param name="horizon">Горизонт ресурсов: коды ресурсов для журнала и отказа.</param>
+    /// <param name="resourceCodes">Коды ресурсов фактического запроса: буфер и горизонт.</param>
     /// <param name="directional">Окна направленных ресурсов.</param>
     /// <param name="now">Текущий момент: время постановки в очередь и приоритет.</param>
     /// <param name="priority">
@@ -442,6 +578,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private TrafficReservationResult? AskDirectionQueue(
         RobotSnapshot snapshot,
         TrafficHorizon horizon,
+        IReadOnlyDictionary<Guid, string>? resourceCodes,
         IReadOnlyList<(ReservationWindow Window, short Direction)> directional,
         DateTimeOffset now,
         TrafficTaskPriority? priority)
@@ -474,7 +611,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                 continue;
             }
 
-            var code = ResourceCode(horizon, window.ResourceId);
+            var code = ResourceCode(horizon, resourceCodes, window.ResourceId);
 
             _logger.LogInformation(
                 "Робот {Serial}: разрешение по направленному ресурсу {Resource} не выдано, направление {Direction}, "
@@ -490,6 +627,88 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Диагностика долгого ожидания направленного ресурса (например <c>C1-7</c>): заказ,
+    /// участок, ресурс, направление, позиция в очереди, держатели очереди, владельцы резервов
+    /// и их физические положения. Вызывается на отказе очереди направления.
+    /// </summary>
+    private async Task LogQueueDiagnosticsAsync(
+        RobotSnapshot snapshot,
+        Guid? resourceId,
+        string? resourceCode,
+        short? direction,
+        int position,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (resourceId is not { } id)
+        {
+            return;
+        }
+
+        var queue = _queue.Snapshot(now);
+        var resource = queue.Resources.FirstOrDefault(item => item.ResourceId == id);
+        var holders = resource?.Holders ?? [];
+        var waiting = resource?.Waiting ?? [];
+        var entry = waiting.FirstOrDefault(item => string.Equals(item.RobotId, snapshot.SerialNumber, StringComparison.Ordinal));
+
+        if (_evacuation is not null)
+        {
+            foreach (var holder in holders)
+            {
+                _evacuation.RecordHolder(
+                    holder.RobotId,
+                    id,
+                    resourceCode,
+                    EvacuationEdgeKind.DirectionalQueue,
+                    now);
+            }
+        }
+
+        var plural = await queuedReservations(id).ConfigureAwait(false);
+        _logger.LogInformation(
+            "Очередь {Resource}: робот {Serial} (заказ {Order}, узел {Node}, позиция {Position}, ждет {Wait:F1} с, "
+            + "направление {Direction}); granted {Granted}; держатели [{Holders}]; ожидают [{Waiting}]; "
+            + "резервы [{Reservations}]",
+            resourceCode ?? id.ToString("D"),
+            snapshot.SerialNumber,
+            OrderId(snapshot),
+            snapshot.LastNodeId ?? "-",
+            position,
+            entry?.WaitSeconds ?? 0,
+            direction?.ToString() ?? "-",
+            resource?.GrantedDirection?.ToString() ?? "-",
+            string.Join("; ", holders.Select(holder => $"{holder.RobotId}/d{holder.Direction}/{holder.AcquiredAt:O}")),
+            string.Join("; ", waiting.Select(item =>
+                $"{item.RobotId}/d{item.Direction}/p{item.Position}/wait{item.WaitSeconds:F1}/task{item.TaskKey ?? "-"}")),
+            string.Join("; ", plural));
+
+        async Task<IReadOnlyList<string>> queuedReservations(Guid resource)
+        {
+            var result = new List<string>();
+            try
+            {
+                var active = await _engine.GetAllActiveAsync(ct).ConfigureAwait(false);
+                foreach (var reservation in active.Where(item => item.IsActive && item.ResourceId == resource))
+                {
+                    var holderSnapshot = _states is null
+                        ? null
+                        : await _states.GetLatestAsync(reservation.RobotId, ct).ConfigureAwait(false);
+                    result.Add(
+                        $"{reservation.RobotId}/status={reservation.Status}/kind={reservation.Kind}/dir={reservation.Direction}/"
+                        + $"window={reservation.StartTime:O}..{reservation.EndTime:O}/"
+                        + $"node={holderSnapshot?.LastNodeId ?? "-"}/pos={holderSnapshot?.PositionX:F1},{holderSnapshot?.PositionY:F1}");
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                _logger.LogDebug(exception, "Очередь {Resource}: активные резервы недоступны для диагностики", resourceId);
+            }
+
+            return result;
+        }
     }
 
     /// <summary>
@@ -631,20 +850,40 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private static string OrderId(RobotSnapshot snapshot) =>
         string.IsNullOrWhiteSpace(snapshot.OrderId) ? snapshot.SerialNumber : snapshot.OrderId!;
 
-    /// <summary>Код ресурса горизонта по его идентификатору: для журнала и текста отказа.</summary>
+    /// <summary>Код ресурса горизонта или буфера по его идентификатору: для журнала и текста отказа.</summary>
     /// <param name="horizon">Горизонт ресурсов.</param>
+    /// <param name="resourceCodes">Коды ресурсов фактического запроса.</param>
     /// <param name="resourceId">Ресурс из отказа движка.</param>
     /// <returns>Код ресурса либо идентификатор строкой, если код не найден.</returns>
-    private static string ResourceCode(TrafficHorizon horizon, Guid? resourceId)
+    private static string ResourceCode(
+        TrafficHorizon horizon,
+        IReadOnlyDictionary<Guid, string>? resourceCodes,
+        Guid? resourceId)
     {
         if (resourceId is not { } id)
         {
             return UnknownOwner;
         }
 
+        if (resourceCodes is not null && resourceCodes.TryGetValue(id, out var knownCode))
+        {
+            return knownCode;
+        }
+
         var entry = horizon.Entries.FirstOrDefault(item => item.ResourceId == id);
         return entry?.ResourceCode ?? id.ToString();
     }
+
+    /// <summary>
+    /// Построенные окна запроса: либо готовый набор, либо отказ до вызова движка.
+    /// </summary>
+    /// <param name="Windows">Окна резервов.</param>
+    /// <param name="ResourceCodes">Коды ресурсов фактического запроса.</param>
+    /// <param name="Refusal">Отказ с диагностикой, если окна нельзя выдавать.</param>
+    private sealed record BuiltWindows(
+        IReadOnlyList<ReservationWindow> Windows,
+        IReadOnlyDictionary<Guid, string>? ResourceCodes = null,
+        TrafficReservationResult? Refusal = null);
 
     /// <summary>
     /// Ребра плана без ресурса: повод вернуть <c>TRAFFIC_NO_RESOURCE</c> и записать предупреждение,

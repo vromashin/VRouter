@@ -193,14 +193,49 @@ public sealed class ReservationEngineTests
         var resourceId = Guid.NewGuid();
         var now = DateTimeOffset.UtcNow;
         var robot = UniqueRobot("H");
+        var orderId = UniqueOrderId();
+        var mapVersionId = await SeedMapVersionAsync(context, robot);
+        var profile = "reservation-history-test-" + Guid.NewGuid().ToString("N")[..8];
+        var graphNode = await context.Nodes
+            .AsNoTracking()
+            .Select(node => new { node.Id, node.NodeId })
+            .FirstAsync();
 
-        // Окно вокруг текущего момента: без данных плана порядок восстанавливается по времени.
+        // Узловой ресурс с привязкой к узлу плана: MarkOccupied с номером узла 1 переводит его в OCCUPIED.
+        await SeedResourceAsync(context, mapVersionId, resourceId, profile, "NODE:H");
+        context.TrafficResourceNodes.Add(new TrafficResourceNodeRecord
+        {
+            TrafficResourceId = resourceId,
+            NodeId = graphNode.Id,
+            AgvProfile = profile,
+        });
+        context.RobotOrders.Add(new RobotOrderRecord
+        {
+            OrderId = orderId,
+            AgvSerialNumber = robot,
+            OrderUpdateId = 1,
+            Status = "ASSIGNED",
+            ReleasedNodeCount = 0,
+            CreatedAt = now,
+        });
+        context.RobotOrderNodes.Add(new RobotOrderNodeRecord
+        {
+            OrderId = orderId,
+            SequenceId = 1,
+            NodeId = graphNode.NodeId,
+            Released = true,
+            Reached = false,
+            ActionCount = 0,
+        });
+        await context.SaveChangesAsync();
+
+        // Окно вокруг текущего момента: порядок без плана восстановился бы по времени.
         var windows = new[] { new ReservationWindow(resourceId, now.AddSeconds(-10), now.AddMinutes(5)) };
 
         try
         {
             Assert.True((await engine.TryReserveAsync(
-                new ReservationRequest(robot, "TSK:H", Guid.NewGuid(), windows), CancellationToken.None)).Accepted);
+                new ReservationRequest(robot, orderId, mapVersionId, windows), CancellationToken.None)).Accepted);
 
             var occupied = await engine.MarkOccupiedAsync(robot, lastNodeSequenceId: 1, CancellationToken.None);
             Assert.Equal(1, occupied);
@@ -224,6 +259,7 @@ public sealed class ReservationEngineTests
         finally
         {
             await CleanupAsync(context, robot);
+            await CleanupSeedsAsync(context, orderId, mapVersionId, resourceId);
         }
     }
 
@@ -500,6 +536,175 @@ public sealed class ReservationEngineTests
                 $"""DELETE FROM public."vrt_TrafficConflict" WHERE "FirstResourceId" = {first} OR "SecondResourceId" = {first}""");
             await CleanupAsync(context, firstRobot, secondRobot);
         }
+    }
+
+    [SkippableFact]
+    public async Task MarkOccupiedAsync_BufferEdge_ReleasedOnlyAfterPassing()
+    {
+        var connection = TestDatabase.RequireConnection();
+        await using var context = new RoutePlannerDbContext(TestDatabase.BuildOptions(connection));
+        await context.Database.MigrateAsync();
+
+        var edges = await context.Edges
+            .AsNoTracking()
+            .Select(edge => new { edge.Id, edge.EdgeId })
+            .Distinct()
+            .Take(2)
+            .ToListAsync();
+        Assert.Equal(2, edges.Count);
+
+        var robot = UniqueRobot("B");
+        var orderId = UniqueOrderId();
+        var baseResource = Guid.NewGuid();
+        var bufferResource = Guid.NewGuid();
+        var start = DateTimeOffset.UtcNow.AddMinutes(70);
+        var profile = "reservation-progress-test-" + Guid.NewGuid().ToString("N")[..8];
+        var mapVersionId = await SeedMapVersionAsync(context, robot);
+        await SeedResourceAsync(context, mapVersionId, baseResource, profile, "EDGE:BASE");
+        await SeedResourceAsync(context, mapVersionId, bufferResource, profile, "EDGE:BUFFER");
+
+        try
+        {
+            var planJson = $$"""
+                {"edges":[{"edgeId":"{{edges[0].EdgeId}}","sequenceId":1},{"edgeId":"{{edges[1].EdgeId}}","sequenceId":2}]}
+                """;
+
+            context.RobotOrders.Add(new RobotOrderRecord
+            {
+                OrderId = orderId,
+                AgvSerialNumber = robot,
+                OrderUpdateId = 1,
+                Status = "ASSIGNED",
+                ReleasedNodeCount = 0,
+                CreatedAt = start,
+                PlanJson = planJson,
+            });
+
+            context.TrafficResourceEdges.Add(new TrafficResourceEdgeRecord
+            {
+                TrafficResourceId = baseResource,
+                EdgeId = edges[0].Id,
+                Direction = "Forward",
+                Sequence = 1,
+                AgvProfile = profile,
+            });
+
+            context.TrafficResourceEdges.Add(new TrafficResourceEdgeRecord
+            {
+                TrafficResourceId = bufferResource,
+                EdgeId = edges[1].Id,
+                Direction = "Forward",
+                Sequence = 2,
+                AgvProfile = profile,
+            });
+
+            await context.SaveChangesAsync();
+
+            var engine = CreateEngine(connection);
+            var reserved = await engine.TryReserveAsync(
+                new ReservationRequest(robot, orderId, Guid.NewGuid(), [
+                    new ReservationWindow(baseResource, start.AddSeconds(10), start.AddSeconds(40), TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis),
+                    new ReservationWindow(bufferResource, start.AddSeconds(20), start.AddSeconds(50), TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis),
+                ]),
+                CancellationToken.None);
+            Assert.True(reserved.Accepted, $"Резерв ребер не выдан: {reserved.BlockedResourceId}.");
+
+            // Достигнут узел после базового ребра: буферное ребро еще впереди и остается активным.
+            await engine.MarkOccupiedAsync(robot, lastNodeSequenceId: 2, CancellationToken.None);
+
+            var afterBase = await context.Reservations
+                .AsNoTracking()
+                .Where(row => row.RobotId == robot)
+                .ToDictionaryAsync(row => row.ResourceId);
+            Assert.Equal((short)ReservationStatus.Released, afterBase[baseResource].Status);
+            Assert.Equal((short)ReservationStatus.Reserved, afterBase[bufferResource].Status);
+
+            // Достигнут узел после буферного ребра: буферный резерв освобождается.
+            await engine.MarkOccupiedAsync(robot, lastNodeSequenceId: 3, CancellationToken.None);
+
+            var afterBuffer = await context.Reservations
+                .AsNoTracking()
+                .Where(row => row.RobotId == robot)
+                .ToDictionaryAsync(row => row.ResourceId);
+            Assert.Equal((short)ReservationStatus.Released, afterBuffer[bufferResource].Status);
+
+            var history = await context.ReservationHistory
+                .AsNoTracking()
+                .Where(row => row.RobotId == robot && row.ResourceId == bufferResource)
+                .ToListAsync();
+            Assert.Contains(history, row => row.ToStatus == (short)ReservationStatus.Released
+                && row.Reason == ReservationProgress.ReasonPassed);
+        }
+        finally
+        {
+            await CleanupAsync(context, robot);
+            await CleanupSeedsAsync(context, orderId, mapVersionId, baseResource, bufferResource);
+        }
+    }
+
+    private static string UniqueOrderId() => "ORD" + Guid.NewGuid().ToString("N")[..16];
+
+    private static async Task<Guid> SeedMapVersionAsync(RoutePlannerDbContext context, string robot)
+    {
+        var record = new MapVersionRecord
+        {
+            Id = Guid.NewGuid(),
+            MapId = "test-" + robot,
+            MapVersion = robot,
+            GraphVersion = Guid.NewGuid().ToString("N"),
+            CreatedAt = DateTime.UtcNow,
+        };
+
+        context.MapVersions.Add(record);
+        await context.SaveChangesAsync();
+        return record.Id;
+    }
+
+    private static Task SeedResourceAsync(
+        RoutePlannerDbContext context,
+        Guid mapVersionId,
+        Guid resourceId,
+        string profile,
+        string code)
+    {
+        context.TrafficResources.Add(new TrafficResourceRecord
+        {
+            Id = resourceId,
+            MapVersionId = mapVersionId,
+            Code = code,
+            AgvProfile = profile,
+            ResourceType = TrafficResourceType.DIRECTIONAL,
+            Capacity = 1,
+            MinEntryInterval = 0,
+            MaxOccupancyTime = 0,
+            IsActive = true,
+        });
+
+        return context.SaveChangesAsync();
+    }
+
+    private static async Task CleanupSeedsAsync(
+        RoutePlannerDbContext context,
+        string orderId,
+        Guid mapVersionId,
+        params Guid[] resourceIds)
+    {
+        foreach (var resourceId in resourceIds)
+        {
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_TrafficResourceEdge" WHERE "TrafficResourceId" = {resourceId}""");
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_TrafficResourceNode" WHERE "TrafficResourceId" = {resourceId}""");
+            await context.Database.ExecuteSqlAsync(
+                $"""DELETE FROM public."vrt_TrafficResource" WHERE "Id" = {resourceId}""");
+        }
+
+        await context.Database.ExecuteSqlAsync(
+            $"""DELETE FROM public."vrt_RobotOrderNode" WHERE "OrderId" = {orderId}""");
+        await context.Database.ExecuteSqlAsync(
+            $"""DELETE FROM public."vrt_RobotOrder" WHERE "OrderId" = {orderId}""");
+        await context.Database.ExecuteSqlAsync(
+            $"""DELETE FROM public."vrt_MapVersion" WHERE "Id" = {mapVersionId}""");
     }
 
     private static ReservationEngine CreateEngine(string connection, Action<ReservationOptions>? configure = null)

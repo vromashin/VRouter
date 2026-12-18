@@ -33,6 +33,28 @@ public sealed record RouteTimeLeg(
     double WaitSeconds);
 
 /// <summary>
+/// Метаданные физического прохождения ребра: ресурс, код ребра, направление движения,
+/// длина, порядок в маршруте и исходное окно до объединения с другими прохождениями.
+/// </summary>
+/// <param name="ResourceId">Ресурс ребра <c>vrt_TrafficResource.Id</c>; <see cref="Guid.Empty"/>, если ребра нет в трафике.</param>
+/// <param name="EdgeCode">Код ребра VDA, например <c>801-wa152-wa167</c>.</param>
+/// <param name="FromNodeCode">Код начального узла в направлении движения.</param>
+/// <param name="ToNodeCode">Код конечного узла в направлении движения.</param>
+/// <param name="LengthMeters">Длина ребра по геометрии траектории, метры.</param>
+/// <param name="Index">Порядковый индекс ребра в последовательности <see cref="RouteTimeLeg"/>.</param>
+/// <param name="WindowStart">Начало окна этого прохождения до объединения.</param>
+/// <param name="WindowEnd">Конец окна этого прохождения до объединения.</param>
+public sealed record RouteEdgePassage(
+    Guid ResourceId,
+    string EdgeCode,
+    string FromNodeCode,
+    string ToNodeCode,
+    double LengthMeters,
+    int Index,
+    DateTimeOffset WindowStart,
+    DateTimeOffset WindowEnd);
+
+/// <summary>
 /// Время ресурса маршрута: прибытие, убытие и окно резерва <c>[прибытие - запас, убытие + запас]</c>.
 /// </summary>
 /// <param name="ResourceId">Ресурс <c>vrt_TrafficResource.Id</c>.</param>
@@ -55,6 +77,11 @@ public sealed record RouteResourceTime(
     DateTimeOffset WindowEnd,
     RouteTimeNode? WaitPoint)
 {
+    /// <summary>
+    /// Метаданные физических прохождений ребра, объединенных в этот ресурс; у узла пусто.
+    /// </summary>
+    public IReadOnlyList<RouteEdgePassage> EdgePassages { get; init; } = [];
+
     /// <summary>Пересекается ли окно ресурса с чужим интервалом.</summary>
     /// <param name="otherStart">Начало чужого интервала.</param>
     /// <param name="otherEnd">Конец чужого интервала.</param>
@@ -79,6 +106,11 @@ public sealed record RouteTimeline(
     DateTimeOffset Finish,
     double TotalSeconds)
 {
+    /// <summary>
+    /// Все физические прохождения ребер полного маршрута по порядку <see cref="RouteEdgePassage.Index"/>.
+    /// </summary>
+    public IReadOnlyList<RouteEdgePassage> EdgePassages { get; init; } = [];
+
     /// <summary>Время ресурса по идентификатору.</summary>
     /// <param name="resourceId">Ресурс <c>vrt_TrafficResource.Id</c>.</param>
     /// <returns>Время ресурса либо <c>null</c>, если ресурса нет на маршруте.</returns>
@@ -140,10 +172,12 @@ public sealed class RouteTimelineCalculator
 
         var headway = TimeSpan.FromSeconds(_headwaySeconds);
         var builder = new EntryBuilder(headway);
+        var passages = new List<RouteEdgePassage>(legs.Count);
         var cursor = start;
 
-        foreach (var leg in legs)
+        for (var index = 0; index < legs.Count; index++)
         {
+            var leg = legs[index];
             var nodeArrival = cursor;
 
             // Ожидание разрешено только в безопасной точке, поэтому точка ожидания есть
@@ -159,15 +193,31 @@ public sealed class RouteTimelineCalculator
             var travel = Travel(leg, hasLoad);
             cursor = nodeDeparture + travel;
 
+            var windowStart = nodeDeparture - headway;
+            var windowEnd = cursor + headway;
+            var passage = new RouteEdgePassage(
+                leg.EdgeResourceId,
+                leg.EdgeCode,
+                leg.FromNode.NodeCode,
+                leg.ToNode.NodeCode,
+                leg.LengthMeters,
+                index,
+                windowStart,
+                windowEnd);
+            passages.Add(passage);
+
             builder.Add(new RouteResourceTime(
                 leg.EdgeResourceId,
                 leg.EdgeCode,
                 IsNode: false,
                 nodeDeparture,
                 cursor,
-                nodeDeparture - headway,
-                cursor + headway,
-                waitPoint));
+                windowStart,
+                windowEnd,
+                waitPoint)
+            {
+                EdgePassages = [passage],
+            });
         }
 
         if (legs.Count > 0)
@@ -176,7 +226,10 @@ public sealed class RouteTimelineCalculator
             builder.AddNode(last, cursor, cursor, SafeWaitPoint.IsSafe(last.NodeType) ? last : null);
         }
 
-        return new RouteTimeline(builder.Build(), start, cursor, (cursor - start).TotalSeconds);
+        return new RouteTimeline(builder.Build(), start, cursor, (cursor - start).TotalSeconds)
+        {
+            EdgePassages = passages,
+        };
     }
 
     /// <summary>
@@ -263,6 +316,7 @@ public sealed class RouteTimelineCalculator
                     WindowStart = arrival - _headway,
                     WindowEnd = departure + _headway,
                     WaitPoint = existing.WaitPoint ?? entry.WaitPoint,
+                    EdgePassages = [.. existing.EdgePassages, .. entry.EdgePassages],
                 };
                 return;
             }

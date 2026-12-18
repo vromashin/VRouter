@@ -135,6 +135,42 @@ public sealed class DirectionalQueueTests
     }
 
     [Fact]
+    public void RepeatedAcquireWhileWaiting_PreservesStarvationAndPassesOppositeAfterRelease()
+    {
+        var queue = CreateQueue(maxWaitSeconds: 10);
+        Assert.True(queue.Acquire(Request("98001", Along), Start).Granted);
+        Assert.True(queue.Confirm("98001", Resource, Start));
+
+        Assert.False(queue.Acquire(Request("98002", Along), Start.AddSeconds(1)).Granted);
+        Assert.False(queue.Acquire(Request("98003", Against), Start.AddSeconds(2)).Granted);
+
+        // Повтор ожидающего не сбрасывает время постановки и не лишает голодания.
+        Assert.False(queue.Acquire(Request("98003", Against), Start.AddSeconds(7)).Granted);
+        Assert.Equal(1, queue.ReleaseHolders("98001"));
+
+        var passed = queue.Acquire(Request("98003", Against), Start.AddSeconds(12));
+        Assert.True(passed.Granted);
+        Assert.Equal(Against, passed.Direction);
+    }
+
+    [Fact]
+    public void ReleaseHolders_KeepsWaitingEntryWithOriginalEnqueueTime()
+    {
+        var queue = CreateQueue();
+        Assert.True(queue.Acquire(Request("98001", Along), Start).Granted);
+        Assert.True(queue.Confirm("98001", Resource, Start));
+        Assert.False(queue.Acquire(Request("98002", Against), Start.AddSeconds(1)).Granted);
+
+        Assert.Equal(1, queue.ReleaseHolders("98001"));
+        var snapshot = queue.Snapshot(Start.AddSeconds(3));
+        var resource = Assert.Single(snapshot.Resources);
+        Assert.Empty(resource.Holders ?? []);
+        var waiter = Assert.Single(resource.Waiting);
+        Assert.Equal("98002", waiter.RobotId);
+        Assert.Equal(Start.AddSeconds(1), waiter.EnqueuedAt);
+    }
+
+    [Fact]
     public void Snapshot_ShowsWaitersWithPriorityAndPosition()
     {
         var queue = CreateQueue(maxWaitSeconds: 10);

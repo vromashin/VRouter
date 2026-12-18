@@ -54,7 +54,7 @@ public sealed class DirectionalQueue : IDirectionalQueue
             // ничего не меняет, смена направления снимает выданное разрешение.
             if (state.Holders.TryGetValue(request.RobotId, out var held))
             {
-                if (held == request.Direction)
+                if (held.Direction == request.Direction)
                 {
                     return DirectionalQueueDecision.Allowed(request.Direction);
                 }
@@ -109,7 +109,7 @@ public sealed class DirectionalQueue : IDirectionalQueue
                 return false;
             }
 
-            state.Holders[robotId] = entry.Direction;
+            state.Holders[robotId] = new ResourceState.Holder(entry.Direction, now);
             state.GrantedDirection = entry.Direction;
 
             return true;
@@ -129,6 +129,38 @@ public sealed class DirectionalQueue : IDirectionalQueue
             foreach (var (resourceId, state) in _resources)
             {
                 removed += state.DropTask(taskKey);
+
+                if (state.Holders.Count == 0 && state.Waiting.Count == 0)
+                {
+                    empty.Add(resourceId);
+                }
+            }
+
+            foreach (var resourceId in empty)
+            {
+                _resources.Remove(resourceId);
+            }
+
+            return removed;
+        }
+    }
+
+    /// <inheritdoc />
+    public int ReleaseHolders(string robotId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(robotId);
+
+        lock (_sync)
+        {
+            var removed = 0;
+            var empty = new List<Guid>();
+
+            foreach (var (resourceId, state) in _resources)
+            {
+                if (state.Holders.Remove(robotId))
+                {
+                    removed++;
+                }
 
                 if (state.Holders.Count == 0 && state.Waiting.Count == 0)
                 {
@@ -198,7 +230,9 @@ public sealed class DirectionalQueue : IDirectionalQueue
                             direction,
                             index + 1,
                             DirectionalQueuePriority.WaitSeconds(entry.EnqueuedAt, now),
-                            DirectionalQueuePriority.Compute(entry.Request, entry.EnqueuedAt, now, options)));
+                            DirectionalQueuePriority.Compute(entry.Request, entry.EnqueuedAt, now, options),
+                            entry.EnqueuedAt,
+                            entry.Request.TaskKey));
                     }
                 }
 
@@ -207,7 +241,17 @@ public sealed class DirectionalQueue : IDirectionalQueue
                     continue;
                 }
 
-                resources.Add(new DirectionalQueueResourceSnapshot(resourceId, state.GrantedDirection, waiting));
+                // GrantedDirection это только последнее выданное направление: владельцами
+                // считаются записи Holders. Направление без держателей владельца не имеет.
+                var holders = state.Holders
+                    .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+                    .Select(pair => new DirectionalQueueHolderSnapshot(
+                        pair.Key,
+                        pair.Value.Direction,
+                        pair.Value.AcquiredAt))
+                    .ToList();
+
+                resources.Add(new DirectionalQueueResourceSnapshot(resourceId, state.GrantedDirection, waiting, holders));
             }
 
             return new DirectionalQueueSnapshot(
@@ -344,7 +388,12 @@ public sealed class DirectionalQueue : IDirectionalQueue
         public short? GrantedDirection { get; set; }
 
         /// <summary>Роботы, получившие разрешение и не освободившие ресурс.</summary>
-        public Dictionary<string, short> Holders { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Holder> Holders { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>Держатель разрешения: направление и момент подтверждения.</summary>
+        /// <param name="Direction">Направление проезда.</param>
+        /// <param name="AcquiredAt">Момент подтверждения.</param>
+        public sealed record Holder(short Direction, DateTimeOffset AcquiredAt);
 
         /// <summary>Ожидающие обоих направлений.</summary>
         public List<Waiting> Waiting { get; } = [];

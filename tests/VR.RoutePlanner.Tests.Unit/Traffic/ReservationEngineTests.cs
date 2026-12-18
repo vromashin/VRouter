@@ -55,6 +55,81 @@ public sealed class ReservationEngineTests
     }
 
     [Fact]
+    public async Task TryReserveAsync_SecondCalculationSameOrder_ReplacesOwnReservations()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        var map = Guid.NewGuid();
+        var first = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, map, [
+                new ReservationWindow(resource, Start, Start.AddSeconds(20)),
+            ]),
+            CancellationToken.None);
+        Assert.True(first.Accepted);
+
+        var second = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, map, [
+                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(second.Accepted);
+        var rows = (await fixture.ReadReservationsAsync()).OrderBy(row => row.CreatedAt).ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.Equal((short)ReservationStatus.Released, rows[0].Status);
+        Assert.Equal((short)ReservationStatus.Reserved, rows[1].Status);
+        Assert.Contains(await fixture.ReadHistoryAsync(), row =>
+            row.Reason == "резерв заменен новым расчетом заказа"
+            && row.FromStatus == (short)ReservationStatus.Reserved
+            && row.ToStatus == (short)ReservationStatus.Released);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_OwnOccupied_IsKeptAndOverlappingPartIsNotReplaced()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        await fixture.SeedReservationAsync(
+            Robot, Order, resource, ReservationStatus.Occupied, Start, Start.AddMinutes(1));
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(resource, Start, Start.AddMinutes(1)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var row = Assert.Single(await fixture.ReadReservationsAsync());
+        Assert.Equal((short)ReservationStatus.Occupied, row.Status);
+        Assert.Empty(await fixture.ReadHistoryAsync());
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_OwnOccupied_InsertsOnlyTailAfterOccupiedInterval()
+    {
+        using var fixture = Fixture.Create();
+        var resource = Guid.NewGuid();
+        await fixture.SeedReservationAsync(
+            Robot, Order, resource, ReservationStatus.Occupied, Start, Start.AddMinutes(1));
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, Guid.NewGuid(), [
+                new ReservationWindow(resource, Start.AddSeconds(10), Start.AddSeconds(90)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var rows = (await fixture.ReadReservationsAsync()).OrderBy(row => row.StartTime).ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.Equal((short)ReservationStatus.Occupied, rows[0].Status);
+        Assert.Equal(Start, rows[0].StartTime);
+        Assert.Equal(Start.AddMinutes(1), rows[0].EndTime);
+        Assert.Equal((short)ReservationStatus.Reserved, rows[1].Status);
+        Assert.Equal(Start.AddMinutes(1), rows[1].StartTime);
+        Assert.Equal(Start.AddSeconds(90), rows[1].EndTime);
+    }
+
+    [Fact]
     public async Task TryReserveAsync_WhenHistoryDisabled_WritesNoHistory()
     {
         using var fixture = Fixture.Create(options => options.HistoryEnabled = false);
@@ -95,6 +170,47 @@ public sealed class ReservationEngineTests
         Assert.Equal(2, history.Count);
         Assert.Contains(history, row => row.Reason == ReservationProgress.ReasonPassed);
         Assert.Contains(history, row => row.Reason == ReservationProgress.ReasonOccupied);
+    }
+
+    [Fact]
+    public async Task MarkOccupiedAsync_EdgeBuffer_ReleasesOnlyAfterPassing()
+    {
+        using var fixture = Fixture.Create();
+        var baseResource = Guid.NewGuid();
+        var bufferResource = Guid.NewGuid();
+        var edgeOrder = "ORD_EDGE";
+
+        await fixture.SeedEdgeOrderAsync(Robot, edgeOrder, [
+            (baseResource, Guid.NewGuid(), "E1", 1),
+            (bufferResource, Guid.NewGuid(), "E2", 2),
+        ]);
+
+        var reserved = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, edgeOrder, Guid.NewGuid(), [
+                new ReservationWindow(baseResource, Start.AddSeconds(10), Start.AddSeconds(40), TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis),
+                new ReservationWindow(bufferResource, Start.AddSeconds(20), Start.AddSeconds(50), TrafficResourceKind.DIRECTIONAL, 1, ReservationDirections.AlongAxis),
+            ]),
+            CancellationToken.None);
+        Assert.True(reserved.Accepted, $"Резерв ребер не выдан: {reserved.BlockedResourceId}.");
+
+        // Достигнут узел после базового ребра (sequence 2): базовое ребро пройдено,
+        // буферное (sequence 2) еще нет, поэтому оно остается активным.
+        await fixture.Engine.MarkOccupiedAsync(Robot, lastNodeSequenceId: 2, CancellationToken.None);
+
+        var afterBase = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Released, afterBase[baseResource].Status);
+        Assert.Equal((short)ReservationStatus.Reserved, afterBase[bufferResource].Status);
+
+        // Достигнут узел после буферного ребра (sequence 3): буферное ребро освобождается.
+        await fixture.Engine.MarkOccupiedAsync(Robot, lastNodeSequenceId: 3, CancellationToken.None);
+
+        var afterBuffer = (await fixture.ReadReservationsAsync()).ToDictionary(row => row.ResourceId);
+        Assert.Equal((short)ReservationStatus.Released, afterBuffer[bufferResource].Status);
+
+        var history = await fixture.ReadHistoryAsync();
+        Assert.Contains(history, row => row.ResourceId == bufferResource
+            && row.ToStatus == (short)ReservationStatus.Released
+            && row.Reason == ReservationProgress.ReasonPassed);
     }
 
     [Fact]
@@ -659,6 +775,57 @@ public sealed class ReservationEngineTests
                     Released = true,
                     Reached = false,
                     ActionCount = 0,
+                });
+            }
+
+            await context.SaveChangesAsync();
+        }
+
+        /// <summary>
+        /// Заводит заказ с планом из последовательных ребер: таблица <c>Edges</c> и связи
+        /// ресурсов с ребрами, без узловых ресурсов.
+        /// </summary>
+        public async Task SeedEdgeOrderAsync(
+            string robotId,
+            string orderId,
+            IReadOnlyList<(Guid ResourceId, Guid EdgeId, string EdgeCode, int Sequence)> edges)
+        {
+            await using var context = Factory.CreateDbContext();
+
+            // Таблица склада исключена из миграций EF, поэтому EnsureCreated ее не создает.
+            await context.Database.ExecuteSqlRawAsync(
+                """CREATE TABLE IF NOT EXISTS "Nodes" ("Id" TEXT NOT NULL PRIMARY KEY, "NodeId" TEXT NOT NULL);""");
+            await context.Database.ExecuteSqlRawAsync(
+                """CREATE TABLE IF NOT EXISTS "Edges" ("Id" TEXT NOT NULL PRIMARY KEY, "EdgeId" TEXT NOT NULL);""");
+
+            var planEdges = string.Join(",", edges.Select(edge =>
+                $$"""{"edgeId":"{{edge.EdgeCode}}","sequenceId":{{edge.Sequence}}}"""));
+
+            context.RobotOrders.Add(new RobotOrderRecord
+            {
+                OrderId = orderId,
+                AgvSerialNumber = robotId,
+                OrderUpdateId = 1,
+                Status = "ASSIGNED",
+                ReleasedNodeCount = 0,
+                CreatedAt = Start,
+                PlanJson = $$"""{"edges":[{{planEdges}}]}""",
+            });
+
+            foreach (var edge in edges)
+            {
+                await context.Database.ExecuteSqlRawAsync(
+                    """INSERT INTO "Edges" ("Id", "EdgeId") VALUES ({0}, {1});""",
+                    edge.EdgeId,
+                    edge.EdgeCode);
+
+                context.TrafficResourceEdges.Add(new TrafficResourceEdgeRecord
+                {
+                    TrafficResourceId = edge.ResourceId,
+                    EdgeId = edge.EdgeId,
+                    Direction = "Forward",
+                    Sequence = edge.Sequence,
+                    AgvProfile = "test",
                 });
             }
 

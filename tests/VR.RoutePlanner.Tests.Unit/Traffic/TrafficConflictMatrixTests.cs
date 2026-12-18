@@ -41,8 +41,8 @@ public sealed class TrafficConflictMatrixTests
         var node = Guid.NewGuid();
         var resources = new[]
         {
-            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, hasOppositeDirections: true, node, Line(0, 0, 4, 0)),
-            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, hasOppositeDirections: true, node, Line(0, 5, 4, 5)),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, hasOppositeDirections: true, node, Line(0, 0, 4, 0), Guid.NewGuid()),
+            Corridor(Guid.NewGuid(), TrafficResourceKind.PARALLEL, hasOppositeDirections: true, node, Line(0, 5, 4, 5), Guid.NewGuid()),
         };
 
         var conflicts = ConflictMatrix.Build(resources, MapVersionId, 1.2);
@@ -265,14 +265,15 @@ public sealed class TrafficConflictMatrixTests
         TrafficResourceKind kind,
         bool hasOppositeDirections,
         Guid nodeId,
-        IReadOnlyList<MapPoint> points) =>
+        IReadOnlyList<MapPoint> points,
+        Guid? endNodeId = null) =>
         new(
             resourceId,
             kind,
             IsNodeResource: false,
             IsConflictPoint: false,
             hasOppositeDirections,
-            new[] { nodeId },
+            endNodeId is null ? new[] { nodeId } : new[] { nodeId, endNodeId.Value },
             points);
 
     private static Guid Node(byte discriminator) =>

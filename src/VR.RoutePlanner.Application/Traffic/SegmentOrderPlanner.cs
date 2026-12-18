@@ -33,6 +33,7 @@ public enum SegmentOrderPlanningOutcome
 /// <param name="BlockedByRobotId">Робот, удерживающий ресурс, при отказе.</param>
 /// <param name="Segments">Участки выдачи движения по горизонту, если маршрут посчитан.</param>
 /// <param name="Options">Рассмотренные варианты маршрута для телеметрии: выбранный первым.</param>
+/// <param name="Legs">Выбранные ребра рассчитанного варианта, в том числе обхода.</param>
 public sealed record SegmentOrderPlanningResult(
     SegmentOrderPlanningOutcome Outcome,
     RouteTimeline? Timeline = null,
@@ -42,7 +43,8 @@ public sealed record SegmentOrderPlanningResult(
     string? BlockedResourceCode = null,
     string? BlockedByRobotId = null,
     IReadOnlyList<RouteSegmentRange>? Segments = null,
-    IReadOnlyList<RouteVariantOption>? Options = null)
+    IReadOnlyList<RouteVariantOption>? Options = null,
+    IReadOnlyList<RouteTimeLeg>? Legs = null)
 {
     /// <summary>Времена ресурсов посчитаны: заказ выдается по окнам, а не по всему горизонту.</summary>
     public bool HasTimeline => Outcome == SegmentOrderPlanningOutcome.Planned && Timeline is not null;
@@ -66,7 +68,8 @@ public sealed record SegmentOrderPlanningResult(
             plan.Outcome,
             plan.Waits,
             Segments: plan.Segments,
-            Options: plan.Options);
+            Options: plan.Options,
+            Legs: plan.Legs);
     }
 
     /// <summary>Отказ: маршрут заблокирован чужим резервом.</summary>

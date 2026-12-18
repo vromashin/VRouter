@@ -347,6 +347,43 @@ public sealed class TrafficResourceBuilderTests
     }
 
     [Fact]
+    public async Task BuildAsync_NodesWithinSafetyField_AreRotationZoneConflicts()
+    {
+        // Ребро 1.5 м: это больше радиуса разворота по габаритам (около 1.27 м),
+        // но меньше защитного поля 1.8 м. Соседние узлы обязаны конфликтовать.
+        var first = GraphFixtures.Node("wa145", 0.0, 1.0);
+        var second = GraphFixtures.Node("wa146", 1.5, 1.0);
+        var edge = GraphFixtures.Edge(first, second, bidirectional: false, length: 1.5);
+        var graph = GraphFixtures.Graph(new[] { first, second }, new[] { edge });
+        var builder = CreateBuilder(FakeMapRasterProvider.WithError(new InvalidOperationException("нет растра")));
+
+        var result = await BuildAsync(builder, graph);
+
+        Assert.NotNull(result.TrafficConflicts);
+        var nodeResources = result.ResourceNodes.Select(link => link.TrafficResourceId).ToHashSet();
+        Assert.Contains(
+            result.TrafficConflicts,
+            conflict => conflict.Kind == TrafficConflictKind.RotationZone
+                && nodeResources.Contains(conflict.FirstResourceId)
+                && nodeResources.Contains(conflict.SecondResourceId));
+    }
+
+    [Fact]
+    public async Task BuildAsync_NodesBeyondSafetyField_HaveNoRotationZoneConflict()
+    {
+        var first = GraphFixtures.Node("wa145", 0.0, 1.0);
+        var second = GraphFixtures.Node("wa146", 1.9, 1.0);
+        var edge = GraphFixtures.Edge(first, second, bidirectional: false, length: 1.9);
+        var graph = GraphFixtures.Graph(new[] { first, second }, new[] { edge });
+        var builder = CreateBuilder(FakeMapRasterProvider.WithError(new InvalidOperationException("нет растра")));
+
+        var result = await BuildAsync(builder, graph);
+
+        Assert.NotNull(result.TrafficConflicts);
+        Assert.DoesNotContain(result.TrafficConflicts, conflict => conflict.Kind == TrafficConflictKind.RotationZone);
+    }
+
+    [Fact]
     public async Task BuildAsync_InvalidOptions_Throws()
     {
         var builder = CreateBuilder(

@@ -17,7 +17,8 @@ public sealed class NoOpTrafficCoordinator : ITrafficCoordinator
         string? planJson,
         CancellationToken ct,
         RouteTimeline? timeline = null,
-        TrafficTaskPriority? priority = null) =>
+        TrafficTaskPriority? priority = null,
+        string? fullPlanJson = null) =>
         Task.FromResult(TrafficReservationResult.Accept());
 
     /// <inheritdoc />
