@@ -99,12 +99,188 @@ public sealed class SegmentRoutePlannerTests
         Assert.Empty(plan.Waits);
     }
 
-    private static SegmentRoutePlanner CreatePlanner(FakeReservationEngine engine) =>
+    [Fact]
+    public async Task PlanAsync_RouteThroughNarrowCorridor_SplitsAtEntryAndExitBoundaries()
+    {
+        var route = CorridorRoute();
+        var catalog = CorridorCatalog();
+
+        var plan = await CreatePlanner(new FakeReservationEngine(), catalog).PlanAsync(
+            new SegmentRoutePlanningRequest(
+                "98001",
+                MapVersionId,
+                Start,
+                HasLoad: false,
+                route.Legs),
+            detour: null,
+            CancellationToken.None);
+
+        Assert.Equal(SegmentRouteOutcome.Planned, plan.Outcome);
+        var segments = Assert.IsAssignableFrom<IReadOnlyList<RouteSegmentRange>>(plan.Segments);
+        Assert.Equal(3, segments.Count);
+
+        // Вход в коридор — граница in1 (индекс 1), выход — граница out2 (индекс 3).
+        Assert.Equal(0, segments[0].FirstNodeIndex);
+        Assert.Equal(1, segments[0].LastNodeIndex);
+        Assert.Equal(1, segments[1].FirstNodeIndex);
+        Assert.Equal(3, segments[1].LastNodeIndex);
+        Assert.Equal(3, segments[2].FirstNodeIndex);
+        Assert.Equal(4, segments[2].LastNodeIndex);
+
+        // Внутренний узел mid (индекс 2) границей участка не становится.
+        Assert.DoesNotContain(segments, segment => segment.LastNodeIndex == 2);
+    }
+
+    [Fact]
+    public async Task PlanAsync_WaitPointInsideCorridor_UsesSafePointOutsideGroup()
+    {
+        var route = CorridorRoute();
+        var catalog = CorridorCatalog();
+        var engine = new FakeReservationEngine();
+        // Занят ресурс последнего ребра коридора: точка ожидания по умолчанию — mid внутри группы.
+        await engine.TryReserveAsync(
+            new ReservationRequest(
+                "98002",
+                "ORD:9",
+                MapVersionId,
+                [new ReservationWindow(route.CorridorEdge2, Start, Start.AddSeconds(120))]),
+            CancellationToken.None);
+
+        var plan = await CreatePlanner(engine, catalog).PlanAsync(
+            new SegmentRoutePlanningRequest(
+                "98001",
+                MapVersionId,
+                Start,
+                HasLoad: false,
+                route.Legs),
+            detour: null,
+            CancellationToken.None);
+
+        Assert.Equal(SegmentRouteOutcome.Wait, plan.Outcome);
+        Assert.True(plan.Waits.ContainsKey("out1"));
+        Assert.DoesNotContain("mid", plan.Waits.Keys);
+        Assert.DoesNotContain("in1", plan.Waits.Keys);
+    }
+
+    [Fact]
+    public async Task PlanAsync_RouteStartingAndEndingInsideCorridor_DoesNotCutInsideGroup()
+    {
+        var catalog = new NarrowCorridorCatalog();
+        var mid = new RouteTimeNode("mid", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var out2 = new RouteTimeNode("out2", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var out3 = new RouteTimeNode("out3", Guid.NewGuid(), SafeWaitPoint.WorkingNodeType);
+        catalog.Register(
+            MapVersionId,
+            "default",
+            "CORRIDOR:out2",
+            Guid.NewGuid(),
+            [RouteEdge2],
+            ["mid", "out2"],
+            ["out2"]);
+
+        // Старт внутри группы: первый участок ведет к границе выхода, границы на старте нет.
+        var fromInside = await CreatePlanner(new FakeReservationEngine(), catalog).PlanAsync(
+            new SegmentRoutePlanningRequest(
+                "98001",
+                MapVersionId,
+                Start,
+                HasLoad: false,
+                [
+                    Leg("801-mid-out2", RouteEdge2, mid, out2),
+                    Leg("801-out2-out3", RouteEdge3, out2, out3),
+                ]),
+            detour: null,
+            CancellationToken.None);
+
+        var insideSegments = Assert.IsAssignableFrom<IReadOnlyList<RouteSegmentRange>>(fromInside.Segments);
+        Assert.Equal(2, insideSegments.Count);
+        Assert.Equal(0, insideSegments[0].FirstNodeIndex);
+        Assert.Equal(1, insideSegments[0].LastNodeIndex);
+        Assert.Equal(1, insideSegments[1].FirstNodeIndex);
+        Assert.Equal(2, insideSegments[1].LastNodeIndex);
+
+        // Цель внутри группы: участок заканчивается на входной границе in1, а не на mid.
+        var in1 = new RouteTimeNode("in1", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var out1 = new RouteTimeNode("out1", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var goalCatalog = new NarrowCorridorCatalog();
+        goalCatalog.Register(
+            MapVersionId,
+            "default",
+            "CORRIDOR:in1",
+            Guid.NewGuid(),
+            [RouteEdge1],
+            ["in1", "mid"],
+            ["in1"]);
+        var toInside = await CreatePlanner(new FakeReservationEngine(), goalCatalog).PlanAsync(
+            new SegmentRoutePlanningRequest(
+                "98001",
+                MapVersionId,
+                Start,
+                HasLoad: false,
+                [
+                    Leg("801-out1-in1", RouteEdge0, out1, in1),
+                    Leg("801-in1-mid", RouteEdge1, in1, mid),
+                ]),
+            detour: null,
+            CancellationToken.None);
+
+        var toInsideSegments = Assert.IsAssignableFrom<IReadOnlyList<RouteSegmentRange>>(toInside.Segments);
+        Assert.Equal(2, toInsideSegments.Count);
+        Assert.Equal(0, toInsideSegments[0].FirstNodeIndex);
+        Assert.Equal(1, toInsideSegments[0].LastNodeIndex);
+        Assert.Equal(1, toInsideSegments[1].FirstNodeIndex);
+        Assert.Equal(2, toInsideSegments[1].LastNodeIndex);
+    }
+
+    private static readonly Guid RouteEdge0 = Guid.Parse("a0000000-0000-0000-0000-000000000001");
+    private static readonly Guid RouteEdge1 = Guid.Parse("a0000000-0000-0000-0000-000000000002");
+    private static readonly Guid RouteEdge2 = Guid.Parse("a0000000-0000-0000-0000-000000000003");
+    private static readonly Guid RouteEdge3 = Guid.Parse("a0000000-0000-0000-0000-000000000004");
+
+    private sealed record CorridorRouteData(
+        IReadOnlyList<RouteTimeLeg> Legs,
+        Guid CorridorEdge2);
+
+    private static CorridorRouteData CorridorRoute()
+    {
+        var out1 = new RouteTimeNode("out1", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var in1 = new RouteTimeNode("in1", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var mid = new RouteTimeNode("mid", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var out2 = new RouteTimeNode("out2", Guid.NewGuid(), SafeWaitPoint.WaypointNodeType);
+        var out3 = new RouteTimeNode("out3", Guid.NewGuid(), SafeWaitPoint.WorkingNodeType);
+        var legs = new List<RouteTimeLeg>
+        {
+            Leg("801-out1-in1", RouteEdge0, out1, in1),
+            Leg("801-in1-mid", RouteEdge1, in1, mid),
+            Leg("801-mid-out2", RouteEdge2, mid, out2),
+            Leg("801-out2-out3", RouteEdge3, out2, out3),
+        };
+        return new CorridorRouteData(legs, RouteEdge2);
+    }
+
+    private static NarrowCorridorCatalog CorridorCatalog()
+    {
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(
+            MapVersionId,
+            "default",
+            "CORRIDOR:in1",
+            Guid.NewGuid(),
+            [RouteEdge1, RouteEdge2],
+            ["in1", "mid", "out2"],
+            ["in1", "out2"]);
+        return catalog;
+    }
+
+    private static SegmentRoutePlanner CreatePlanner(
+        FakeReservationEngine engine,
+        INarrowCorridorCatalog? corridors = null) =>
         new(
             new RouteTimelineCalculator(new EdgeCostCalculator(new CostOptions()), headwaySeconds: 2),
             new ResourceWindowPlanner(detourPenaltySeconds: 5),
             engine,
-            new FixedOptions<SegmentOptions>(new SegmentOptions { DetourPenaltySeconds = 5 }));
+            new FixedOptions<SegmentOptions>(new SegmentOptions { DetourPenaltySeconds = 5 }),
+            corridors);
 
     private static async Task<FakeReservationEngine> EngineWithEdgeHoldAsync()
     {

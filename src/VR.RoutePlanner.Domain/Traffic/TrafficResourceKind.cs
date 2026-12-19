@@ -15,4 +15,7 @@ public enum TrafficResourceKind
 
     /// <summary>Параллельное движение: допускается <c>Capacity</c> роботов одновременно.</summary>
     PARALLEL = 3,
+
+    /// <summary>Синтетический ресурс узкого коридора: один робот на весь проезд.</summary>
+    NARROW_CORRIDOR = 4,
 }

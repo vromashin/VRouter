@@ -965,6 +965,31 @@ public sealed class EvacuationService
                 return new EvacuationTickResult(OrdersCreated: 1, Diagnostics: choice.Diagnostics.Count);
             }
 
+            if (string.Equals(outcome.Reason, EvacuationReasonCodes.CorridorQueue, StringComparison.Ordinal))
+            {
+                // Очередь узкого коридора: это пауза, а не отказ заказа. Попытка не расходуется,
+                // робот остается на прежнем удержании, цель не запрещается, эскалации нет.
+                if (incident.Attempts > 0)
+                {
+                    incident.Attempts -= 1;
+                }
+
+                incident.Status = EvacuationIncidentStatuses.Open;
+                incident.Reason = outcome.Reason;
+                incident.PauseUntil = now + _limits.Pause;
+                incident.UpdatedAt = now;
+                await _store.SaveAsync(incident, ct).ConfigureAwait(false);
+                _logger.LogWarning(
+                    "Эвакуация: заказ {OrderId} роботу {RobotId} на {Target} ждет узкого коридора: {Reason} ({Detail}), "
+                    + "пауза, попытка не расходуется",
+                    orderId,
+                    robotId,
+                    targetNodeId,
+                    outcome.Reason,
+                    outcome.Detail);
+                return new EvacuationTickResult(Paused: 1, Diagnostics: choice.Diagnostics.Count);
+            }
+
             if (incident.IsFailureOrigin)
             {
                 if (string.Equals(outcome.Reason, EvacuationReasonCodes.ReservationBlocked, StringComparison.Ordinal))

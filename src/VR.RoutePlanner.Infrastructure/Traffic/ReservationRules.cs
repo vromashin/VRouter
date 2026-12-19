@@ -48,6 +48,21 @@ public static class ReservationRules
                 .ToList());
         }
 
+        // Синтетический ресурс узкого коридора: один робот на весь проезд. В отличие от
+        // направленных и параллельных ребер, окно коридора сравнивается по времени: робот,
+        // проехавший коридор раньше, не должен блокировать следующий проход вне своего окна.
+        if (window.Kind == TrafficResourceKind.NARROW_CORRIDOR)
+        {
+            var corridorBlocked = active
+                .Where(row => row.ResourceId == window.ResourceId
+                    && IsActive(row)
+                    && !IsOwn(row, robotId)
+                    && window.Overlaps(row.StartTime, row.EndTime))
+                .ToList();
+
+            return Earliest(corridorBlocked);
+        }
+
         // Узловой ресурс тоже проверяется по матрице: соседний узел ближе радиуса разворота
         // мешает вращению на месте. Одинаковый ресурс для узлов ловит ограничение базы,
         // поэтому здесь проверяются только соседи.

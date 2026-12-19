@@ -20,6 +20,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
     private readonly IMapRasterProvider _rasterProvider;
     private readonly IOptions<RoutePlannerOptions> _options;
     private readonly ILogger<TrafficResourceBuilder> _logger;
+    private readonly INarrowCorridorCatalog? _corridors;
     private readonly object _cacheLock = new();
     private readonly Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> _rasterCache = new();
     private readonly Dictionary<Guid, IReadOnlyList<ProfileResourceSet>> _widthCache = new();
@@ -30,10 +31,12 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
     /// <param name="rasterProvider">Поставщик растра инфлированной карты.</param>
     /// <param name="options">Параметры маршрутизации.</param>
     /// <param name="logger">Логгер.</param>
+    /// <param name="corridors">Каталог групп узких коридоров; необязателен.</param>
     public TrafficResourceBuilder(
         IMapRasterProvider rasterProvider,
         IOptions<RoutePlannerOptions> options,
-        ILogger<TrafficResourceBuilder> logger)
+        ILogger<TrafficResourceBuilder> logger,
+        INarrowCorridorCatalog? corridors = null)
     {
         ArgumentNullException.ThrowIfNull(rasterProvider);
         ArgumentNullException.ThrowIfNull(options);
@@ -42,6 +45,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         _rasterProvider = rasterProvider;
         _options = options;
         _logger = logger;
+        _corridors = corridors;
     }
 
     /// <summary>
@@ -82,6 +86,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
 
         var profiles = CreateProfiles(options);
         var sets = new List<ProfileResourceSet>(profiles.Count);
+        _corridors?.Clear(mapVersionId);
         foreach (var profile in profiles)
         {
             sets.Add(BuildProfileSet(graph, mapVersionId, options, profile, raster));
@@ -137,6 +142,7 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
 
         var profiles = CreateProfiles(options);
         var sets = new List<ProfileResourceSet>(profiles.Count);
+        _corridors?.Clear(mapVersionId);
         foreach (var profile in profiles)
         {
             ct.ThrowIfCancellationRequested();
@@ -384,6 +390,16 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
         var nodeResourceIds = resourceNodes
             .GroupBy(link => link.NodeId)
             .ToDictionary(group => group.Key, group => group.First().TrafficResourceId);
+
+        AddNarrowCorridorResources(
+            graph,
+            mapVersionId,
+            options,
+            profile,
+            edgeInfos,
+            resourceByEdge,
+            nodeResourceIds,
+            resources);
 
         var conflicts = BuildConflicts(passableInfos, edges, resourceByEdge, profile, nodeResourceIds);
 
@@ -800,6 +816,91 @@ public sealed class TrafficResourceBuilder : ITrafficResourceBuilder
             throw new InvalidOperationException(
                 "Узел попал более чем в два ресурса: "
                 + string.Join(", ", overloadedNodes.Select(id => id.ToString())) + ".");
+        }
+    }
+
+    private void AddNarrowCorridorResources(
+        WarehouseGraph graph,
+        Guid mapVersionId,
+        RoutePlannerOptions options,
+        AgvProfile profile,
+        List<EdgeInfo> edgeInfos,
+        Dictionary<Guid, Guid> resourceByEdge,
+        Dictionary<Guid, Guid> nodeResourceIds,
+        List<TrafficResource> resources)
+    {
+        var widths = edgeInfos
+            .Select(info => new EdgeWidth(
+                mapVersionId,
+                info.Edge.Id,
+                info.Width,
+                info.LengthMeters,
+                info.Points.Count,
+                info.WidthKnown ? WidthSource.Manual : WidthSource.Default,
+                null))
+            .ToList();
+
+        var groups = NarrowCorridorDetector.Detect(graph, widths, options);
+        if (groups.Count == 0)
+        {
+            return;
+        }
+
+        var edgeById = edgeInfos
+            .GroupBy(info => info.Edge.EdgeId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First().Edge, StringComparer.Ordinal);
+        var nodeById = graph.Nodes.Values
+            .GroupBy(node => node.NodeId, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+
+        foreach (var group in groups)
+        {
+            var members = new HashSet<Guid>();
+            foreach (var groupEdge in group.Edges)
+            {
+                if (edgeById.TryGetValue(groupEdge.EdgeId, out var edge)
+                    && resourceByEdge.TryGetValue(edge.Id, out var resourceId))
+                {
+                    members.Add(resourceId);
+                }
+            }
+
+            foreach (var nodeCode in group.NodeIds)
+            {
+                if (nodeById.TryGetValue(nodeCode, out var node)
+                    && nodeResourceIds.TryGetValue(node.Id, out var resourceId))
+                {
+                    members.Add(resourceId);
+                }
+            }
+
+            var composition = string.Join(
+                ",",
+                group.Edges.Select(edge => edge.EdgeId).OrderBy(id => id, StringComparer.Ordinal));
+            var key = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{profile.Name}:{group.Code}:{composition}");
+            var resourceIdCorridor = DeterministicId.FromString(mapVersionId, key);
+
+            resources.Add(new TrafficResource(
+                resourceIdCorridor,
+                mapVersionId,
+                group.Code,
+                profile.Name,
+                TrafficResourceType.NARROW_CORRIDOR,
+                Capacity: 1,
+                MinEntryInterval: 0,
+                MaxOccupancyTime: 0,
+                IsActive: true));
+
+            _corridors?.Register(
+                mapVersionId,
+                profile.Name,
+                group.Code,
+                resourceIdCorridor,
+                members,
+                group.NodeIds,
+                group.BoundaryNodeIds);
         }
     }
 

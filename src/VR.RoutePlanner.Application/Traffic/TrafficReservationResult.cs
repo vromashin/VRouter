@@ -26,6 +26,9 @@ public sealed record TrafficReservationResult(
     /// <summary>Код причины: очередь направленного ресурса не выдала разрешение проезда.</summary>
     public const string ReasonDirectionQueue = DirectionalQueueReasons.DirectionQueue;
 
+    /// <summary>Код причины: коридор держит другой робот или робот ждет в очереди коридора.</summary>
+    public const string ReasonCorridorQueue = DirectionalQueueReasons.CorridorQueue;
+
     /// <summary>Ресурсы свободны.</summary>
     /// <returns>Принятый итог.</returns>
     public static TrafficReservationResult Accept() => new(true);
@@ -56,4 +59,19 @@ public sealed record TrafficReservationResult(
     /// <returns>Отказ с кодом <see cref="ReasonDirectionQueue"/>.</returns>
     public static TrafficReservationResult DirectionQueue(Guid resourceId, string resourceCode, int position) =>
         new(false, ReasonDirectionQueue, null, resourceId, resourceCode, position);
+
+    /// <summary>
+    /// Коридор занят другим роботом либо робот ждет в очереди коридора.
+    /// </summary>
+    /// <param name="resourceId">Ресурс коридора <c>NARROW_CORRIDOR</c>.</param>
+    /// <param name="resourceCode">Код ресурса <c>CORRIDOR:...</c>.</param>
+    /// <param name="blockedBySerial">Владелец активного окна, если известен.</param>
+    /// <param name="position">Место в очереди коридора начиная с 1, если известно.</param>
+    /// <returns>Отказ с кодом <see cref="ReasonCorridorQueue"/>.</returns>
+    public static TrafficReservationResult CorridorQueue(
+        Guid resourceId,
+        string resourceCode,
+        string? blockedBySerial = null,
+        int? position = null) =>
+        new(false, ReasonCorridorQueue, blockedBySerial, resourceId, resourceCode, position);
 }

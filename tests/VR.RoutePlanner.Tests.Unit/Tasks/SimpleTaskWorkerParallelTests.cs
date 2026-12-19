@@ -32,12 +32,18 @@ public sealed class SimpleTaskWorkerParallelTests
         await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0, WorkerStand.DropNodeId), cts.Token);
 
         Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
-        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 2);
 
-        // Маршруты на маленьком стенде пересекаются: второй WMS-заказ ждет завершения первого.
-        Assert.Equal(1, stand.Queue.Count);
-        Assert.Single(stand.Orders.Snapshot());
-        Assert.Single(stand.Registry.Running());
+        Assert.Equal(0, stand.Queue.Count);
+        Assert.Equal(
+            [FirstSerial, SecondSerial],
+            stand.Orders.Snapshot()
+                .Select(order => order.AgvSerialNumber)
+                .OrderBy(serial => serial, StringComparer.Ordinal)
+                .ToList());
+        Assert.Equal(
+            ["T-1", "T-2"],
+            stand.Registry.Running().Select(run => run.TaskId).OrderBy(id => id, StringComparer.Ordinal).ToList());
 
         await StopAsync(stand, cts);
     }

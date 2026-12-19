@@ -136,6 +136,12 @@ public static class ServiceCollectionExtensions
         // а арбитраж направления и приоритет ожидания живут только в памяти Workers.
         services.TryAddSingleton<IDirectionalQueue, DirectionalQueue>();
 
+        // Этап 6.1: синтетические ресурсы узких коридоров. Каталог заполняет построитель ресурсов,
+        // читают движок резервов и координатор трафика.
+        services.TryAddSingleton<INarrowCorridorCatalog, NarrowCorridorCatalog>();
+        services.AddSingleton<IOptions<TrafficOptions>>(provider =>
+            Options.Create(provider.GetRequiredService<IOptions<RoutePlannerOptions>>().Value.Traffic));
+
         // Реестр ожиданий трафика: память процесса Workers. По нему детектор блокировок строит
         // граф «кто кого ждет» и находит взаимные ожидания живых роботов.
         services.TryAddSingleton<ITrafficWaitRegistry, TrafficWaitRegistry>();

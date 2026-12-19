@@ -20,4 +20,7 @@ public enum TrafficResourceType
 
     /// <summary>Независимый коридор, резервирование не требуется.</summary>
     INDEPENDENT,
+
+    /// <summary>Синтетический ресурс группы узкого коридора: захват на весь проезд.</summary>
+    NARROW_CORRIDOR,
 }

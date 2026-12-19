@@ -61,6 +61,12 @@ public sealed class RobotTaskQueue
     public const string CodeDirectionQueue = "DIRECTION_QUEUE";
 
     /// <summary>
+    /// Код возврата задачи в очередь: узкий коридор занят или робот ждет в очереди коридора
+    /// (<c>corridor-queue</c>), заказ не создан. Это ожидание, а не провал задачи, попытка не расходуется.
+    /// </summary>
+    public const string CodeCorridorQueue = "CORRIDOR_QUEUE";
+
+    /// <summary>
     /// Код возврата задачи в очередь: узел действия задачи занят другим активным заказом или
     /// уже выданной задачей, заказ не создан. Это ожидание, а не провал задачи.
     /// </summary>

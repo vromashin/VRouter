@@ -12,6 +12,11 @@ public static class DirectionalQueueReasons
     /// стоят роботы с большим приоритетом.
     /// </summary>
     public const string DirectionQueue = "direction-queue";
+
+    /// <summary>
+    /// Ресурс узкого коридора занят другим роботом либо робот ждет в очереди коридора.
+    /// </summary>
+    public const string CorridorQueue = "corridor-queue";
 }
 
 /// <summary>

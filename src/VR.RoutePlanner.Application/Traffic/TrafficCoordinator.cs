@@ -37,6 +37,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     private readonly ILogger<TrafficCoordinator> _logger;
     private readonly EvacuationCycleObserver? _evacuation;
     private readonly IRobotStateReader? _states;
+    private readonly INarrowCorridorCatalog? _corridors;
 
     /// <summary>
     /// Создает диспетчер трафика.
@@ -54,6 +55,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
     /// <param name="logger">Журнал.</param>
     /// <param name="evacuation">Граф ожиданий: ожидание направленной очереди и держатели.</param>
     /// <param name="states">Последние состояния роботов: положение держателей в диагностике.</param>
+    /// <param name="corridors">Каталог групп узких коридоров; необязателен.</param>
     public TrafficCoordinator(
         ITrafficResourceLookup lookup,
         IReservationEngine engine,
@@ -67,7 +69,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         TimeProvider time,
         ILogger<TrafficCoordinator> logger,
         EvacuationCycleObserver? evacuation = null,
-        IRobotStateReader? states = null)
+        IRobotStateReader? states = null,
+        INarrowCorridorCatalog? corridors = null)
     {
         ArgumentNullException.ThrowIfNull(lookup);
         ArgumentNullException.ThrowIfNull(engine);
@@ -94,6 +97,7 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         _logger = logger;
         _evacuation = evacuation;
         _states = states;
+        _corridors = corridors;
     }
 
     /// <inheritdoc />
@@ -184,6 +188,37 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             return directionRefusal;
         }
 
+        // Ресурсы узких коридоров проходят ту же очередь до резерва: один держатель,
+        // остальные ждут с кодом corridor-queue. Окно коридора движок добавит сам.
+        var corridorWindows = CorridorWindows(value.Map.MapVersionId, windows);
+        var corridorRefusal = AskCorridorQueue(
+            snapshot,
+            value.Map.MapVersionId,
+            corridorWindows,
+            now,
+            priority);
+        if (corridorRefusal is not null)
+        {
+            _waits.NoteBlocked(
+                snapshot.SerialNumber,
+                corridorRefusal.BlockedResourceId,
+                null,
+                now,
+                snapshot.LastNodeId);
+
+            await LogQueueDiagnosticsAsync(
+                snapshot,
+                corridorRefusal.BlockedResourceId,
+                corridorRefusal.BlockedResourceCode,
+                null,
+                corridorRefusal.QueuePosition ?? 0,
+                now,
+                ct).ConfigureAwait(false);
+
+            _metrics.Refused(corridorRefusal.ReasonCode);
+            return corridorRefusal;
+        }
+
         var request = new ReservationRequest(
             snapshot.SerialNumber,
             OrderId(snapshot),
@@ -226,7 +261,8 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         var result = await _engine.TryReserveAsync(request, ct).ConfigureAwait(false);
         if (!result.Accepted)
         {
-            var resourceCode = ResourceCode(value.Horizon, built.ResourceCodes, result.BlockedResourceId);
+            var resourceCode = CorridorCode(value.Map.MapVersionId, result.BlockedResourceId)
+                ?? ResourceCode(value.Horizon, built.ResourceCodes, result.BlockedResourceId);
             _logger.LogInformation(
                 "Робот {Serial}: заказ {Order} не выдан, трафик занят ресурсом {Resource} робота {Owner}",
                 snapshot.SerialNumber,
@@ -241,6 +277,16 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                 result.BlockedRobotId,
                 now,
                 snapshot.LastNodeId);
+
+            if (string.Equals(result.Reason, ReservationResult.ReasonCorridorQueue, StringComparison.Ordinal))
+            {
+                _metrics.Refused(TrafficReservationResult.ReasonCorridorQueue);
+                return TrafficReservationResult.CorridorQueue(
+                    result.BlockedResourceId ?? Guid.Empty,
+                    resourceCode,
+                    result.BlockedRobotId);
+            }
+
             _metrics.Refused(TrafficReservationResult.ReasonBlocked);
 
             return TrafficReservationResult.Blocked(
@@ -266,6 +312,11 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
                         : null,
                 EvacuationEdgeKind.DirectionalQueue,
                 now);
+        }
+
+        foreach (var window in corridorWindows)
+        {
+            _queue.Confirm(snapshot.SerialNumber, window.ResourceId, now);
         }
 
         return MissingEdges(snapshot, value.Horizon) ?? TrafficReservationResult.Accept();
@@ -653,6 +704,96 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
 
         return null;
     }
+
+    /// <summary>
+    /// Окна синтетических ресурсов узких коридоров, которые нужно провести через очередь
+    /// до резерва. Строятся по тем же правилам, что и окна в движке резервов.
+    /// </summary>
+    private IReadOnlyList<ReservationWindow> CorridorWindows(
+        Guid mapVersionId,
+        IReadOnlyList<ReservationWindow> windows)
+    {
+        if (_corridors is null || windows.Count == 0)
+        {
+            return [];
+        }
+
+        var existing = windows.Select(window => window.ResourceId).ToHashSet();
+        var expanded = NarrowCorridorWindows.Expand(
+            mapVersionId,
+            windows,
+            _corridors,
+            _options.Value.Traffic.CorridorMarginSeconds);
+
+        return expanded
+            .Where(window => window.Kind == TrafficResourceKind.NARROW_CORRIDOR
+                && !existing.Contains(window.ResourceId))
+            .ToList();
+    }
+
+    /// <summary>
+    /// Спрашивает у очереди разрешение на ресурсы узких коридоров. Один держатель,
+    /// остальные получают отказ <c>corridor-queue</c> с местом в очереди.
+    /// </summary>
+    private TrafficReservationResult? AskCorridorQueue(
+        RobotSnapshot snapshot,
+        Guid mapVersionId,
+        IReadOnlyList<ReservationWindow> corridorWindows,
+        DateTimeOffset now,
+        TrafficTaskPriority? priority)
+    {
+        if (corridorWindows.Count == 0)
+        {
+            return null;
+        }
+
+        var source = priority?.Source ?? SourceOf(OrderId(snapshot));
+
+        foreach (var window in corridorWindows)
+        {
+            var decision = _queue.Acquire(
+                new DirectionalQueueRequest(
+                    window.ResourceId,
+                    snapshot.SerialNumber,
+                    ReservationDirections.AlongAxis,
+                    source,
+                    priority?.BusinessPriority ?? 0,
+                    priority?.IsHighestPriority ?? false,
+                    priority?.CreatedAt,
+                    priority?.TaskKey),
+                now);
+
+            if (decision.Granted)
+            {
+                continue;
+            }
+
+            var code = CorridorCode(mapVersionId, window.ResourceId)
+                ?? window.ResourceId.ToString("D");
+
+            _logger.LogInformation(
+                "Робот {Serial}: разрешение по ресурсу коридора {Resource} не выдано, "
+                + "позиция в очереди {Position}, источник {Source}, высший приоритет {Highest}",
+                snapshot.SerialNumber,
+                code,
+                decision.Position,
+                source,
+                priority?.IsHighestPriority ?? false);
+
+            return TrafficReservationResult.CorridorQueue(
+                window.ResourceId,
+                code,
+                position: decision.Position);
+        }
+
+        return null;
+    }
+
+    private string? CorridorCode(Guid mapVersionId, Guid? resourceId) =>
+        resourceId is { } id
+            && _corridors?.FindByResource(mapVersionId, id) is { } group
+                ? group.Code
+                : null;
 
     /// <summary>
     /// Диагностика долгого ожидания направленного ресурса (например <c>C1-7</c>): заказ,

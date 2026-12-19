@@ -81,6 +81,12 @@ public sealed class TrafficOptions
     public int MaxBufferedEdges { get; set; } = 3;
 
     /// <summary>
+    /// Запас окна синтетического ресурса узкого коридора до входа в группу и после выхода,
+    /// секунды. Не меньше нуля.
+    /// </summary>
+    public double CorridorMarginSeconds { get; set; } = 15;
+
+    /// <summary>
     /// Проверяет параметры. Вызывается при старте сервиса и при загрузке карты.
     /// </summary>
     /// <returns>Текст ошибки либо <c>null</c>, если параметры корректны.</returns>
@@ -150,6 +156,11 @@ public sealed class TrafficOptions
         if (MaxBufferedEdges < 1 || MaxBufferedEdges > 32)
         {
             return $"Routing:Traffic:MaxBufferedEdges должен быть в диапазоне 1..32, получено {MaxBufferedEdges}.";
+        }
+
+        if (double.IsNaN(CorridorMarginSeconds) || double.IsInfinity(CorridorMarginSeconds) || CorridorMarginSeconds < 0)
+        {
+            return $"Routing:Traffic:CorridorMarginSeconds должен быть конечным неотрицательным числом, получено {CorridorMarginSeconds}.";
         }
 
         foreach (var (name, value) in new[] { ("Alpha", Alpha), ("Beta", Beta), ("Gamma", Gamma) })

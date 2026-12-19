@@ -54,6 +54,7 @@ public sealed class EvacuationOrderGateway : IEvacuationOrderGateway
             {
                 TrafficReservationResult.ReasonBlocked => EvacuationReasonCodes.ReservationBlocked,
                 TrafficReservationResult.ReasonDirectionQueue => EvacuationReasonCodes.ReservationBlocked,
+                TrafficReservationResult.ReasonCorridorQueue => EvacuationReasonCodes.CorridorQueue,
                 RobotOrderService.ReasonRobotQuarantined => EvacuationReasonCodes.RobotQuarantined,
                 _ => EvacuationReasonCodes.OrderRejected,
             };

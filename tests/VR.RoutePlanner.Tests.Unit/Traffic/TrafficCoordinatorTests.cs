@@ -984,6 +984,40 @@ public sealed class TrafficCoordinatorTests
         Assert.Empty(followerEngine.Requests);
     }
 
+    [Fact]
+    public async Task CorridorQueueRefusal_ReturnsReasonCorridorQueueWithoutEngineRequest()
+    {
+        var map = BufferMap(5);
+        var catalog = new NarrowCorridorCatalog();
+        var corridor = Guid.NewGuid();
+        catalog.Register(
+            TrafficFixtures.MapVersionId,
+            TrafficFixtures.Profile,
+            "CORRIDOR:wa0",
+            corridor,
+            [EdgeResource(0), EdgeResource(1), NodeResource(0), NodeResource(1)]);
+        var (coordinator, engine, _) = Create(map, corridors: catalog);
+
+        var first = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98001", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+        Assert.True(first.Accepted);
+        Assert.Single(engine.Requests);
+
+        var second = await coordinator.TryReserveForOrderAsync(
+            TrafficFixtures.Snapshot("98002", lastNodeSequenceId: 0),
+            TrafficFixtures.Plan(6),
+            CancellationToken.None);
+
+        Assert.False(second.Accepted);
+        Assert.Equal(TrafficReservationResult.ReasonCorridorQueue, second.ReasonCode);
+        Assert.Equal(corridor, second.BlockedResourceId);
+        Assert.Equal("CORRIDOR:wa0", second.BlockedResourceCode);
+        Assert.Equal(1, second.QueuePosition);
+        Assert.Single(engine.Requests);
+    }
+
     private static Guid EdgeResource(int index) =>
         Guid.Parse($"40000000-0000-0000-0000-{(index + 1):D12}");
 
@@ -1140,7 +1174,8 @@ public sealed class TrafficCoordinatorTests
             ILogger<TrafficCoordinator>? logger = null,
             TrafficWaitRegistry? waits = null,
             RoutePlannerOptions? options = null,
-            DirectionalQueue? queue = null)
+            DirectionalQueue? queue = null,
+            INarrowCorridorCatalog? corridors = null)
     {
         var routingOptions = new FixedOptions<RoutePlannerOptions>(options ?? TrafficFixtures.Options());
         var engine = new FakeReservationEngine();
@@ -1156,7 +1191,8 @@ public sealed class TrafficCoordinatorTests
             new FixedOptions<SegmentOptions>(segments ?? new SegmentOptions()),
             cache ?? new SegmentTimelineCache(),
             time,
-            logger ?? NullLogger<TrafficCoordinator>.Instance);
+            logger ?? NullLogger<TrafficCoordinator>.Instance,
+            corridors: corridors);
 
         return (coordinator, engine, time);
     }

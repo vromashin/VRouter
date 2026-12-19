@@ -68,6 +68,9 @@ public static class EvacuationReasonCodes
     /// <summary>Резерв маршрута или цели отвергнут правилами трафика.</summary>
     public const string ReservationBlocked = "RESERVATION_BLOCKED";
 
+    /// <summary>Узкий коридор занят или робот ждет в очереди коридора: пауза без расхода попыток.</summary>
+    public const string CorridorQueue = "CORRIDOR_QUEUE";
+
     /// <summary>Заказ-эвакуация не опубликован.</summary>
     public const string OrderRejected = "ORDER_REJECTED";
 

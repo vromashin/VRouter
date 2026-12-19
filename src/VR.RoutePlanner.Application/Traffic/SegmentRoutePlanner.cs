@@ -166,6 +166,7 @@ public sealed class SegmentRoutePlanner
     private readonly ResourceWindowPlanner _windows;
     private readonly IReservationEngine _engine;
     private readonly SegmentOptions _segments;
+    private readonly INarrowCorridorCatalog? _corridors;
     private readonly ILogger<SegmentRoutePlanner>? _logger;
 
     /// <summary>
@@ -175,12 +176,14 @@ public sealed class SegmentRoutePlanner
     /// <param name="windows">Проверка окон против активных резервов.</param>
     /// <param name="engine">Чтение активных резервов.</param>
     /// <param name="segments">Параметры <c>Routing:Segments</c>.</param>
+    /// <param name="corridors">Каталог групп узких коридоров; необязателен в тестах без коридоров.</param>
     /// <param name="logger">Журнал; необязателен, чтобы планировщик собирался в тестах без логгера.</param>
     public SegmentRoutePlanner(
         RouteTimelineCalculator timelines,
         ResourceWindowPlanner windows,
         IReservationEngine engine,
         IOptions<SegmentOptions> segments,
+        INarrowCorridorCatalog? corridors = null,
         ILogger<SegmentRoutePlanner>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(timelines);
@@ -192,6 +195,7 @@ public sealed class SegmentRoutePlanner
         _windows = windows;
         _engine = engine;
         _segments = segments.Value;
+        _corridors = corridors;
         _logger = logger;
     }
 
@@ -244,6 +248,13 @@ public sealed class SegmentRoutePlanner
 
             var active = await LoadActiveAsync(request, timeline, ct).ConfigureAwait(false);
             var conflict = FindConflict(timeline, active);
+            if (conflict is { Outcome: ResourceWindowOutcome.Wait })
+            {
+                // Точка ожидания внутри узкого коридора запрещена: робот ждет снаружи,
+                // у границы либо в ближайшей безопасной точке вне группы.
+                conflict = RestrictWaitPoint(conflict, legs, request.MapVersionId);
+            }
+
             if (conflict is not null)
             {
                 lastConflict = conflict;
@@ -511,10 +522,198 @@ public sealed class SegmentRoutePlanner
         }
 
         var arrivals = _timelines.NodeArrivals(legs, request.Start, request.HasLoad);
+        var cuts = CorridorCuts(legs, request.MapVersionId);
         return RouteSegmentSplitter.Split(
             legs,
             arrivals,
             _segments.HorizonSeconds,
-            _segments.MaxSegmentsPerOrder);
+            _segments.MaxSegmentsPerOrder,
+            cuts.Required,
+            cuts.Prohibited);
     }
+
+    /// <summary>
+    /// Границы участков по группам узких коридоров: обязательные вход и выход на граничных
+    /// узлах группы и запрет границ на внутренних узлах. Маршрут, начинающийся или
+    /// заканчивающийся внутри группы, границы внутри не получает: первый участок ведет
+    /// до выхода, последний заканчивается целью.
+    /// </summary>
+    private (HashSet<int> Required, HashSet<int> Prohibited) CorridorCuts(
+        IReadOnlyList<RouteTimeLeg> legs,
+        Guid mapVersionId)
+    {
+        var required = new HashSet<int>();
+        var prohibited = new HashSet<int>();
+        if (_corridors is null || legs.Count == 0)
+        {
+            return (required, prohibited);
+        }
+
+        // Все внутренние узлы группы на маршруте: на них нельзя ни ждать, ни резать участок.
+        for (var index = 0; index <= legs.Count; index++)
+        {
+            var node = index < legs.Count ? legs[index].FromNode : legs[^1].ToNode;
+            var group = FindNodeGroup(mapVersionId, node);
+            if (group is not null && !IsBoundary(group, node.NodeCode))
+            {
+                prohibited.Add(index);
+            }
+        }
+
+        // Проезд через группу — непрерывная серия ребер одного ресурса коридора. Границы
+        // ставятся на узле входа (до первого ребра группы) и на узле выхода (после последнего).
+        var position = 0;
+        while (position < legs.Count)
+        {
+            var group = FindEdgeGroup(mapVersionId, legs[position]);
+            if (group is null)
+            {
+                position++;
+                continue;
+            }
+
+            var runStart = position;
+            var runEnd = position;
+            while (runEnd + 1 < legs.Count)
+            {
+                var next = FindEdgeGroup(mapVersionId, legs[runEnd + 1]);
+                if (next is null || next.ResourceId != group.ResourceId)
+                {
+                    break;
+                }
+
+                runEnd++;
+            }
+
+            if (runStart > 0 && IsBoundary(group, legs[runStart].FromNode.NodeCode))
+            {
+                required.Add(runStart);
+            }
+
+            var exitIndex = runEnd + 1;
+            if (exitIndex < legs.Count && IsBoundary(group, legs[runEnd].ToNode.NodeCode))
+            {
+                required.Add(exitIndex);
+            }
+
+            position = runEnd + 1;
+        }
+
+        return (required, prohibited);
+    }
+
+    /// <summary>
+    /// Переносит ожидание с внутреннего узла коридора наружу: в ближайшую безопасную точку
+    /// вне группы, а если ее нет — на границу группы. Если ждать негде, ожидание отменяется.
+    /// </summary>
+    private ResourceWindowDecision RestrictWaitPoint(
+        ResourceWindowDecision conflict,
+        IReadOnlyList<RouteTimeLeg> legs,
+        Guid mapVersionId)
+    {
+        if (_corridors is null || string.IsNullOrWhiteSpace(conflict.WaitAtNodeCode))
+        {
+            return conflict;
+        }
+
+        var waitCode = conflict.WaitAtNodeCode;
+        var waitIndex = -1;
+        RouteTimeNode? waitNode = null;
+        for (var index = 0; index < legs.Count; index++)
+        {
+            if (string.Equals(legs[index].FromNode.NodeCode, waitCode, StringComparison.Ordinal))
+            {
+                waitIndex = index;
+                waitNode = legs[index].FromNode;
+                break;
+            }
+        }
+
+        var group = _corridors.FindByNodeCode(mapVersionId, waitCode);
+        if (group is null && waitNode is not null)
+        {
+            group = FindNodeGroup(mapVersionId, waitNode);
+        }
+
+        // Граница группы — допустимая точка ожидания; запрещен только внутренний узел.
+        if (group is null || IsBoundary(group, waitCode))
+        {
+            return conflict;
+        }
+
+        string? boundaryFallback = null;
+        for (var index = waitIndex - 1; index >= 0; index--)
+        {
+            var candidate = legs[index].FromNode;
+            if (!SafeWaitPoint.IsSafe(candidate.NodeType))
+            {
+                continue;
+            }
+
+            var candidateGroup = FindNodeGroup(mapVersionId, candidate);
+            if (candidateGroup is null)
+            {
+                return ResourceWindowDecision.WaitAt(
+                    conflict.Resource,
+                    conflict.Wait,
+                    candidate.NodeCode,
+                    conflict.BlockedByRobotId);
+            }
+
+            if (boundaryFallback is null && IsBoundary(candidateGroup, candidate.NodeCode))
+            {
+                boundaryFallback = candidate.NodeCode;
+            }
+        }
+
+        for (var index = waitIndex + 1; index < legs.Count; index++)
+        {
+            var candidate = legs[index].FromNode;
+            if (!SafeWaitPoint.IsSafe(candidate.NodeType))
+            {
+                continue;
+            }
+
+            var candidateGroup = FindNodeGroup(mapVersionId, candidate);
+            if (candidateGroup is null)
+            {
+                return ResourceWindowDecision.WaitAt(
+                    conflict.Resource,
+                    conflict.Wait,
+                    candidate.NodeCode,
+                    conflict.BlockedByRobotId);
+            }
+
+            if (boundaryFallback is null && IsBoundary(candidateGroup, candidate.NodeCode))
+            {
+                boundaryFallback = candidate.NodeCode;
+            }
+        }
+
+        if (boundaryFallback is not null)
+        {
+            return ResourceWindowDecision.WaitAt(
+                conflict.Resource,
+                conflict.Wait,
+                boundaryFallback,
+                conflict.BlockedByRobotId);
+        }
+
+        // Вне коридора и на его границе ждать негде: ожидание в группе недопустимо.
+        return ResourceWindowDecision.Blocked(conflict.Resource, conflict.BlockedByRobotId);
+    }
+
+    private NarrowCorridorResource? FindNodeGroup(Guid mapVersionId, RouteTimeNode node) =>
+        _corridors?.FindByNodeCode(mapVersionId, node.NodeCode)
+        ?? (_corridors is not null && node.ResourceId != Guid.Empty
+            ? _corridors.FindByMember(mapVersionId, node.ResourceId)
+            : null);
+
+    private NarrowCorridorResource? FindEdgeGroup(Guid mapVersionId, RouteTimeLeg leg) =>
+        _corridors is not null && leg.EdgeResourceId != Guid.Empty
+            ? _corridors.FindByMember(mapVersionId, leg.EdgeResourceId)
+            : null;
+
+    private static bool IsBoundary(NarrowCorridorResource group, string nodeCode) =>
+        group.BoundaryNodeCodes.Contains(nodeCode);
 }

@@ -1,0 +1,22 @@
+            OrderId             | AgvSerialNumber |  Status   | TargetNodeId | FailureReason |    cr    |    dn    
+--------------------------------+-----------------+-----------+--------------+---------------+----------+----------
+ TSK:GYBFPDVZCCP4S8Q7AFKCMYBJER | 98001           | Completed | wo-2-7       |               | 21:08:09 | 21:10:18
+ TSK:3YA0S5Z6HNN4V7P2JPKG2S7CV0 | 98003           | Completed | wo-1-6       |               | 21:10:20 | 21:12:29
+ TSK:Y6G5RSJRHA0436TV83QVJGW2HM | 98003           | Completed | wo-1-6       |               | 21:13:36 | 21:15:45
+(3 rows)
+
+ active_orders 
+---------------
+             0
+(1 row)
+
+ active_reservations 
+---------------------
+                   3
+(1 row)
+
+ evacuation_incidents 
+----------------------
+                    0
+(1 row)
+

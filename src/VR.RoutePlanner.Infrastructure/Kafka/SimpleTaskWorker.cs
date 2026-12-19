@@ -1698,6 +1698,15 @@ public sealed class SimpleTaskWorker : BackgroundService
             return;
         }
         catch (OrderRejectedException exception) when (
+            string.Equals(exception.Reason, TrafficReservationResult.ReasonCorridorQueue, StringComparison.Ordinal))
+        {
+            // Очередь узкого коридора этапа 6.1 не выдала разрешение проезда: заказ не создан,
+            // Failed не публикуется. Задача возвращается в очередь с причиной CORRIDOR_QUEUE
+            // и короткой паузой, попытка не расходуется: повтор идет, как только коридор освободится.
+            RequeueCorridorQueue(task, serialNumber, enqueuedAt, exception);
+            return;
+        }
+        catch (OrderRejectedException exception) when (
             string.Equals(exception.Reason, TrafficReservationResult.ReasonBlocked, StringComparison.Ordinal))
         {
             // Конфликт резерва (этап 3): заказ этому роботу не выдан, следующий кандидат
@@ -1960,9 +1969,13 @@ public sealed class SimpleTaskWorker : BackgroundService
             return false;
         }
 
-        var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
+        var attempts = failureReason is not null
+            && string.Equals(failureReason, RobotTaskQueue.CodeCorridorQueue, StringComparison.Ordinal)
+                ? _taskAttempts.GetValueOrDefault(task.TaskId)
+                : _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
         var delay = failureReason is null or "ORDER_NOT_SAVED" or RobotTaskQueue.CodeCapacityBlocked
             or RobotTaskQueue.CodeDirectionQueue
+            or RobotTaskQueue.CodeCorridorQueue
             ? TrafficRetryDelay
             : AcceptanceRetryDelay(attempts);
         _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
@@ -2266,6 +2279,37 @@ public sealed class SimpleTaskWorker : BackgroundService
             delay.TotalSeconds,
             requeued.Queued,
             reason);
+    }
+
+    /// <summary>
+    /// Возвращает задачу в очередь по причине <c>corridor-queue</c>: узкий коридор занят
+    /// или робот ждет в очереди коридора. Короткая пауза, счетчик попыток не растет,
+    /// Failed не публикуется, в журнал пишутся ресурс и позиция очереди.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="enqueuedAt">Время постановки задачи в очередь.</param>
+    /// <param name="exception">Отказ трафика с ресурсом и позицией очереди.</param>
+    private void RequeueCorridorQueue(
+        WmsTask task,
+        string serialNumber,
+        DateTimeOffset? enqueuedAt,
+        OrderRejectedException exception)
+    {
+        var delay = TrafficRetryDelay;
+        _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
+        var requeued = Requeue(task, enqueuedAt, RobotTaskQueue.CodeCorridorQueue);
+
+        logger.LogWarning(
+            "Задача {TaskId}: робот {Serial} ждет освобождения узкого коридора, ресурс {Resource}, "
+            + "позиция в очереди {Position}, пауза {Delay:F0} с, задача возвращена в очередь ({Queued}), причина {Reason}",
+            task.TaskId,
+            serialNumber,
+            exception.BlockedResourceCode,
+            exception.QueuePosition,
+            delay.TotalSeconds,
+            requeued.Queued,
+            RobotTaskQueue.CodeCorridorQueue);
     }
 
     /// <summary>

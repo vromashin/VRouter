@@ -405,6 +405,13 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
     public Dictionary<string, (Guid ResourceId, string ResourceCode, int Position)> DirectionQueue { get; } =
         new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Роботы, которым очередь узкого коридора не выдает разрешение (этап 6.1, шаг 3):
+    /// серийный номер → ресурс, код ресурса, владелец и место в очереди.
+    /// </summary>
+    public Dictionary<string, (Guid ResourceId, string ResourceCode, string? Owner, int? Position)> CorridorQueue { get; } =
+        new(StringComparer.Ordinal);
+
     /// <summary>Приоритеты задач, переданные при выдаче заказа (этап 6, шаг 4).</summary>
     public List<Application.Traffic.TrafficTaskPriority?> Priorities { get; } = [];
 
@@ -426,6 +433,15 @@ internal sealed class FakeTrafficCoordinator : Application.Traffic.ITrafficCoord
                 waiting.ResourceId,
                 waiting.ResourceCode,
                 waiting.Position));
+        }
+
+        if (CorridorQueue.TryGetValue(snapshot.SerialNumber, out var corridor))
+        {
+            return Task.FromResult(Application.Traffic.TrafficReservationResult.CorridorQueue(
+                corridor.ResourceId,
+                corridor.ResourceCode,
+                corridor.Owner,
+                corridor.Position));
         }
 
         if (Blocked.TryGetValue(snapshot.SerialNumber, out var blocked))

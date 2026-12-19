@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
 using VR.RoutePlanner.Application.Traffic;
+using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 
@@ -20,6 +21,8 @@ public sealed class ReservationEngine : IReservationEngine
     private readonly IOptions<ReservationOptions> _options;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<ReservationEngine> _logger;
+    private readonly TrafficOptions _traffic;
+    private readonly INarrowCorridorCatalog? _corridors;
 
     /// <summary>Время последнего предупреждения о ребре без позиции в плане: ключ «заказ:ресурс».</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _unknownEdgeWarnings = new(StringComparer.Ordinal);
@@ -34,11 +37,15 @@ public sealed class ReservationEngine : IReservationEngine
     /// <param name="options">Параметры <c>Routing:Reservation</c>.</param>
     /// <param name="timeProvider">Источник времени.</param>
     /// <param name="logger">Логгер.</param>
+    /// <param name="traffic">Параметры <c>Routing:Traffic</c>; необязателен для тестов.</param>
+    /// <param name="corridors">Каталог групп узких коридоров; необязателен для тестов.</param>
     public ReservationEngine(
         IDbContextFactory<RoutePlannerDbContext> contextFactory,
         IOptions<ReservationOptions> options,
         TimeProvider timeProvider,
-        ILogger<ReservationEngine> logger)
+        ILogger<ReservationEngine> logger,
+        IOptions<TrafficOptions>? traffic = null,
+        INarrowCorridorCatalog? corridors = null)
     {
         ArgumentNullException.ThrowIfNull(contextFactory);
         ArgumentNullException.ThrowIfNull(options);
@@ -49,6 +56,8 @@ public sealed class ReservationEngine : IReservationEngine
         _options = options;
         _timeProvider = timeProvider;
         _logger = logger;
+        _traffic = traffic?.Value ?? new TrafficOptions();
+        _corridors = corridors;
     }
 
     /// <inheritdoc />
@@ -63,8 +72,18 @@ public sealed class ReservationEngine : IReservationEngine
             return ReservationResult.Reserved();
         }
 
+        // Окно синтетического ресурса узкого коридора добавляется в ту же транзакцию,
+        // что и окна ребер/узлов группы. Стоянка HOLD коридор не захватывает.
+        var expanded = request.OrderId.StartsWith(TrafficHold.OrderIdPrefix, StringComparison.Ordinal)
+            ? request.Windows
+            : NarrowCorridorWindows.Expand(
+                request.MapVersionId,
+                request.Windows,
+                _corridors,
+                _traffic.CorridorMarginSeconds);
+
         // Порядок вставки один для всех процессов: ресурсы по возрастанию идентификатора.
-        var windows = ReservationWindows.Sort(request.Windows);
+        var windows = ReservationWindows.Sort(expanded);
         var options = _options.Value;
         var attempts = options.DeadlockRetryCount > 0 ? options.DeadlockRetryCount : 1;
 
@@ -137,21 +156,22 @@ public sealed class ReservationEngine : IReservationEngine
             // (ресурс + время) увидит свой же резерв HOLD и откажет роботу в его же узле.
             await ReleaseHoldsAsync(context, request.RobotId, now, ct).ConfigureAwait(false);
 
-            var owner = await FindRuleConflictAsync(context, request, guarded, ct).ConfigureAwait(false);
-            if (owner is not null)
+            var conflict = await FindRuleConflictAsync(context, request, guarded, ct).ConfigureAwait(false);
+            if (conflict is not null)
             {
                 context.ChangeTracker.Clear();
                 await RollbackQuietlyAsync(transaction, ct).ConfigureAwait(false);
-                LogBlocked(request, owner);
+                LogBlocked(request, conflict.Owner);
 
                 return new ReservationAttempt(
                     ReservationAttemptKind.Blocked,
                     ReservationResult.Blocked(
-                        owner.ResourceId,
-                        owner.RobotId,
-                        owner.OrderId,
-                        owner.StartTime,
-                        owner.EndTime));
+                        conflict.Owner.ResourceId,
+                        conflict.Owner.RobotId,
+                        conflict.Owner.OrderId,
+                        conflict.Owner.StartTime,
+                        conflict.Owner.EndTime,
+                        conflict.IsCorridor ? ReservationResult.ReasonCorridorQueue : null));
             }
         }
 
@@ -354,7 +374,7 @@ public sealed class ReservationEngine : IReservationEngine
     /// Активный резерв, мешающий хотя бы одному окну по правилам вида ресурса:
     /// встречное направление, занятая вместимость или занятый конфликтующий ресурс.
     /// </summary>
-    private async Task<ReservationRecord?> FindRuleConflictAsync(
+    private async Task<RuleConflict?> FindRuleConflictAsync(
         RoutePlannerDbContext context,
         ReservationRequest request,
         IReadOnlyList<ReservationWindow> windows,
@@ -397,17 +417,43 @@ public sealed class ReservationEngine : IReservationEngine
             active.Count,
             active.Count(row => !string.Equals(row.RobotId, request.RobotId, StringComparison.Ordinal)));
 
-        foreach (var window in windows)
+        // Окна коридора проверяются первыми: отказ должен вернуть владельца активного окна
+        // ресурса коридора и причину corridor-queue, даже если раньше в списке стоит ребро.
+        foreach (var window in windows.OrderBy(item => item.Kind == TrafficResourceKind.NARROW_CORRIDOR ? 0 : 1))
         {
             var owner = ReservationRules.Evaluate(window, active, conflicts, request.RobotId, request.OrderId);
             if (owner is not null)
             {
-                return owner;
+                return new RuleConflict(owner, IsCorridorConflict(request, window, windows));
             }
         }
 
         return null;
     }
+
+    private bool IsCorridorConflict(
+        ReservationRequest request,
+        ReservationWindow window,
+        IReadOnlyList<ReservationWindow> windows)
+    {
+        if (window.Kind == TrafficResourceKind.NARROW_CORRIDOR)
+        {
+            return true;
+        }
+
+        if (_corridors is null)
+        {
+            return false;
+        }
+
+        var group = _corridors.FindByMember(request.MapVersionId, window.ResourceId);
+        return group is not null
+            && windows.Any(item =>
+                item.Kind == TrafficResourceKind.NARROW_CORRIDOR
+                && item.ResourceId == group.ResourceId);
+    }
+
+    private sealed record RuleConflict(ReservationRecord Owner, bool IsCorridor);
 
     /// <summary>
     /// Итог отказа после исчерпания повторов: ресурс и владелец, как при нарушении ограничения.
@@ -732,7 +778,33 @@ public sealed class ReservationEngine : IReservationEngine
                 || (row.Status == (short)ReservationStatus.Occupied && row.UpdatedAt <= occupiedLimit))
             .ToList();
 
-        if (expired.Count == 0)
+        // Окно ресурса коридора не истекает по времени: его снимает прогресс, отмена или
+        // освобождение при терминальном статусе заказа. Заказ без строки в vrt_RobotOrder
+        // считается мертвым, чтобы рестарт не оставил коридор занятым навсегда.
+        var corridorRows = active
+            .Where(row => row.Kind == (short)TrafficResourceKind.NARROW_CORRIDOR)
+            .ToList();
+        var deadCorridor = new List<ReservationRecord>();
+        if (corridorRows.Count > 0)
+        {
+            var orderIds = corridorRows.Select(row => row.OrderId).Distinct(StringComparer.Ordinal).ToList();
+            var orders = await context.RobotOrders
+                .AsNoTracking()
+                .Where(order => orderIds.Contains(order.OrderId))
+                .Select(order => new { order.OrderId, order.Status })
+                .ToListAsync(ct)
+                .ConfigureAwait(false);
+            var statusByOrder = orders
+                .GroupBy(order => order.OrderId, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().Status, StringComparer.Ordinal);
+
+            deadCorridor = corridorRows
+                .Where(row => !statusByOrder.TryGetValue(row.OrderId, out var status)
+                    || !RobotOrderStatuses.IsActive(status))
+                .ToList();
+        }
+
+        if (expired.Count == 0 && deadCorridor.Count == 0)
         {
             return 0;
         }
@@ -758,10 +830,27 @@ public sealed class ReservationEngine : IReservationEngine
                 updatedAt);
         }
 
+        foreach (var record in deadCorridor)
+        {
+            var from = record.Status;
+
+            record.Status = (short)ReservationStatus.Released;
+            record.UpdatedAt = now;
+            AppendHistory(context, record, from, record.Status, "заказ не активен, резерв коридора освобождён", now);
+
+            _logger.LogWarning(
+                "Резерв {ReservationId} робота {RobotId} на ресурсе коридора {ResourceId} освобожден: "
+                + "заказ {OrderId} завершен или не найден.",
+                record.Id,
+                record.RobotId,
+                record.ResourceId,
+                record.OrderId);
+        }
+
         await context.SaveChangesAsync(ct).ConfigureAwait(false);
         await transaction.CommitAsync(ct).ConfigureAwait(false);
 
-        return expired.Count;
+        return expired.Count + deadCorridor.Count;
     }
 
     /// <summary>
@@ -964,7 +1053,24 @@ public sealed class ReservationEngine : IReservationEngine
         var edgeRecords = active.Where(record => !nodePositions.ContainsKey((record.OrderId, record.ResourceId))).ToList();
         if (edgeRecords.Count > 0)
         {
-            var edgeResourceIds = edgeRecords.Select(record => record.ResourceId).Distinct().ToList();
+            // Ресурс коридора не имеет собственных связей с ребрами: его позиция считается
+            // по ребрам группы. Освобождение идет после выхода из группы (максимальный номер ребра).
+            var corridorMembers = new Dictionary<Guid, IReadOnlySet<Guid>>();
+            foreach (var record in edgeRecords.Where(record =>
+                record.Kind == (short)TrafficResourceKind.NARROW_CORRIDOR))
+            {
+                var group = _corridors?.FindByResource(record.MapVersionId, record.ResourceId);
+                if (group is not null)
+                {
+                    corridorMembers[record.Id] = group.MemberResourceIds;
+                }
+            }
+
+            var edgeResourceIds = edgeRecords
+                .Select(record => record.ResourceId)
+                .Concat(corridorMembers.Values.SelectMany(members => members))
+                .Distinct()
+                .ToList();
             var edgeLinksForActive = await context.TrafficResourceEdges
                 .AsNoTracking()
                 .Where(link => edgeResourceIds.Contains(link.TrafficResourceId))
@@ -984,14 +1090,23 @@ public sealed class ReservationEngine : IReservationEngine
             var planEdgeSequences = orderPlans.ToDictionary(order => order.OrderId, order => ParsePlanEdgeSequences(order.PlanJson));
             foreach (var record in edgeRecords)
             {
-                var matchingIds = edgeLinksForActive.Where(link => link.TrafficResourceId == record.ResourceId)
-                    .Select(link => link.EdgeId).Where(graphEdgeIds.ContainsKey).ToList();
+                var isCorridor = corridorMembers.TryGetValue(record.Id, out var members);
+                var matchingIds = edgeLinksForActive
+                    .Where(link => isCorridor
+                        ? members!.Contains(link.TrafficResourceId)
+                        : link.TrafficResourceId == record.ResourceId)
+                    .Select(link => link.EdgeId)
+                    .Where(graphEdgeIds.ContainsKey)
+                    .ToList();
                 int? sequence = null;
                 if (planEdgeSequences.TryGetValue(record.OrderId, out var planSequences))
                 {
                     var sequences = matchingIds.Where(id => planSequences.ContainsKey(graphEdgeIds[id]))
                         .Select(id => planSequences[graphEdgeIds[id]]).ToList();
-                    if (sequences.Count > 0) sequence = sequences.Min();
+                    if (sequences.Count > 0)
+                    {
+                        sequence = isCorridor ? sequences.Max() : sequences.Min();
+                    }
                 }
 
                 if (!sequence.HasValue)

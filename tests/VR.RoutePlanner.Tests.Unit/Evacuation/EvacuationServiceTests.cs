@@ -78,6 +78,34 @@ public sealed class EvacuationServiceTests
     }
 
     [Fact]
+    public async Task Tick_CorridorQueue_PausesWithoutAttemptSpendOrEscalation()
+    {
+        using var fixture = Fixture.Create();
+        fixture.Gateway.Result = EvacuationOrderOutcome.Failed(
+            EvacuationReasonCodes.CorridorQueue,
+            "corridor-queue: ресурс CORRIDOR:wa140, позиция 2");
+
+        for (var tick = 0; tick < 4; tick++)
+        {
+            fixture.At(31 * tick);
+            fixture.ObserveCycle();
+            var result = await fixture.Service.TickAsync(CancellationToken.None);
+
+            Assert.Equal(1, result.Paused);
+            Assert.Equal(0, result.Escalated);
+            Assert.Equal(0, result.OrdersCreated);
+        }
+
+        var incident = Assert.Single(fixture.Store.Incidents.Values);
+        Assert.Equal(EvacuationIncidentStatuses.Open, incident.Status);
+        Assert.Equal(EvacuationReasonCodes.CorridorQueue, incident.Reason);
+        Assert.Equal(0, incident.Attempts);
+        Assert.Equal(Start.AddSeconds(31 * 3).AddSeconds(30), incident.PauseUntil);
+        Assert.DoesNotContain("P1", incident.ForbiddenTargetSet());
+        Assert.Equal(4, fixture.Gateway.Requests.Count);
+    }
+
+    [Fact]
     public async Task Tick_ThreeAttempts_EscalatesWithoutFourthCall()
     {
         using var fixture = Fixture.Create();

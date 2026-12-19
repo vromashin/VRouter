@@ -8,6 +8,7 @@ using VR.RoutePlanner.Application.Traffic;
 using VR.RoutePlanner.Domain.Traffic;
 using VR.RoutePlanner.Infrastructure.Persistence;
 using VR.RoutePlanner.Infrastructure.Traffic;
+using VR.RoutePlanner.Tests.Unit.Planning;
 using VR.RoutePlanner.Tests.Unit.Robots;
 using VR.RoutePlanner.Tests.Unit.Support;
 using Xunit;
@@ -627,6 +628,209 @@ public sealed class ReservationEngineTests
         Assert.Equal(ReservationDirections.AgainstAxis, row.Direction);
     }
 
+    [Fact]
+    public async Task TryReserveAsync_PathThroughCorridor_InsertsCorridorWindow()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var nodeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(
+            mapVersion,
+            TrafficFixtures.Profile,
+            "CORRIDOR:wa104",
+            corridorResource,
+            [edgeResource, nodeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        var result = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest(Robot, Order, mapVersion, [
+                new ReservationWindow(edgeResource, Start.AddSeconds(10), Start.AddSeconds(40)),
+                new ReservationWindow(nodeResource, Start.AddSeconds(40), Start.AddSeconds(45)),
+            ]),
+            CancellationToken.None);
+
+        Assert.True(result.Accepted);
+        var rows = await fixture.ReadReservationsAsync();
+        Assert.Contains(rows, row => row.ResourceId == edgeResource);
+        Assert.Contains(rows, row => row.ResourceId == nodeResource);
+        var corridor = Assert.Single(rows, row => row.ResourceId == corridorResource);
+        Assert.Equal((short)TrafficResourceKind.NARROW_CORRIDOR, corridor.Kind);
+        Assert.Equal(Start.AddSeconds(-5), corridor.StartTime);
+        Assert.Equal(Start.AddSeconds(60), corridor.EndTime);
+        Assert.Equal((short)ReservationStatus.Reserved, corridor.Status);
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_SecondRobotThroughCorridor_GetsCorridorQueueWithOwner()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(mapVersion, TrafficFixtures.Profile, "CORRIDOR:wa104", corridorResource, [edgeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        var first = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-A", "ORD_A", mapVersion, [
+                new ReservationWindow(edgeResource, Start, Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None);
+        Assert.True(first.Accepted);
+
+        var second = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-B", "ORD_B", mapVersion, [
+                new ReservationWindow(edgeResource, Start.AddSeconds(5), Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None);
+
+        Assert.False(second.Accepted);
+        Assert.Equal(ReservationResult.ReasonCorridorQueue, second.Reason);
+        Assert.Equal(corridorResource, second.BlockedResourceId);
+        Assert.Equal("AGV-A", second.BlockedRobotId);
+        Assert.DoesNotContain(await fixture.ReadReservationsAsync(), row => row.RobotId == "AGV-B");
+    }
+
+    [Fact]
+    public async Task TryReserveAsync_AfterReleaseAndCompletion_SecondRobotPassesCorridor()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(mapVersion, TrafficFixtures.Profile, "CORRIDOR:wa104", corridorResource, [edgeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        Assert.True((await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-A", "ORD_A", mapVersion, [
+                new ReservationWindow(edgeResource, Start, Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None)).Accepted);
+
+        var blocked = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-B", "ORD_B", mapVersion, [
+                new ReservationWindow(edgeResource, Start, Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None);
+        Assert.False(blocked.Accepted);
+        Assert.Equal(ReservationResult.ReasonCorridorQueue, blocked.Reason);
+
+        var released = await fixture.Engine.ReleaseAsync(
+            "AGV-A",
+            ReservationReleaseReason.Completed,
+            CancellationToken.None);
+        Assert.Equal(2, released);
+        Assert.Equal(
+            (short)ReservationStatus.Released,
+            Assert.Single(await fixture.ReadReservationsAsync(),
+                row => row.RobotId == "AGV-A" && row.ResourceId == corridorResource).Status);
+
+        var second = await fixture.Engine.TryReserveAsync(
+            new ReservationRequest("AGV-B", "ORD_B", mapVersion, [
+                new ReservationWindow(edgeResource, Start, Start.AddSeconds(30)),
+            ]),
+            CancellationToken.None);
+        Assert.True(second.Accepted);
+        Assert.Contains(
+            await fixture.ReadReservationsAsync(),
+            row => row.RobotId == "AGV-B"
+                && row.ResourceId == corridorResource
+                && row.Kind == (short)TrafficResourceKind.NARROW_CORRIDOR);
+    }
+
+    [Fact]
+    public async Task MarkOccupiedAsync_CorridorReleasedAfterExitingGroupByProgress()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var edgeId = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(mapVersion, TrafficFixtures.Profile, "CORRIDOR:wa0", corridorResource, [edgeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        await fixture.SeedEdgeOrderAsync(
+            "AGV-A",
+            "ORD_A",
+            [(edgeResource, edgeId, "801-e0", 1)],
+            status: "Executing");
+        await fixture.SeedReservationAsync(
+            "AGV-A",
+            "ORD_A",
+            corridorResource,
+            ReservationStatus.Reserved,
+            Start.AddSeconds(-5),
+            Start.AddSeconds(20),
+            kind: TrafficResourceKind.NARROW_CORRIDOR,
+            mapVersionId: mapVersion);
+
+        var changed = await fixture.Engine.MarkOccupiedAsync("AGV-A", 3, CancellationToken.None);
+
+        Assert.Equal(1, changed);
+        var row = Assert.Single(
+            await fixture.ReadReservationsAsync(),
+            item => item.ResourceId == corridorResource);
+        Assert.Equal((short)ReservationStatus.Released, row.Status);
+        Assert.Equal(ReservationProgress.ReasonPassed, Assert.Single(await fixture.ReadHistoryAsync()).Reason);
+    }
+
+    [Fact]
+    public async Task SweepExpiredAsync_CorridorReleasedForTerminalOrder()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(mapVersion, TrafficFixtures.Profile, "CORRIDOR:wa104", corridorResource, [edgeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        await fixture.SeedOrderAsync("AGV-A", "ORD_A", [], status: "Completed");
+        await fixture.SeedReservationAsync(
+            "AGV-A",
+            "ORD_A",
+            corridorResource,
+            ReservationStatus.Reserved,
+            Start,
+            Start.AddSeconds(30),
+            kind: TrafficResourceKind.NARROW_CORRIDOR,
+            mapVersionId: mapVersion);
+
+        var swept = await fixture.Engine.SweepExpiredAsync(Start.AddHours(1), CancellationToken.None);
+
+        Assert.Equal(1, swept);
+        var row = Assert.Single(await fixture.ReadReservationsAsync(), item => item.ResourceId == corridorResource);
+        Assert.Equal((short)ReservationStatus.Released, row.Status);
+    }
+
+    [Fact]
+    public async Task SweepExpiredAsync_CorridorKeptForActiveOrder()
+    {
+        var mapVersion = TrafficFixtures.MapVersionId;
+        var edgeResource = Guid.NewGuid();
+        var corridorResource = Guid.NewGuid();
+        var catalog = new NarrowCorridorCatalog();
+        catalog.Register(mapVersion, TrafficFixtures.Profile, "CORRIDOR:wa104", corridorResource, [edgeResource]);
+        using var fixture = Fixture.CreateWithCorridors(catalog);
+
+        await fixture.SeedOrderAsync("AGV-A", "ORD_A", [], status: "Executing");
+        await fixture.SeedReservationAsync(
+            "AGV-A",
+            "ORD_A",
+            corridorResource,
+            ReservationStatus.Occupied,
+            Start,
+            Start.AddSeconds(30),
+            kind: TrafficResourceKind.NARROW_CORRIDOR,
+            mapVersionId: mapVersion);
+
+        var swept = await fixture.Engine.SweepExpiredAsync(Start.AddHours(1), CancellationToken.None);
+
+        Assert.Equal(0, swept);
+        var row = Assert.Single(await fixture.ReadReservationsAsync(), item => item.ResourceId == corridorResource);
+        Assert.Equal((short)ReservationStatus.Occupied, row.Status);
+    }
+
     /// <summary>
     /// Подмена ошибки сервера при вставке окон: <c>40P01</c> для проверки повторов
     /// и <c>23P01</c> для проверки прежнего поведения на конфликте расписания.
@@ -718,13 +922,37 @@ public sealed class ReservationEngineTests
             Action<ReservationOptions>? configure = null,
             params IInterceptor[] interceptors)
         {
+            return CreateCore(configure, null, null, interceptors);
+        }
+
+        public static Fixture CreateWithCorridors(
+            INarrowCorridorCatalog catalog,
+            Action<RoutePlannerOptions>? configureTraffic = null)
+        {
+            return CreateCore(null, catalog, configureTraffic, []);
+        }
+
+        private static Fixture CreateCore(
+            Action<ReservationOptions>? configure,
+            INarrowCorridorCatalog? corridors,
+            Action<RoutePlannerOptions>? configureTraffic,
+            params IInterceptor[] interceptors)
+        {
             var factory = SqliteContextFactory.Create(interceptors);
             var options = new ReservationOptions();
             configure?.Invoke(options);
+            var routing = TrafficFixtures.Options();
+            configureTraffic?.Invoke(routing);
 
             var logger = new RecordingLogger<ReservationEngine>();
             var time = new TestTimeProvider(Start);
-            var engine = new ReservationEngine(factory, Options.Create(options), time, logger);
+            var engine = new ReservationEngine(
+                factory,
+                Options.Create(options),
+                time,
+                logger,
+                new FixedOptions<TrafficOptions>(routing.Traffic),
+                corridors);
 
             return new Fixture(factory, engine, logger, time);
         }
@@ -732,7 +960,11 @@ public sealed class ReservationEngineTests
         /// <summary>
         /// Заводит заказ робота и ресурсы-узлы: узел плана <c>N1..Nn</c> связан с ресурсом.
         /// </summary>
-        public async Task SeedOrderAsync(string robotId, string orderId, IReadOnlyList<Guid> resources)
+        public async Task SeedOrderAsync(
+            string robotId,
+            string orderId,
+            IReadOnlyList<Guid> resources,
+            string status = "ASSIGNED")
         {
             await using var context = Factory.CreateDbContext();
 
@@ -745,7 +977,7 @@ public sealed class ReservationEngineTests
                 OrderId = orderId,
                 AgvSerialNumber = robotId,
                 OrderUpdateId = 1,
-                Status = "ASSIGNED",
+                Status = status,
                 ReleasedNodeCount = 0,
                 CreatedAt = Start,
             });
@@ -788,7 +1020,8 @@ public sealed class ReservationEngineTests
         public async Task SeedEdgeOrderAsync(
             string robotId,
             string orderId,
-            IReadOnlyList<(Guid ResourceId, Guid EdgeId, string EdgeCode, int Sequence)> edges)
+            IReadOnlyList<(Guid ResourceId, Guid EdgeId, string EdgeCode, int Sequence)> edges,
+            string status = "ASSIGNED")
         {
             await using var context = Factory.CreateDbContext();
 
@@ -806,7 +1039,7 @@ public sealed class ReservationEngineTests
                 OrderId = orderId,
                 AgvSerialNumber = robotId,
                 OrderUpdateId = 1,
-                Status = "ASSIGNED",
+                Status = status,
                 ReleasedNodeCount = 0,
                 CreatedAt = Start,
                 PlanJson = $$"""{"edges":[{{planEdges}}]}""",
@@ -841,7 +1074,8 @@ public sealed class ReservationEngineTests
             DateTimeOffset end,
             DateTimeOffset? updatedAt = null,
             TrafficResourceKind kind = TrafficResourceKind.EXCLUSIVE,
-            short? direction = null)
+            short? direction = null,
+            Guid? mapVersionId = null)
         {
             await using var context = Factory.CreateDbContext();
 
@@ -850,7 +1084,7 @@ public sealed class ReservationEngineTests
                 Id = Guid.NewGuid(),
                 RobotId = robotId,
                 OrderId = orderId,
-                MapVersionId = Guid.Empty,
+                MapVersionId = mapVersionId ?? Guid.Empty,
                 ResourceId = resourceId,
                 StartTime = start,
                 EndTime = end,

@@ -723,87 +723,6 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // навстречу в одном коридоре роботы встают в 1.3 м друг от друга, а резервы по
         // времени не спасают от встречи, когда оба уже в коридоре. Второй заказ ждет
         // завершения первого, как задача по одному узлу погрузки (NODE_BUSY).
-        if (orderId.StartsWith("TSK:", StringComparison.Ordinal))
-        {
-            var newEdges = PlanEdgeIds(planJson);
-            if (plan.Route is not null)
-            {
-                foreach (var segment in plan.Route.Segments)
-                {
-                    if (!string.IsNullOrWhiteSpace(segment.EdgeCode))
-                    {
-                        newEdges.Add(segment.EdgeCode);
-                    }
-                }
-            }
-            var newNodeIds = PlanNodeIds(planJson)
-                .Where(nodeId => !nodeId.StartsWith("VIRTUAL_START_", StringComparison.Ordinal))
-                .ToHashSet(StringComparer.Ordinal);
-            if (newEdges.Count > 0 || newNodeIds.Count > 0)
-            {
-                var active = await _orders.GetActiveAsync(ct).ConfigureAwait(false);
-                _logger.LogInformation(
-                    "Проверка пересечения маршрута {OrderId} робота {Serial}: ребер {Edges}, узлов {Nodes}, активных заказов {Active}: {ActiveText}",
-                    orderId,
-                    serialNumber,
-                    newEdges.Count,
-                    newNodeIds.Count,
-                    active.Count,
-                    string.Join("; ", active.Select(other =>
-                        $"{other.OrderId}/{other.AgvSerialNumber}/{other.Status}/{(string.IsNullOrWhiteSpace(other.PlanJson) ? 0 : PlanNodeIds(other.PlanJson).Count)} узлов")));
-                // Один WMS-заказ в работе за раз: встречный коридор узкий, а проверка по
-                // планам ненадежна из-за нарезки и коротких маршрутов. Следующая задача
-                // ждет, пока предыдущий TSK-заказ не завершится или не отменится.
-                var activeWms = active.FirstOrDefault(other =>
-                    !string.Equals(other.AgvSerialNumber, serialNumber, StringComparison.Ordinal)
-                    && other.OrderId.StartsWith("TSK:", StringComparison.Ordinal));
-                if (activeWms is not null)
-                {
-                    _logger.LogWarning(
-                        "Заказ {OrderId} робота {Serial}: активен WMS-заказ {OtherOrder} робота {OtherSerial}, "
-                        + "заказ не выдан до его завершения",
-                        orderId,
-                        serialNumber,
-                        activeWms.OrderId,
-                        activeWms.AgvSerialNumber);
-                    throw new OrderRejectedException(
-                        TrafficReservationResult.ReasonBlocked,
-                        $"Активен другой WMS-заказ {activeWms.OrderId} робота {activeWms.AgvSerialNumber}.",
-                        activeWms.AgvSerialNumber,
-                        null);
-                }
-
-                foreach (var other in active)
-                {
-                    if (string.Equals(other.AgvSerialNumber, serialNumber, StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    var otherEdges = PlanEdgeIds(other.PlanJson);
-                    var otherNodes = PlanNodeIds(other.PlanJson);
-                    var shared = newEdges.FirstOrDefault(otherEdges.Contains);
-                    var sharedNode = shared is null ? newNodeIds.FirstOrDefault(otherNodes.Contains) : null;
-                    if (shared is not null || sharedNode is not null)
-                    {
-                        _logger.LogWarning(
-                            "Заказ {OrderId} робота {Serial}: маршрут пересекает активный заказ {OtherOrder} робота {OtherSerial} "
-                            + "(ребро {Edge}, узел {Node}), заказ не выдан до завершения встречного маршрута",
-                            orderId,
-                            serialNumber,
-                            other.OrderId,
-                            other.AgvSerialNumber,
-                            shared ?? "-",
-                            sharedNode ?? "-");
-                        throw new OrderRejectedException(
-                            TrafficReservationResult.ReasonBlocked,
-                            $"Маршрут пересекает активный заказ {other.OrderId} робота {other.AgvSerialNumber}.",
-                            other.AgvSerialNumber,
-                            shared ?? sharedNode);
-                    }
-                }
-            }
-        }
 
         // Этап 4, шаг 4: при Routing:Segments:Enabled робот получает первый участок, а остальные
         // участки держатся в полном плане и уходят обновлениями заказа по мере прохождения.
@@ -860,7 +779,30 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
                 throw new OrderRejectedException(
                     TrafficReservationResult.ReasonDirectionQueue,
-                    $"Очередь направления: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.");
+                    $"Очередь направления: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.",
+                    traffic.BlockedBySerial,
+                    traffic.BlockedResourceCode,
+                    traffic.QueuePosition);
+            }
+
+            // Очередь узкого коридора: заказ не публикуется и не сохраняется, это ожидание
+            // освобождения коридора, а не отказ. Диспетчер возвращает задачу в очередь
+            // без расхода попыток; заказ не помечается Failed.
+            if (traffic.ReasonCode == TrafficReservationResult.ReasonCorridorQueue)
+            {
+                _logger.LogWarning(
+                    "Заказ {OrderId} робота {Serial}: очередь коридора, ресурс {Resource}, позиция в очереди {Position}",
+                    orderId,
+                    serialNumber,
+                    traffic.BlockedResourceCode,
+                    traffic.QueuePosition);
+
+                throw new OrderRejectedException(
+                    TrafficReservationResult.ReasonCorridorQueue,
+                    $"Очередь коридора: ресурс {traffic.BlockedResourceCode}, позиция {traffic.QueuePosition}.",
+                    traffic.BlockedBySerial,
+                    traffic.BlockedResourceCode,
+                    traffic.QueuePosition);
             }
 
             if (traffic.ReasonCode == TrafficReservationResult.ReasonBlocked)
@@ -983,7 +925,8 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <returns><c>true</c>, если ресурс занят или идет очередь направления.</returns>
     private static bool IsTrafficWaitReason(string? reason) =>
         reason is TrafficReservationResult.ReasonBlocked
-            or TrafficReservationResult.ReasonDirectionQueue;
+            or TrafficReservationResult.ReasonDirectionQueue
+            or TrafficReservationResult.ReasonCorridorQueue;
 
     /// <summary>
     /// Маршрут для сборки VDA-сообщения по выбранным ногам расчета: если планировщик трафика
@@ -4918,16 +4861,19 @@ public sealed class OrderRejectedException : Exception
     /// <param name="message">Текст.</param>
     /// <param name="blockedByRobotId">Робот-владелец конфликтного ресурса либо <c>null</c>.</param>
     /// <param name="blockedResourceCode">Код конфликтного ресурса либо <c>null</c>.</param>
+    /// <param name="queuePosition">Место в очереди ресурса либо <c>null</c>.</param>
     public OrderRejectedException(
         string reason,
         string message,
         string? blockedByRobotId = null,
-        string? blockedResourceCode = null)
+        string? blockedResourceCode = null,
+        int? queuePosition = null)
         : base(message)
     {
         Reason = reason;
         BlockedByRobotId = blockedByRobotId;
         BlockedResourceCode = blockedResourceCode;
+        QueuePosition = queuePosition;
     }
 
     /// <summary>Код причины.</summary>
@@ -4938,4 +4884,7 @@ public sealed class OrderRejectedException : Exception
 
     /// <summary>Код конфликтного ресурса: ребро CAPACITY_BLOCKED.</summary>
     public string? BlockedResourceCode { get; }
+
+    /// <summary>Место в очереди ресурса: направление или узкий коридор.</summary>
+    public int? QueuePosition { get; }
 }

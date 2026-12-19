@@ -109,6 +109,51 @@ public sealed class TaskTrafficCapacityTests
         await stand.Worker.DrainAsync();
     }
 
+    [Fact]
+    public async Task Dispatch_CorridorQueue_RequeuesWithoutAttemptGrowthOrFailed()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        // Узкий коридор занят: очередь коридора не выдала разрешение проезда.
+        stand.Traffic.CorridorQueue["98001"] = (Guid.NewGuid(), "CORRIDOR:wa140", "98002", 2);
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-6"), cts.Token);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+
+        await WaitAsync(() => stand.Log.Warnings.Any(message =>
+            message.Contains(RobotTaskQueue.CodeCorridorQueue, StringComparison.Ordinal)
+            && message.Contains("CORRIDOR:wa140", StringComparison.Ordinal)
+            && message.Contains("позиция в очереди 2", StringComparison.Ordinal)));
+
+        // Задача не провалилась: заказа нет, Failed не опубликован, задача снова в очереди.
+        Assert.Empty(stand.Orders.Snapshot());
+        Assert.Empty(stand.Events.Payloads);
+        Assert.Equal(1, stand.Queue.Count);
+
+        // Попытка не расходуется: счетчик попыток задачи не создан и не увеличен.
+        var attemptsField = typeof(SimpleTaskWorker).GetField(
+            "_taskAttempts",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var attempts = (System.Collections.Concurrent.ConcurrentDictionary<string, int>)attemptsField
+            .GetValue(stand.Worker)!;
+        Assert.False(attempts.ContainsKey("T-6"));
+
+        // Коридор освободился, короткая пауза прошла: повтор выдает заказ.
+        stand.Traffic.CorridorQueue.Clear();
+        stand.Time.Now = stand.Time.Now.AddSeconds(3);
+
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+
+        Assert.Single(stand.Orders.Snapshot());
+        Assert.Equal(0, stand.Queue.Count);
+        Assert.DoesNotContain(stand.Events.Payloads, payload => payload.Contains("Failed", StringComparison.Ordinal));
+
+        await cts.CancelAsync();
+        await stand.Worker.DrainAsync();
+    }
+
     /// <summary>Ожидание условия в фоне: исполнение задачи идет вне цикла диспетчера.</summary>
     private static async Task WaitAsync(Func<bool> condition)
     {

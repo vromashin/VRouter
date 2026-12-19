@@ -35,12 +35,20 @@ public static class RouteSegmentSplitter
     /// </param>
     /// <param name="horizonSeconds">Горизонт участка: до ближайшей безопасной точки за ним, секунды.</param>
     /// <param name="maxSegments">Предохранитель: предельное число участков на заказ.</param>
+    /// <param name="requiredCuts">
+    /// Обязательные границы участков по индексу узла маршрута: вход и выход из узкого коридора.
+    /// </param>
+    /// <param name="prohibitedCuts">
+    /// Узлы, на которых резать нельзя: внутренние узлы узкого коридора.
+    /// </param>
     /// <returns>Участки в порядке проезда; пустой список для маршрута без ребер.</returns>
     public static IReadOnlyList<RouteSegmentRange> Split(
         IReadOnlyList<RouteTimeLeg> legs,
         IReadOnlyList<DateTimeOffset> nodeArrivals,
         double horizonSeconds,
-        int maxSegments)
+        int maxSegments,
+        IReadOnlyCollection<int>? requiredCuts = null,
+        IReadOnlyCollection<int>? prohibitedCuts = null)
     {
         ArgumentNullException.ThrowIfNull(legs);
         ArgumentNullException.ThrowIfNull(nodeArrivals);
@@ -53,14 +61,24 @@ public static class RouteSegmentSplitter
         var horizon = TimeSpan.FromSeconds(Math.Max(0, horizonSeconds));
         var limit = Math.Max(1, maxSegments);
         var origin = nodeArrivals[0];
+        var required = requiredCuts is null ? null : new HashSet<int>(requiredCuts);
+        var prohibited = prohibitedCuts is null ? null : new HashSet<int>(prohibitedCuts);
         var segments = new List<RouteSegmentRange>();
         var start = 0;
 
         for (var index = 1; index <= legs.Count; index++)
         {
             var lastNode = index == legs.Count;
-            if (!lastNode)
+            var mustCut = required?.Contains(index) == true && prohibited?.Contains(index) != true;
+            if (!lastNode && !mustCut)
             {
+                // Внутренний узел коридора границей быть не может, даже если горизонт истек:
+                // робот обязан останавливаться вне коридора.
+                if (prohibited?.Contains(index) == true)
+                {
+                    continue;
+                }
+
                 // Резать можно только в безопасной точке: робот должен уметь там стоять.
                 if (!SafeWaitPoint.IsSafe(legs[index - 1].ToNode.NodeType))
                 {

@@ -1,0 +1,7 @@
+            OrderId             | AgvSerialNumber |  Status   | TargetNodeId | FailureReason |    cr    |    dn    
+--------------------------------+-----------------+-----------+--------------+---------------+----------+----------
+ TSK:XRCC9ASA5HWMD33E51SW9NTHXM | 98003           | Completed | wo-1-6       |               | 22:24:18 | 22:26:33
+ TSK:1JRFYBA81XJ4ZD6WR72YFC76Q4 | 98001           | Completed | wo-2-7       |               | 22:24:19 | 22:26:27
+ TSK:71Y4JE4NSYKMQ2E1419R5VQSFR | 98003           | Completed | wo-1-6       |               | 22:27:02 | 22:29:12
+(3 rows)
+

@@ -142,6 +142,9 @@ public sealed record ReservationResult(
     /// <summary>Причина отказа: повторы после <c>deadlock detected</c> исчерпаны.</summary>
     public const string ReasonDeadlock = "deadlock";
 
+    /// <summary>Причина отказа: ресурс узкого коридора занят другим роботом.</summary>
+    public const string ReasonCorridorQueue = DirectionalQueueReasons.CorridorQueue;
+
     /// <summary>Резервы выданы.</summary>
     /// <returns>Успешный результат.</returns>
     public static ReservationResult Reserved() => new(true);

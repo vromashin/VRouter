@@ -933,6 +933,26 @@ public sealed class RobotOrderStateMachineTests
 
         Assert.Single(publisher.Orders);
     }
+
+    [Fact]
+    public async Task CreateOrder_CorridorQueue_ThrowsOrderRejectedWaitWithoutPublish()
+    {
+        var publisher = new FakePublisher();
+        var (service, orders, _, states, traffic) = RobotOrderServiceTests.CreateWithTraffic(publisher: publisher);
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(null);
+        traffic.CorridorQueue[OrderTestData.Serial] =
+            (Guid.NewGuid(), "CORRIDOR:wa140", "98002", 2);
+
+        var error = await Assert.ThrowsAsync<OrderRejectedException>(() =>
+            service.CreateOrderAsync("801", OrderTestData.Serial, "wa4", false, CancellationToken.None));
+
+        Assert.Equal(VR.RoutePlanner.Application.Traffic.TrafficReservationResult.ReasonCorridorQueue, error.Reason);
+        Assert.Equal("98002", error.BlockedByRobotId);
+        Assert.Equal("CORRIDOR:wa140", error.BlockedResourceCode);
+        Assert.Equal(2, error.QueuePosition);
+        Assert.Empty(orders.Orders);
+        Assert.Empty(publisher.Orders);
+    }
 }
 
 /// <summary>
