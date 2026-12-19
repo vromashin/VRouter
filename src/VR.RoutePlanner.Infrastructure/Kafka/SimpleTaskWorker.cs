@@ -42,6 +42,8 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <summary>Предел паузы перед повторной выдачей задачи тому же роботу (О-15).</summary>
     private static readonly TimeSpan MaxAcceptanceRetryDelay = TimeSpan.FromMinutes(5);
 
+    private static readonly TimeSpan TrafficRetryDelay = TimeSpan.FromSeconds(2);
+
     /// <summary>Статус действия, при котором робот считается занятым: действие исполняется.</summary>
     private const string ActionStateRunning = "RUNNING";
 
@@ -979,7 +981,21 @@ public sealed class SimpleTaskWorker : BackgroundService
             var batteryCharge = fresh ? state!.BatteryCharge : row.BatteryCharge;
             var positionX = state?.PositionX ?? row.PositionX;
             var positionY = state?.PositionY ?? row.PositionY;
-            var nodeType = RobotChargePolicy.NodeTypeOf(graph, lastNodeId);
+            // Тип узла для политики зарядки определяем по фактической позиции: после
+            // initPosition симулятор обновляет позу, но в state еще может оставаться
+            // старый lastNodeId (ch1/wa67), из-за чего робот ошибочно считается на зарядке.
+            double px = positionX ?? row.PositionX ?? 0;
+            double py = positionY ?? row.PositionY ?? 0;
+            var nearest = graph?.Nodes.Values
+                .Where(node => node.IsActive)
+                .Select(node => (Node: node, Distance: Math.Sqrt(
+                    Math.Pow(node.X - px, 2) + Math.Pow(node.Y - py, 2))))
+                .Where(item => item.Distance <= 0.75)
+                .OrderBy(item => item.Distance)
+                .ThenBy(item => item.Node.NodeId, StringComparer.Ordinal)
+                .Select(item => item.Node)
+                .FirstOrDefault();
+            var nodeType = nearest?.NodeType ?? RobotChargePolicy.NodeTypeOf(graph, lastNodeId);
             if (!RobotChargePolicy.CanReceiveTask(nodeType, batteryCharge, options.LowerLimit, options.TargetLimit))
             {
                 logger.LogDebug(
@@ -1945,7 +1961,10 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
 
         var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
-        var delay = AcceptanceRetryDelay(attempts);
+        var delay = failureReason is null or "ORDER_NOT_SAVED" or RobotTaskQueue.CodeCapacityBlocked
+            or RobotTaskQueue.CodeDirectionQueue
+            ? TrafficRetryDelay
+            : AcceptanceRetryDelay(attempts);
         _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
 
         var reason = failureReason ?? current?.FailureReason ?? current?.Status ?? "ORDER_NOT_SAVED";
@@ -2231,7 +2250,9 @@ public sealed class SimpleTaskWorker : BackgroundService
     private void RequeueBlocked(WmsTask task, string serialNumber, DateTimeOffset? enqueuedAt, string reason)
     {
         var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
-        var delay = AcceptanceRetryDelay(attempts);
+        // Ожидание чужого WMS-заказа или коридора не повод держать задачу в паузе 300 с:
+        // после освобождения робота она должна пробоваться снова через короткий интервал.
+        var delay = TrafficRetryDelay;
         _acceptanceBlocked[serialNumber] = _time.GetUtcNow().Add(delay);
 
         var requeued = Requeue(task, enqueuedAt, reason);

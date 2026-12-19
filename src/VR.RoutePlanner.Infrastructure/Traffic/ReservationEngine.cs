@@ -782,8 +782,8 @@ public sealed class ReservationEngine : IReservationEngine
     {
         var own = await context.Reservations
             .Where(row => row.RobotId == robotId
-                && row.OrderId == orderId
-                && row.Status == (short)ReservationStatus.Reserved)
+                && row.Status == (short)ReservationStatus.Reserved
+                && (row.OrderId == orderId || row.OrderId.StartsWith("HOLD:")))
             .ToListAsync(ct)
             .ConfigureAwait(false);
 
