@@ -1,0 +1,20 @@
+# Virtual start recovery of stuck robot
+
+Repository: C:\Users\User\source\repos\VR.RoutePlanner, branch ai/stage6-traffic.
+No commit, no push, no simulator changes.
+
+## Commands
+
+- `dotnet build VR.RoutePlanner.sln -v:minimal` -> exit 0, Сборка успешно завершена. Предупреждений: 0, Ошибок: 0.
+- `dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build` -> exit 0, пройдено 1084, не пройдено 0, пропущено 0, всего 1084.
+- `dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --filter "FullyQualifiedName~RobotStuckRecoveryTests|FullyQualifiedName~VdaOrderVirtualStartTests|FullyQualifiedName~OrderStartPoseTests"` -> exit 0, пройдено 27, не пройдено 0, всего 27.
+
+## Stand checks by owner (not performed here)
+
+1. Stuck robot physically between map nodes: after cancelOrder and calm state RMS publishes order whose nodes start with VIRTUAL_START_RECOVER_<nearest node> seq 0 at exact robot x/y/theta, released=true, allowedDeviationXY/Theta=0.05, followed by edge VIRTUAL_START_RECOVER_* seq 1 to real node seq 2.
+2. Simulator accepts the order (checkOrder passes, no `noRouteError: AGV is not on the first node`), robot drives straight from its position to the nearest node, then follows the real route and executes saved target pick/drop/charging action.
+3. Calm state with mapId different from order map, non-finite position or nearest node ambiguity > 0.75 m escalates in logs and publishes nothing.
+4. Segments/ReleasedNodes mode on stand: subsequent order updates do not duplicate the virtual node and sequence ids stay aligned.
+5. Traffic horizon/reserves on stand use only map edges from the real node to target (VIRTUAL_START_RECOVER_* skipped).
+
+Supporting unit tests: `RobotStuckRecoveryTests.Recovery_PublishedJsonHasVirtualRecoveryNodeShiftedRouteAndTargetAction`, `VdaOrderVirtualStartTests.Build_Recovery*`, `TrafficHorizonCalculatorTests.Calculate_RecoveryVirtualStartEdgeAndNode_AreIgnored`.

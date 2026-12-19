@@ -60,6 +60,12 @@ public sealed class RobotTaskQueue
     /// </summary>
     public const string CodeDirectionQueue = "DIRECTION_QUEUE";
 
+    /// <summary>
+    /// Код возврата задачи в очередь: узел действия задачи занят другим активным заказом или
+    /// уже выданной задачей, заказ не создан. Это ожидание, а не провал задачи.
+    /// </summary>
+    public const string CodeNodeBusy = "NODE_BUSY";
+
     private readonly object _gate = new();
     private readonly Dictionary<string, RobotTaskQueueItem> _items = new(StringComparer.Ordinal);
     private readonly IOptions<TaskQueueOptions> _options;

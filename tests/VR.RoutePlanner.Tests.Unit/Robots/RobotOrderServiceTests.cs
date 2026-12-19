@@ -764,15 +764,99 @@ public sealed class RobotOrderStateMachineTests
     }
 
     [Fact]
-    public async Task CheckTimeouts_FailedByTimeout_ReleasesTraffic()
+    public async Task CheckTimeouts_FailedByTimeout_DoesNotReleaseWithoutConfirmedStop()
     {
         var (service, orders, time, _, traffic) = RobotOrderServiceTests.CreateWithTraffic();
         var order = OrderTestData.Order();
         orders.Orders[order.OrderId] = order;
         time.Now = order.SentAt!.Value.AddSeconds(11);
 
-        await service.CheckTimeoutsAsync(CancellationToken.None);
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
 
+        Assert.Equal(1, failed);
+        Assert.Equal(RobotOrderStatuses.Failed, orders.Orders[order.OrderId].Status);
+        // Подтвержденной остановки нет (state отсутствует): резервы остаются в силе.
+        Assert.DoesNotContain(OrderTestData.Serial, traffic.Releases);
+    }
+
+    [Fact]
+    public async Task CheckTimeouts_DrivingTrue_KeepsReservationsAndHoldsActualNode()
+    {
+        var (service, orders, time, states, traffic) = RobotOrderServiceTests.CreateWithTraffic();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing, acceptedAt: null);
+        orders.Orders[order.OrderId] = order;
+        time.Now = order.SentAt!.Value.AddSeconds(61);
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(
+            order.OrderId,
+            driving: true,
+            lastNodeId: "wa2",
+            lastNodeSequenceId: 2,
+            receivedAt: time.Now);
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(1, failed);
+        Assert.Equal(RobotOrderStatuses.Failed, orders.Orders[order.OrderId].Status);
+        Assert.DoesNotContain(OrderTestData.Serial, traffic.Releases);
+        Assert.Equal("wa2", traffic.Holds[OrderTestData.Serial]);
+    }
+
+    [Fact]
+    public async Task CheckTimeouts_ConfirmedCalmState_ReleasesTrafficAndHoldsActualNode()
+    {
+        var (service, orders, time, states, traffic) = RobotOrderServiceTests.CreateWithTraffic();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing, acceptedAt: null);
+        orders.Orders[order.OrderId] = order;
+        time.Now = order.SentAt!.Value.AddSeconds(61);
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(
+            order.OrderId,
+            driving: false,
+            lastNodeId: "wa2",
+            lastNodeSequenceId: 2,
+            receivedAt: time.Now);
+
+        var failed = await service.CheckTimeoutsAsync(CancellationToken.None);
+
+        Assert.Equal(1, failed);
+        Assert.Contains(OrderTestData.Serial, traffic.Releases);
+        Assert.Equal("wa2", traffic.Holds[OrderTestData.Serial]);
+    }
+
+    [Fact]
+    public async Task SendInstantAction_CancelOrder_DrivingTrue_DoesNotReleaseTraffic()
+    {
+        var (service, orders, time, states, traffic) = RobotOrderServiceTests.CreateWithTraffic();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
+        orders.Orders[order.OrderId] = order;
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(
+            order.OrderId,
+            driving: true,
+            lastNodeId: "wa2",
+            lastNodeSequenceId: 2,
+            receivedAt: time.Now);
+
+        await service.SendInstantActionAsync(OrderTestData.Serial, "cancelOrder", "act-1", CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Cancelled, orders.Orders[order.OrderId].Status);
+        Assert.DoesNotContain(OrderTestData.Serial, traffic.Releases);
+    }
+
+    [Fact]
+    public async Task SendInstantAction_CancelOrder_ConfirmedStop_ReleasesTraffic()
+    {
+        var (service, orders, time, states, traffic) = RobotOrderServiceTests.CreateWithTraffic();
+        var order = OrderTestData.Order(status: RobotOrderStatuses.Executing);
+        orders.Orders[order.OrderId] = order;
+        states.Snapshots[OrderTestData.Serial] = OrderTestData.Snapshot(
+            order.OrderId,
+            driving: false,
+            lastNodeId: "wa2",
+            lastNodeSequenceId: 2,
+            receivedAt: time.Now);
+
+        await service.SendInstantActionAsync(OrderTestData.Serial, "cancelOrder", "act-1", CancellationToken.None);
+
+        Assert.Equal(RobotOrderStatuses.Cancelled, orders.Orders[order.OrderId].Status);
         Assert.Contains(OrderTestData.Serial, traffic.Releases);
     }
 

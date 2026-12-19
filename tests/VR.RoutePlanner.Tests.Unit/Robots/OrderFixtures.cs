@@ -178,7 +178,8 @@ internal static class OrderFixtures
         bool? firstNodeIsPose = null,
         string? targetNodeActionType = null,
         string? targetNodeActionBlockingType = null,
-        IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null) => new(
+        IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
+        bool virtualStartRecovery = false) => new(
         route,
         graph,
         MapId,
@@ -204,7 +205,8 @@ internal static class OrderFixtures
         firstNodeIsPose ?? orderUpdateId <= 0,
         targetNodeActionType,
         targetNodeActionBlockingType,
-        targetNodeActionParameters);
+        targetNodeActionParameters,
+        virtualStartRecovery);
 
     /// <summary>Собирает заказ для маршрута из двух ребер.</summary>
     public static JsonObject Order(double orderNumber = 7)

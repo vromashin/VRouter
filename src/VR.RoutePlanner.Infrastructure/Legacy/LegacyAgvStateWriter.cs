@@ -29,6 +29,7 @@ public sealed class LegacyAgvStateWriter(
 
         // Позицию, курс, батарею и LastUpdateTime пишет только писатель visualization.
         row.LastNodeId = snapshot.LastNodeId ?? row.LastNodeId;
+        row.HasLoad = snapshot.HasLoad;
         row.CurrentOrderId = orderId;
         if (string.IsNullOrWhiteSpace(row.MapId) && !string.IsNullOrWhiteSpace(snapshot.MapId))
         {

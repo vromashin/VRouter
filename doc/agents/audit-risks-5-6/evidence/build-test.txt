@@ -1,0 +1,26 @@
+Audit risks 5 and 6 (branch ai/stage6-traffic, uncommitted)
+
+Command 1:
+dotnet build VR.RoutePlanner.sln --nologo -v:minimal
+Exit code: 0
+Last lines:
+  VR.RoutePlanner.Tests.Unit -> C:\Users\User\source\repos\VR.RoutePlanner\tests\VR.RoutePlanner.Tests.Unit\bin\Debug\net9.0\VR.RoutePlanner.Tests.Unit.dll
+  Сборка успешно завершена.
+  Предупреждений: 0
+  Ошибок: 0
+
+Command 2:
+dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo
+Exit code: 0
+  Пройден!   : не пройдено     0, пройдено  1102, пропущено     0, всего  1102, длительность 5 s. - VR.RoutePlanner.Tests.Unit.dll (net9.0)
+
+Targeted before full suite:
+dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo --filter "FullyQualifiedName~SimpleTaskWorkerActionCompletionTests|FullyQualifiedName~SimpleTaskWorkerParallelTests|FullyQualifiedName~SimpleTaskWorkerQueueTests|FullyQualifiedName~RobotStuckRecoveryTests"
+Exit code: 0
+  Пройден!   : не пройдено     0, пройдено    35, пропущено     0, всего    35, длительность 5 s.
+
+dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo --filter "FullyQualifiedName~SimpleTaskWorkerLegTests"
+Exit code: 0
+  Пройден!   : не пройдено     0, пройдено     3, пропущено     0, всего     3, длительность 98 ms.
+
+Stand/simulator/SQL not run per task rules.

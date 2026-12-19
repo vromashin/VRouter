@@ -21,9 +21,13 @@ cat > /tmp/t31.sql <<'SQL'
 \pset pager off
 update "vrt_RobotOrder" set "Status"='Cancelled', "FailureReason"='MANUAL_UNBLOCK', "CompletedAt"=now()
 where "Status" in ('Sent','Accepted','Executing');
+update "vrt_RouteSegment" set "Status"=3, "CompletedAt"=now(), "UpdatedAt"=now()
+where "Status" in (1,2,4);
 update "vrt_Reservation" set "Status"=3, "UpdatedAt"=now() where "Status" in (1,2);
 DO $$ BEGIN IF to_regclass('public."vrt_EvacuationIncident"') IS NOT NULL THEN DELETE FROM public."vrt_EvacuationIncident"; END IF; END $$;
+DELETE FROM "vrt_RobotSession";
 select count(*) as active_orders from "vrt_RobotOrder" where "Status" in ('Sent','Accepted','Executing');
+select count(*) as active_segments from "vrt_RouteSegment" where "Status" in (1,2,4);
 select count(*) as active_res from "vrt_Reservation" where "Status" in (1,2);
 SQL
 echo valex024771 | $S -u postgres psql -d rms -f /tmp/t31.sql 2>/dev/null | grep -v 'Pager usage'
@@ -46,13 +50,16 @@ echo "=== 5. Agvs под фактические точки ==="
 cat > /tmp/t32.sql <<'SQL'
 \pset pager off
 update "Agvs" set "ConnectionState"='ONLINE', "LastNodeId"='pa1',
-  "PositionX"=14.33, "PositionY"=35.36, "CurrentOrderId"=null, "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
+  "PositionX"=14.33, "PositionY"=35.36, "CurrentOrderId"=null, "HasLoad"=false,
+  "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
 where "SerialNumber"='98001';
 update "Agvs" set "ConnectionState"='ONLINE', "LastNodeId"='wa57',
-  "PositionX"=11.39, "PositionY"=24.42, "CurrentOrderId"=null, "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
+  "PositionX"=11.39, "PositionY"=24.42, "CurrentOrderId"=null, "HasLoad"=false,
+  "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
 where "SerialNumber"='98002';
 update "Agvs" set "ConnectionState"='ONLINE', "LastNodeId"='wa91',
-  "PositionX"=6.84, "PositionY"=22.52, "CurrentOrderId"=null, "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
+  "PositionX"=6.84, "PositionY"=22.52, "CurrentOrderId"=null, "HasLoad"=false,
+  "Driving"=false, "Velocity"=0, "UpdatedDate"=now()
 where "SerialNumber"='98003';
 select "SerialNumber","ConnectionState","LastNodeId","PositionX","PositionY" from "Agvs" order by 1;
 SQL

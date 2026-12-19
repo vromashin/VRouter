@@ -158,6 +158,39 @@ public sealed class TrafficHorizonCalculatorTests
         Assert.Empty(horizon.MissingEdgeIds);
     }
 
+    [Fact]
+    public void Calculate_RecoveryVirtualStartEdgeAndNode_AreIgnored()
+    {
+        var map = new FakeTrafficResourceMap();
+        var edge = Guid.NewGuid();
+        map.Node("wa2", Guid.NewGuid());
+        map.Node("wa4", Guid.NewGuid());
+        map.Edge("801-e0", edge, fromNodeId: "wa2");
+
+        // План восстановления застрявшего робота: виртуальный узел seq0 и ребро
+        // VIRTUAL_START_RECOVER_* seq1 не из карты, реальное ребро сдвинуто на +2.
+        var plan = """
+        {"nodes":[
+            {"nodeId":"VIRTUAL_START_RECOVER_wa2","sequenceId":0},
+            {"nodeId":"wa2","sequenceId":2},
+            {"nodeId":"wa4","sequenceId":4}],
+         "edges":[
+            {"edgeId":"VIRTUAL_START_RECOVER_wa2","sequenceId":1,"startNodeId":"VIRTUAL_START_RECOVER_wa2","endNodeId":"wa2"},
+            {"edgeId":"801-e0","sequenceId":3,"startNodeId":"wa2","endNodeId":"wa4"}]}
+        """;
+
+        var horizon = TrafficHorizonCalculator.Calculate(
+            plan,
+            0,
+            map,
+            TrafficFixtures.Options(releaseHorizonNodes: 15));
+
+        Assert.Empty(horizon.MissingEdgeIds);
+        var entry = Assert.Single(horizon.Entries, item => !item.IsNode);
+        Assert.Equal(edge, entry.ResourceId);
+        Assert.Equal(3, entry.SequenceId);
+    }
+
     private static FakeTrafficResourceMap MapWithResources(int nodeCount, int edgeCount)
     {
         var map = new FakeTrafficResourceMap();

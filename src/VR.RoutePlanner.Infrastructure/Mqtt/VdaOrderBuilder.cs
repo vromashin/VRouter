@@ -34,6 +34,8 @@ public static class VdaOrderBuilder
 
     /// <summary>Допуск по XY у остальных узлов, метры.</summary>
     public const double NodeDeviationXy = 0.1;
+    public const double WorkingNodeActionDeviationXy = 0.02;
+    public const double WorkingNodeActionDeviationTheta = 0.05;
 
     /// <summary>Допуск по курсу у остальных узлов, радианы.</summary>
     public const double NodeDeviationTheta = 0.1;
@@ -47,6 +49,15 @@ public static class VdaOrderBuilder
     private const string DefaultActionBlockingType = "SOFT";
 
     private const string VirtualEdgePrefix = "VIRTUAL_START_";
+
+    /// <summary>Префикс идентификатора виртуального старта восстановления застрявшего робота.</summary>
+    public const string VirtualStartRecoveryPrefix = "VIRTUAL_START_RECOVER_";
+
+    /// <summary>Допуск по XY у виртуального узла восстановления, метры.</summary>
+    public const double VirtualStartRecoveryDeviationXy = 0.05;
+
+    /// <summary>Допуск по курсу у виртуального узла восстановления, радианы.</summary>
+    public const double VirtualStartRecoveryDeviationTheta = 0.05;
 
     /// <summary>
     /// Шаг дискретизации при разборе траектории карты. Для заказа используется сама кривая,
@@ -71,10 +82,15 @@ public static class VdaOrderBuilder
             : Math.Min(request.SliceNodeCount, plan.Nodes.Count - start);
 
         // Чанк не должен разрывать тройку «узел-якорь — виртуальное ребро — дубль»: без всех
-        // трех узлов робот не свяжет действие с продолжением заказа, поэтому минимум три узла.
-        if (plan.AnchorStart && start == 0 && count < 3)
+        // трех узлов робот не свяжет действие с продолжением заказа, поэтому минимум три узла
+        // (четыре, если перед тройкой стоит виртуальный узел восстановления).
+        if (plan.AnchorStart && start == 0)
         {
-            count = Math.Min(3, plan.Nodes.Count - start);
+            var minCount = plan.VirtualStart ? 4 : 3;
+            if (count < minCount)
+            {
+                count = Math.Min(minCount, plan.Nodes.Count - start);
+            }
         }
 
         var last = start + count - 1;
@@ -248,17 +264,38 @@ public static class VdaOrderBuilder
 
         // Сообщение плеча начинается на узле-якоре: тройка «узел — виртуальное ребро — дубль»
         // перед маршрутом. Маршрут может быть пустым: робот уже стоит в узле-якоре.
+        PlanChain plan;
         if (request.AnchorNode is { } anchor)
         {
-            return AnchorPlan(anchor, route);
+            plan = AnchorPlan(anchor, route);
         }
-
-        if (route.Nodes.Count == 0)
+        else
         {
-            throw new InvalidOperationException("Маршрут пуст: собирать заказ не из чего.");
+            if (route.Nodes.Count == 0)
+            {
+                throw new InvalidOperationException("Маршрут пуст: собирать заказ не из чего.");
+            }
+
+            plan = route;
         }
 
-        return NeedsVirtualStart(request, route) ? PrependVirtualStart(route) : route;
+        if (request.VirtualStartRecovery)
+        {
+            if (request.RobotX is not { } robotX
+                || request.RobotY is not { } robotY
+                || !double.IsFinite(robotX)
+                || !double.IsFinite(robotY))
+            {
+                throw new InvalidOperationException(
+                    "Виртуальный старт восстановления требует конечных координат робота.");
+            }
+
+            return PrependVirtualStart(plan, recovery: true);
+        }
+
+        return request.AnchorNode is null && NeedsVirtualStart(request, route)
+            ? PrependVirtualStart(route)
+            : plan;
     }
 
     /// <summary>
@@ -337,7 +374,7 @@ public static class VdaOrderBuilder
     /// виртуальный узел получает <c>sequenceId = база</c>, виртуальное ребро — <c>база + 1</c>,
     /// первый узел маршрута становится <c>база + 2</c>.
     /// </summary>
-    private static PlanChain PrependVirtualStart(PlanChain plan)
+    private static PlanChain PrependVirtualStart(PlanChain plan, bool recovery = false)
     {
         var nodes = new List<WarehouseNode>(plan.Nodes.Count + 1) { plan.Nodes[0] };
         nodes.AddRange(plan.Nodes);
@@ -345,7 +382,12 @@ public static class VdaOrderBuilder
         var edges = new List<PlanEdge>(plan.Edges.Count + 1) { new(null, RouteEdgeDirection.Forward) };
         edges.AddRange(plan.Edges);
 
-        return new PlanChain(nodes, edges, VirtualStart: true);
+        return new PlanChain(
+            nodes,
+            edges,
+            VirtualStart: true,
+            AnchorStart: plan.AnchorStart,
+            RecoveryStart: recovery);
     }
 
     /// <summary>
@@ -396,11 +438,13 @@ public static class VdaOrderBuilder
         }
 
         // Узел-якорь: первый узел сообщения плеча. Координаты карты, курса нет, допуски 0.3/3.14,
-        // действий нет — за ним идет виртуальное ребро и дубль узла с действием.
-        var isAnchorPose = plan.AnchorStart && index == 0;
+        // действий нет — за ним идет виртуальное ребро и дубль узла с действием. При виртуальном
+        // старте восстановления перед тройкой стоит виртуальный узел, индексы сдвинуты на один.
+        var anchorOffset = plan.VirtualStart ? 1 : 0;
+        var isAnchorPose = plan.AnchorStart && index == anchorOffset;
 
         // Дубль узла-якоря: здесь и только здесь выполняется действие вил начала плеча.
-        var isAnchorAction = plan.AnchorStart && index == 1;
+        var isAnchorAction = plan.AnchorStart && index == anchorOffset + 1;
 
         // Цель заказа — последний узел плана.
         var isTarget = index == plan.Nodes.Count - 1;
@@ -488,8 +532,16 @@ public static class VdaOrderBuilder
                 position["theta"] = theta.Value;
             }
 
-            position["allowedDeviationXY"] = Math.Max(node.AllowedDeviationXY ?? 0, NodeDeviationXy);
-            position["allowedDeviationTheta"] = Math.Max(node.AllowedDeviationTheta ?? 0, NodeDeviationTheta);
+            // У рабочего узла с действием вил точность остановки критична: запас до паллеты
+            // мал, и робот, остановившийся на границе общего допуска 0.1 м, после
+            // простого подъезда и выдвижения вил недоезжает до захвата паллеты.
+            var tightStop = isWorking && ((isTarget && hasAction) || isAnchorAction);
+            position["allowedDeviationXY"] = tightStop
+                ? WorkingNodeActionDeviationXy
+                : Math.Max(node.AllowedDeviationXY ?? 0, NodeDeviationXy);
+            position["allowedDeviationTheta"] = tightStop
+                ? WorkingNodeActionDeviationTheta
+                : Math.Max(node.AllowedDeviationTheta ?? 0, NodeDeviationTheta);
         }
 
         position["mapId"] = request.MapId;
@@ -548,7 +600,8 @@ public static class VdaOrderBuilder
         // Узел-якорь: ребро 0 — виртуальное, первое ребро маршрута (1) начинается на дубле узла,
         // где робот стоит вилами к паллете, поэтому курс считается по дублю (эталон:
         // 801-wo-1-6-wa178 и 801-wo-2-7-wa62 дают PI).
-        var firstMovement = plan.AnchorStart ? index == 1 : first;
+        var anchorEdgeIndex = plan.VirtualStart ? 1 : 0;
+        var firstMovement = plan.AnchorStart ? index == anchorEdgeIndex + 1 : first;
         var orientation = firstMovement ? FirstEdgeOrientation(request, plan, index, link) : 0;
 
         // Концы кривой берутся из узлов сообщения, а не из узлов карты: у рабочего узла робот
@@ -711,10 +764,11 @@ public static class VdaOrderBuilder
     private static WorkingNodeStop ResolveStop(VdaOrderRequest request, PlanChain plan, int index)
     {
         var node = plan.Nodes[index];
+        var anchorOffset = plan.VirtualStart ? 1 : 0;
         return WorkingNodeStopResolver.Resolve(
             request.Graph,
             plan.Nodes,
-            plan.AnchorStart && index <= 1 ? 0 : index,
+            plan.AnchorStart && index <= anchorOffset + 1 ? anchorOffset : index,
             request.RobotX ?? node.X,
             request.RobotY ?? node.Y);
     }
@@ -725,19 +779,26 @@ public static class VdaOrderBuilder
     private static JsonObject BuildVirtualStartNode(VdaOrderRequest request, PlanChain plan)
     {
         var target = plan.Nodes[1];
+        var robotX = request.RobotX ?? target.X;
+        var robotY = request.RobotY ?? target.Y;
+        var course = Math.Atan2(target.Y - robotY, target.X - robotX);
         var position = new JsonObject
         {
-            ["x"] = request.RobotX ?? target.X,
-            ["y"] = request.RobotY ?? target.Y,
-            ["theta"] = request.RobotTheta ?? target.Theta,
-            ["allowedDeviationXY"] = Math.Max(target.AllowedDeviationXY ?? 0, NodeDeviationXy),
-            ["allowedDeviationTheta"] = Math.Max(target.AllowedDeviationTheta ?? 0, NodeDeviationTheta),
+            ["x"] = robotX,
+            ["y"] = robotY,
+            ["theta"] = request.RobotTheta ?? course,
+            ["allowedDeviationXY"] = plan.RecoveryStart
+                ? VirtualStartRecoveryDeviationXy
+                : Math.Max(target.AllowedDeviationXY ?? 0, NodeDeviationXy),
+            ["allowedDeviationTheta"] = plan.RecoveryStart
+                ? VirtualStartRecoveryDeviationTheta
+                : Math.Max(target.AllowedDeviationTheta ?? 0, NodeDeviationTheta),
             ["mapId"] = request.MapId,
         };
 
         return new JsonObject
         {
-            ["nodeId"] = VirtualStartId(target),
+            ["nodeId"] = VirtualStartId(target, plan.RecoveryStart),
             ["sequenceId"] = request.SequenceIdBase,
             ["released"] = true,
             ["nodePosition"] = position,
@@ -757,27 +818,27 @@ public static class VdaOrderBuilder
 
         // Тройка узла-якоря: ребро идет от узла к нему же (эталон: start = end = wo-1-6).
         // Виртуальный старт позы: от виртуального узла к первому узлу маршрута.
-        var startNodeId = plan.AnchorStart && index == 0
-            ? plan.Nodes[index].NodeId
-            : plan.VirtualStart && index == 0
-                ? VirtualStartId(target)
-                : plan.Nodes[index].NodeId;
+        var isVirtualStartEdge = plan.VirtualStart && index == 0;
+        var recovery = isVirtualStartEdge && plan.RecoveryStart;
+        var edgeId = VirtualStartId(target, recovery);
+        var startNodeId = isVirtualStartEdge ? edgeId : plan.Nodes[index].NodeId;
 
         return new JsonObject
         {
-            ["edgeId"] = VirtualStartId(target),
+            ["edgeId"] = edgeId,
             ["sequenceId"] = request.SequenceIdBase + (index * 2) + 1,
             ["startNodeId"] = startNodeId,
             ["endNodeId"] = target.NodeId,
             ["orientation"] = null,
             ["orientationType"] = null,
-            ["rotationAllowed"] = false,
+            ["rotationAllowed"] = recovery,
             ["released"] = true,
             ["actions"] = new JsonArray(),
         };
     }
 
-    private static string VirtualStartId(WarehouseNode node) => VirtualEdgePrefix + node.NodeId;
+    private static string VirtualStartId(WarehouseNode node, bool recovery = false) =>
+        (recovery ? VirtualStartRecoveryPrefix : VirtualEdgePrefix) + node.NodeId;
 
     private static JsonObject BuildAction(
         string actionType,
@@ -870,5 +931,6 @@ public static class VdaOrderBuilder
         List<WarehouseNode> Nodes,
         List<PlanEdge> Edges,
         bool VirtualStart,
-        bool AnchorStart = false);
+        bool AnchorStart = false,
+        bool RecoveryStart = false);
 }

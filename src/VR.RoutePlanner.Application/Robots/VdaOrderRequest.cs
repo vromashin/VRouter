@@ -57,6 +57,13 @@ namespace VR.RoutePlanner.Application.Robots;
 /// Параметры действия целевого узла: устройство зарядки и точка стыковки. Вилочные ключи
 /// <c>BuildAction</c> здесь не используются.
 /// </param>
+/// <param name="VirtualStartRecovery">
+/// Принудительный виртуальный старт в фактической позе робота для первого сообщения
+/// (восстановление застрявшего на ребре робота): перед маршрутом появляются узел
+/// <c>VIRTUAL_START_RECOVER_&lt;nodeId&gt;</c> с <c>sequenceId = SequenceIdBase</c> и ребро
+/// <c>SequenceIdBase + 1</c> к первому узлу маршрута, номера исходных узлов и ребер
+/// сдвигаются на +2. Требует <see cref="RobotX"/> и <see cref="RobotY"/>.
+/// </param>
 public sealed record VdaOrderRequest(
     PlannedRoute Route,
     WarehouseGraph Graph,
@@ -82,4 +89,5 @@ public sealed record VdaOrderRequest(
     bool FirstNodeIsPose = false,
     string? TargetNodeActionType = null,
     string? TargetNodeActionBlockingType = null,
-    IReadOnlyDictionary<string, object?>? TargetNodeActionParameters = null);
+    IReadOnlyDictionary<string, object?>? TargetNodeActionParameters = null,
+    bool VirtualStartRecovery = false);

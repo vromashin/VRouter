@@ -143,6 +143,71 @@ public sealed class SimpleTaskWorkerQueueTests
     }
 
     /// <summary>Сообщение задачи WMS: действия подбора и выгрузки.</summary>
+    [Fact]
+    public async Task Execute_StuckRecoveryReplacesOrder_WatcherSwitchesAndPublishesFinished()
+    {
+        var stand = new WorkerStand();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-REC"), cts.Token);
+        Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
+
+        var oldOrder = Assert.Single(stand.Orders.Snapshot());
+        var serial = oldOrder.AgvSerialNumber;
+        var stuck = stand.Snapshot(serial) with
+        {
+            OrderId = oldOrder.OrderId,
+            OrderUpdateId = 0,
+            Driving = true,
+            LastNodeId = stand.Start.NodeId,
+            LastNodeSequenceId = 0,
+            PositionX = stand.Start.X + 0.2,
+            PositionY = stand.Start.Y,
+            ReceivedAt = stand.Time.Now,
+        };
+        stand.States.Snapshots[serial] = stuck;
+        await stand.Service.ApplyStateAsync(stuck, cts.Token);
+
+        // Второй замер через окно застревания запускает recovery: cancelOrder старого заказа.
+        stand.Time.Now += TimeSpan.FromSeconds(6);
+        var second = stuck with { ReceivedAt = stand.Time.Now };
+        stand.States.Snapshots[serial] = second;
+        await stand.Service.ApplyStateAsync(second, cts.Token);
+        Assert.Equal(RobotOrderStatuses.Cancelled, stand.Orders.Orders[oldOrder.OrderId].Status);
+
+        // Спокойное состояние: recovery публикует новый ORD_ заказ и связывает его со старым.
+        var calm = stand.Snapshot(serial) with
+        {
+            OrderId = oldOrder.OrderId,
+            Driving = false,
+            LastNodeId = stand.Start.NodeId,
+            LastNodeSequenceId = 0,
+            PositionX = stand.Start.X,
+            PositionY = stand.Start.Y,
+            ReceivedAt = stand.Time.Now,
+        };
+        stand.States.Snapshots[serial] = calm;
+        await stand.Service.ApplyStateAsync(calm, cts.Token);
+
+        var newOrderId = stand.Service.GetReplacementOrderId(oldOrder.OrderId);
+        Assert.NotNull(newOrderId);
+        Assert.NotEqual(oldOrder.OrderId, newOrderId);
+        var newOrder = await stand.Orders.GetAsync(newOrderId!, cts.Token);
+        Assert.NotNull(newOrder);
+        await stand.Orders.SaveAsync(
+            newOrder! with { Status = RobotOrderStatuses.Completed, CompletedAt = stand.Time.Now },
+            cts.Token);
+
+        await WaitAsync(() => stand.Events.Payloads.Any(payload =>
+            payload.Contains("\"Finished\"", StringComparison.Ordinal)
+            && payload.Contains("T-REC", StringComparison.Ordinal)));
+
+        Assert.DoesNotContain(stand.Events.Payloads, payload =>
+            payload.Contains("\"Failed\"", StringComparison.Ordinal)
+            || payload.Contains("\"Cancelled\"", StringComparison.Ordinal));
+    }
+
     private static string TaskPayload(
         string taskId,
         int? priority = null,
@@ -217,6 +282,8 @@ internal sealed class WorkerStand
             [toPick, toDrop, fromParking, fromCharging]);
 
         Planner.Routes[(Start.Id, Pick.Id)] = OrderFixtures.Route([(toPick.EdgeId, RouteEdgeDirection.Forward)]);
+        Planner.Routes[(Start.Id, Drop.Id)] = OrderFixtures.Route(
+            [(toPick.EdgeId, RouteEdgeDirection.Forward), (toDrop.EdgeId, RouteEdgeDirection.Forward)]);
         Planner.Routes[(Pick.Id, Drop.Id)] = OrderFixtures.Route([(toDrop.EdgeId, RouteEdgeDirection.Forward)]);
         Planner.Routes[(ParkingNode.Id, Pick.Id)] = OrderFixtures.Route([(fromParking.EdgeId, RouteEdgeDirection.Forward)]);
         Planner.Routes[(ChargingNode.Id, Pick.Id)] = OrderFixtures.Route([(fromCharging.EdgeId, RouteEdgeDirection.Forward)]);

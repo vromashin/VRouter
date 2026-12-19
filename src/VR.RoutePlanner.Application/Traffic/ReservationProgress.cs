@@ -58,9 +58,19 @@ public static class ReservationProgress
             return [];
         }
 
+        // Пройденные ребра и просроченные будущие ребра буфера освобождаются. Будущее ребро
+        // дальше следующего (последовательность > lastNode + 1) робот физически не мог начать,
+        // а его просроченное окно иначе навсегда блокирует встречных роботов. Текущее следующее
+        // ребро (lastNode + 1) не освобождается по времени: по нему уже могла уйти команда.
+        // Ребро с неизвестной позицией в плане (OrderPosition == null) не освобождается:
+        // fail-closed, иначе открывается физически занятый роботом ресурс. Такой резерв
+        // снимается только явной отменой или завершением заказа.
         var edgeDecisions = items
             .Where(item => item.IsEdge
-                && (!item.OrderPosition.HasValue || item.OrderPosition.Value < lastNodeSequenceId))
+                && item.OrderPosition.HasValue
+                && (item.OrderPosition.Value < lastNodeSequenceId
+                    || (item.OrderPosition.Value > lastNodeSequenceId + 1
+                        && item.EndTime <= now)))
             .Select(item => new ReservationProgressDecision(item.ReservationId, ReservationStatus.Released, ReasonPassed))
             .ToList();
         var progressItems = items.Where(item => !item.IsEdge).ToList();

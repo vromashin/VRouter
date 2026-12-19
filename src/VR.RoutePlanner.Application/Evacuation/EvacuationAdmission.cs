@@ -49,15 +49,23 @@ public static class EvacuationAdmission
         bool hasPendingTask = false,
         bool safetyViolation = false,
         bool hasKnownPosition = true,
-        bool ignoreSnapshotOrderId = false)
+        bool ignoreSnapshotOrderId = false,
+        bool allowStaleStopped = false)
     {
         if (snapshot is null)
         {
             return EvacuationAdmissionDecision.Deny(EvacuationReasonCodes.RobotOffline);
         }
 
-        if (!string.Equals(snapshot.ConnectionState, "ONLINE", StringComparison.OrdinalIgnoreCase)
-            || now - snapshot.ReceivedAt > stateFresh)
+        if (!string.Equals(snapshot.ConnectionState, "ONLINE", StringComparison.OrdinalIgnoreCase))
+        {
+            return EvacuationAdmissionDecision.Deny(EvacuationReasonCodes.RobotOffline);
+        }
+
+        // Стоящий робот без новых state не должен считаться офлайн только по возрасту снимка:
+        // контроллеры и симулятор публикуют state по изменениям, а не как heartbeat. Если же
+        // снимок устарел, а робот числится движущимся, его положение неизвестно.
+        if (now - snapshot.ReceivedAt > stateFresh && (!allowStaleStopped || snapshot.Driving))
         {
             return EvacuationAdmissionDecision.Deny(EvacuationReasonCodes.RobotOffline);
         }

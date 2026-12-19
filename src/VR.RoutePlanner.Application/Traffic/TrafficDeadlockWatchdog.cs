@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using VR.RoutePlanner.Application.Configuration;
+using VR.RoutePlanner.Application.Evacuation;
 using VR.RoutePlanner.Application.Robots;
 
 namespace VR.RoutePlanner.Application.Traffic;
@@ -48,6 +49,7 @@ public sealed class TrafficDeadlockWatchdog
     private readonly IOptions<ReservationOptions> _options;
     private readonly TimeProvider _time;
     private readonly ILogger<TrafficDeadlockWatchdog> _logger;
+    private readonly EvacuationCycleObserver? _evacuation;
 
     /// <summary>Наблюдаемые циклы: ключ участников и момент первого обнаружения.</summary>
     private readonly Dictionary<string, DateTimeOffset> _seen = new(StringComparer.Ordinal);
@@ -72,7 +74,8 @@ public sealed class TrafficDeadlockWatchdog
         TrafficMetrics metrics,
         IOptions<ReservationOptions> options,
         TimeProvider time,
-        ILogger<TrafficDeadlockWatchdog> logger)
+        ILogger<TrafficDeadlockWatchdog> logger,
+        EvacuationCycleObserver? evacuation = null)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(waits);
@@ -89,6 +92,7 @@ public sealed class TrafficDeadlockWatchdog
         _options = options;
         _time = time;
         _logger = logger;
+        _evacuation = evacuation;
     }
 
     /// <summary>
@@ -126,6 +130,10 @@ public sealed class TrafficDeadlockWatchdog
                 continue;
             }
 
+            // Подтвержденный цикл ожиданий передается наблюдателю эвакуации: если участники
+            // свободны и пусты (их заказы уже отменены), координатор выберет жертву перестановки.
+            RecordEvacuationCycle(cycle, waits, reservations, now);
+
             var victim = await ResolveAsync(cycle, waits, reservations, escalated, ct).ConfigureAwait(false);
             if (victim is null)
             {
@@ -145,6 +153,66 @@ public sealed class TrafficDeadlockWatchdog
         }
 
         return new TrafficDeadlockResult(cycles, escalated, failed);
+    }
+
+    /// <summary>
+    /// Записывает ребра цикла ожиданий для эвакуации: робот ждет ресурс, занятый другим
+    /// участником цикла. Только подтвержденные владельцы из активных резервов.
+    /// </summary>
+    private void RecordEvacuationCycle(
+        TrafficDeadlockCycle cycle,
+        IReadOnlyList<TrafficWait> waits,
+        IReadOnlyList<ActiveReservation> reservations,
+        DateTimeOffset now)
+    {
+        if (_evacuation is null)
+        {
+            return;
+        }
+
+        var recorded = 0;
+        foreach (var robot in cycle.Robots)
+        {
+            var wait = waits.FirstOrDefault(item =>
+                string.Equals(item.RobotId, robot, StringComparison.Ordinal)
+                && item.ResourceId is not null);
+            if (wait?.ResourceId is not { } resourceId)
+            {
+                continue;
+            }
+
+            var owner = wait.OwnerRobotId;
+            if (string.IsNullOrWhiteSpace(owner))
+            {
+                owner = reservations
+                    .Where(item => item.ResourceId == resourceId && item.IsActive)
+                    .OrderBy(item => item.StartTime)
+                    .Select(item => item.RobotId)
+                    .FirstOrDefault();
+            }
+
+            if (string.IsNullOrWhiteSpace(owner)
+                || !cycle.Robots.Contains(owner, StringComparer.Ordinal)
+                || string.Equals(owner, robot, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var resourceCode = reservations
+                .Where(item => item.ResourceId == resourceId && item.IsActive)
+                .Select(item => item.ResourceCode)
+                .FirstOrDefault(code => !string.IsNullOrWhiteSpace(code));
+            if (_evacuation.RecordBlocked(robot, owner, resourceCode, wait.NodeId, now))
+            {
+                recorded++;
+            }
+        }
+
+        _logger.LogInformation(
+            "TRAFFIC_DEADLOCK: цикл {Robots}, ребер для эвакуации записано {Recorded}, ожиданий {Waits}",
+            string.Join(" -> ", cycle.Robots),
+            recorded,
+            waits.Count);
     }
 
     /// <summary>

@@ -1,0 +1,27 @@
+Команды и результаты (без секретов):
+
+1) dotnet build VR.RoutePlanner.sln --nologo -v q
+Сборка успешно завершена. Предупреждений: 0, Ошибок: 0.
+
+2) dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --nologo -v q
+Пройден! не пройдено 0, пройдено 1096, пропущено 0, всего 1096, длительность 3 s.
+
+3) dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo --filter "FullyQualifiedName~Concurrent_ApplyState_And_CheckTimeouts_ExtendOnceWithSingleUpdateId"
+Пройден! 1/1.
+
+4) dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo --filter "FullyQualifiedName~Execute_StuckRecoveryReplacesOrder_WatcherSwitchesAndPublishesFinished"
+Пройден! 1/1.
+
+5) dotnet test tests\VR.RoutePlanner.Tests.Integration\VR.RoutePlanner.Tests.Integration.csproj --no-build --nologo --filter "FullyQualifiedName~Traffic" -v q
+Пройден! не пройдено 0, пройдено 18, пропущено 0, всего 18, длительность 46 s.
+
+Новые/обновленные unit-тесты:
+- ReservationProgressTests.Resolve_EdgeWithoutPosition_FailClosed_DoesNotRelease
+- ReservationProgressTests.Resolve_KnownPassedEdge_Released_AndNextEdgeNotReleased
+- RobotOrderStateMachineTests.CheckTimeouts_FailedByTimeout_DoesNotReleaseWithoutConfirmedStop
+- RobotOrderStateMachineTests.CheckTimeouts_DrivingTrue_KeepsReservationsAndHoldsActualNode
+- RobotOrderStateMachineTests.CheckTimeouts_ConfirmedCalmState_ReleasesTrafficAndHoldsActualNode
+- RobotOrderStateMachineTests.SendInstantAction_CancelOrder_DrivingTrue_DoesNotReleaseTraffic
+- RobotOrderStateMachineTests.SendInstantAction_CancelOrder_ConfirmedStop_ReleasesTraffic
+- SegmentOrderDeliveryTests.Concurrent_ApplyState_And_CheckTimeouts_ExtendOnceWithSingleUpdateId
+- SimpleTaskWorkerQueueTests.Execute_StuckRecoveryReplacesOrder_WatcherSwitchesAndPublishesFinished

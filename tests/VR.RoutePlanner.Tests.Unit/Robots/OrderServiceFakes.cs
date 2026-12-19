@@ -320,8 +320,12 @@ internal sealed class FakeComposer : IVdaOrderComposer
 
 internal sealed class FakePlanner(int nodes) : Application.Planning.IPathPlanner
 {
+    public List<Application.Planning.RoutePlanRequest> Requests { get; } = [];
+
     public Task<RoutePlanResult> PlanAsync(Application.Planning.RoutePlanRequest request, CancellationToken ct)
     {
+        Requests.Add(request);
+
         // Как настоящий планировщик: маршрут из nodes узлов состоит из nodes - 1 сегментов.
         var segments = Enumerable.Range(0, Math.Max(0, nodes - 1))
             .Select(_ => new RouteSegment(

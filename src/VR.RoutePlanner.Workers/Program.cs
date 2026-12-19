@@ -65,5 +65,8 @@ if (chargingOptions.Enabled)
     builder.Services.AddHostedService<RobotRelocationWorker>();
 }
 
+// Эвакуация из циклов ожиданий должна тикать всегда, а не только вместе с автоперемещением.
+builder.Services.AddHostedService<EvacuationWorker>();
+
 var host = builder.Build();
 host.Run();

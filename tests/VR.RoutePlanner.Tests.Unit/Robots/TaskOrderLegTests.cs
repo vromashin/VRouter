@@ -395,8 +395,8 @@ public sealed class TaskOrderServiceTests
         Assert.Equal(stand.Pick.NodeId, duplicate["nodeId"]!.GetValue<string>());
         Assert.Equal(firstLast + 2, duplicate["sequenceId"]!.GetValue<int>());
         Assert.Equal(0.0, duplicate["nodePosition"]!["theta"]!.GetValue<double>(), 9);
-        Assert.Equal(0.1, duplicate["nodePosition"]!["allowedDeviationXY"]!.GetValue<double>(), 9);
-        Assert.Equal(0.1, duplicate["nodePosition"]!["allowedDeviationTheta"]!.GetValue<double>(), 9);
+        Assert.Equal(VdaOrderBuilder.WorkingNodeActionDeviationXy, duplicate["nodePosition"]!["allowedDeviationXY"]!.GetValue<double>(), 9);
+        Assert.Equal(VdaOrderBuilder.WorkingNodeActionDeviationTheta, duplicate["nodePosition"]!["allowedDeviationTheta"]!.GetValue<double>(), 9);
         Assert.Equal(["pick"], TaskOrderBuilderTests.ActionTypes(duplicate));
 
         // За дублем — маршрут до цели плеча с действием drop.
@@ -655,6 +655,7 @@ public sealed class SimpleTaskWorkerLegTests
             positionX: stand.Start.X,
             positionY: stand.Start.Y));
         stand.AtPick("TSK:T-1");
+        CompletePickOnPublish(stand);
         var agvs = new FakeAgvRepository();
         var agvAtPick = agvs.Add(OrderTestData.Serial, stand.Pick.X, stand.Pick.Y, hasLoad: true);
         agvAtPick.LastNodeId = stand.Pick.NodeId;
@@ -703,17 +704,19 @@ public sealed class SimpleTaskWorkerLegTests
         Assert.Equal(stand.Drop.NodeId, order.TargetNodeId);
         Assert.Single(stand.Orders.Orders);
 
-        // Сообщение 0 — только движение к узлу подбора, действий нет (П-2).
-        Assert.All(
-            stand.Message(0)["nodes"]!.AsArray(),
-            node => Assert.Empty(node!["actions"]!.AsArray()));
+        // Сообщение 0: действие pick уже в целевом узле первого плеча, чтобы робот выполнил
+        // его сразу по прибытии и не ждал следующего обновления.
+        var firstNodes = stand.Message(0)["nodes"]!.AsArray();
+        var pickNode = firstNodes[^1]!;
+        Assert.Equal(stand.Pick.NodeId, pickNode["nodeId"]!.GetValue<string>());
+        Assert.Equal(["pick"], TaskOrderBuilderTests.ActionTypes(pickNode));
 
-        // Сообщение 1 начинается на узле-якоре: pick на дубле узла, drop в цели плеча.
+        // Сообщение 1 начинается на узле-якоре: дубликата pick на узле-якоре нет, drop в цели плеча.
         var nodes = stand.Message(1)["nodes"]!.AsArray();
         Assert.Equal(stand.Pick.NodeId, nodes[0]!["nodeId"]!.GetValue<string>());
         Assert.Empty(nodes[0]!["actions"]!.AsArray());
         Assert.Equal(stand.Pick.NodeId, nodes[1]!["nodeId"]!.GetValue<string>());
-        Assert.Equal(["pick"], TaskOrderBuilderTests.ActionTypes(nodes[1]!));
+        Assert.Empty(nodes[1]!["actions"]!.AsArray());
         Assert.Equal(stand.Drop.NodeId, nodes[^1]!["nodeId"]!.GetValue<string>());
         Assert.Contains("drop", TaskOrderBuilderTests.ActionTypes(nodes[^1]!));
         Assert.Equal(
@@ -746,6 +749,7 @@ public sealed class SimpleTaskWorkerLegTests
         };
         stand.Orders.Orders[foreign.OrderId] = foreign;
 
+        CompletePickOnPublish(stand);
         var worker = CreateWorker(stand);
         var task = TwoActionTask(stand);
 
@@ -755,7 +759,7 @@ public sealed class SimpleTaskWorkerLegTests
         // Заказ задачи один: TSK:<taskId>, второй номер заказа не создается (О-7).
         Assert.Equal("TSK:T-1", order.OrderId);
         Assert.Equal(0, stand.Numbers.Calls);
-        Assert.Single(stand.Publisher.Orders);
+        Assert.Equal(2, stand.Publisher.Orders.Count);
         Assert.Equal("TSK:T-1", stand.Message(0)["orderId"]!.GetValue<string>());
         Assert.Equal(0, stand.Message(0)["orderUpdateId"]!.GetValue<int>());
 
@@ -782,10 +786,11 @@ public sealed class SimpleTaskWorkerLegTests
 
         // Между плечами у робота появляется активный заказ автопереезда: продолжение плеча
         // идет по заказу задачи, а не по «текущему активному заказу робота».
-        stand.Publisher.AfterPublish = _ =>
+        stand.Publisher.AfterPublish = payload =>
         {
             stand.Publisher.AfterPublish = null;
             stand.Orders.Orders["ORD_00002"] = OrderTestData.Order("ORD_00002", RobotOrderStatuses.Executing);
+            FinishPickAction(stand, payload);
         };
 
         var worker = CreateWorker(stand);
@@ -818,6 +823,55 @@ public sealed class SimpleTaskWorkerLegTests
             new WmsTaskAction(1, stand.Pick.NodeId, WmsTaskParser.PickUp),
             new WmsTaskAction(2, stand.Drop.NodeId, WmsTaskParser.DropOff),
         ]);
+
+    /// <summary>
+    /// Отмечает действие pick из опубликованного плана как FINISHED: продолжение плеча
+    /// ждет терминальный статус действия в свежем state, а не только HasLoad/LastNode.
+    /// </summary>
+    private static void CompletePickOnPublish(TaskOrderStand stand) =>
+        stand.Publisher.AfterPublish = payload => FinishPickAction(stand, payload);
+
+    private static void FinishPickAction(TaskOrderStand stand, string payload)
+    {
+        var nodes = JsonNode.Parse(payload)?["nodes"]?.AsArray();
+        if (nodes is null)
+        {
+            return;
+        }
+
+        foreach (var node in nodes)
+        {
+            if (node?["actions"] is not JsonArray actions)
+            {
+                continue;
+            }
+
+            foreach (var action in actions)
+            {
+                if (!string.Equals(
+                        action?["actionType"]?.GetValue<string>(),
+                        "pick",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var actionId = action?["actionId"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(actionId))
+                {
+                    continue;
+                }
+
+                var current = stand.States.Snapshots[OrderTestData.Serial];
+                var rest = (current.ActionStates ?? [])
+                    .Where(item => !string.Equals(item.ActionId, actionId, StringComparison.Ordinal))
+                    .ToList();
+                rest.Add(new RobotActionState(actionId, "pick", "FINISHED"));
+                stand.States.Snapshots[OrderTestData.Serial] = current with { ActionStates = rest };
+                return;
+            }
+        }
+    }
 
     private static SimpleTaskWorker CreateWorker(TaskOrderStand stand)
     {

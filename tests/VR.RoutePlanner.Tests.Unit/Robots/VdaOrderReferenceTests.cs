@@ -187,8 +187,8 @@ public sealed class VdaOrderReferenceTests
         var target = nodes[1]!;
         Assert.Equal(slot.NodeId, target["nodeId"]!.GetValue<string>());
         Assert.Equal(2, target["sequenceId"]!.GetValue<int>());
-        Assert.Equal(0.1, target["nodePosition"]!["allowedDeviationXY"]!.GetValue<double>(), 9);
-        Assert.Equal(0.1, target["nodePosition"]!["allowedDeviationTheta"]!.GetValue<double>(), 9);
+        Assert.Equal(VdaOrderBuilder.WorkingNodeActionDeviationXy, target["nodePosition"]!["allowedDeviationXY"]!.GetValue<double>(), 9);
+        Assert.Equal(VdaOrderBuilder.WorkingNodeActionDeviationTheta, target["nodePosition"]!["allowedDeviationTheta"]!.GetValue<double>(), 9);
         Assert.Equal(0.0, target["nodePosition"]!["theta"]!.GetValue<double>(), 9);
         var action = Assert.Single(target["actions"]!.AsArray());
         Assert.Equal("pick", action!["actionType"]!.GetValue<string>());

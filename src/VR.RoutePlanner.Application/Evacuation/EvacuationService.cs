@@ -144,6 +144,16 @@ public sealed class EvacuationService
         var cycles = EvacuationCycleDetector.FindCycles(edges);
         result = result with { CyclesFound = result.CyclesFound + cycles.Count };
 
+        if (edges.Count > 0 || cycles.Count > 0)
+        {
+            _logger.LogInformation(
+                "Эвакуация: наблюдение ребер {Edges}, циклов {Cycles}: {EdgesText}",
+                edges.Count,
+                cycles.Count,
+                string.Join("; ", edges.Select(edge =>
+                    $"{edge.FromRobotId}->{edge.ToRobotId}:{edge.ResourceCode ?? "-"}")));
+        }
+
         if (cycles.Count == 0)
         {
             _metrics.Record(result);
@@ -163,6 +173,12 @@ public sealed class EvacuationService
                 var mapId = snapshot?.MapId;
                 if (string.IsNullOrWhiteSpace(mapId))
                 {
+                    _logger.LogInformation(
+                        "Эвакуация: робот {RobotId} из цикла {Cycle} пропущен: снимок {HasSnapshot}, карта {MapId}",
+                        robotId,
+                        cycle.Key,
+                        snapshot is not null,
+                        mapId ?? "-");
                     continue;
                 }
 
@@ -245,14 +261,23 @@ public sealed class EvacuationService
                     loadedRobots.Contains(robotId),
                     _quarantine.IsHardQuarantined(robotId, now),
                     now,
-                    TimeSpan.FromSeconds(_limits.StateFreshSeconds));
+                    TimeSpan.FromSeconds(_limits.StateFreshSeconds),
+                    ignoreSnapshotOrderId: true,
+                    allowStaleStopped: !string.IsNullOrWhiteSpace(snapshot?.OrderId));
                 if (!admission.Admitted)
                 {
-                    _logger.LogDebug(
-                        "Эвакуация: робот {RobotId} карты {MapId} не допущен: {Reason}",
+                    _logger.LogInformation(
+                        "Эвакуация: робот {RobotId} карты {MapId} не допущен: {Reason}; "
+                        + "активный заказ {HasActiveOrder}, snapshot order {SnapshotOrder}, driving {Driving}, "
+                        + "нагрузка {HasLoad}, действия {Actions}",
                         robotId,
                         mapId,
-                        admission.Reason);
+                        admission.Reason,
+                        hasActiveOrder,
+                        snapshot?.OrderId ?? "-",
+                        snapshot?.Driving,
+                        loadedRobots.Contains(robotId),
+                        string.Join(",", snapshot?.ActionStates?.Select(action => $"{action.ActionType}:{action.ActionStatus}") ?? []));
                     continue;
                 }
 
@@ -280,7 +305,7 @@ public sealed class EvacuationService
                     continue;
                 }
 
-                result = result.Add(await ProcessCandidateAsync(
+                var candidateOutcome = await ProcessCandidateAsync(
                     incident,
                     cycle,
                     robotId,
@@ -292,7 +317,19 @@ public sealed class EvacuationService
                     activeReservations,
                     occupiedByMap,
                     now,
-                    ct).ConfigureAwait(false));
+                    ct).ConfigureAwait(false);
+                result = result.Add(candidateOutcome);
+                _logger.LogInformation(
+                    "Эвакуация: кандидат {RobotId} цикла {Cycle}: заказов {Orders}, пауза {Paused}, "
+                    + "эскалация {Escalated}, диагностика {Diagnostics}, инцидент {Status}/{Reason}",
+                    robotId,
+                    cycle.Key,
+                    candidateOutcome.OrdersCreated,
+                    candidateOutcome.Paused,
+                    candidateOutcome.Escalated,
+                    candidateOutcome.Diagnostics,
+                    incident.Status,
+                    incident.Reason);
                 drafts[key] = incident;
             }
         }
@@ -419,6 +456,10 @@ public sealed class EvacuationService
                 continue;
             }
 
+            // Прибывший эвакуационный заказ больше не держит старых резервов: снимаем все
+            // его резервы и закрепляем цель. Устаревший LastNodeId из симулятора после
+            // target-only заказа больше не возвращает HOLD на покинутый узел.
+            await _traffic.ReleaseAsync(incident.RobotId, ct).ConfigureAwait(false);
             var held = await _traffic.HoldAsync(incident.RobotId, incident.MapId, incident.TargetNodeId, ct)
                 .ConfigureAwait(false);
             if (held)
@@ -826,8 +867,8 @@ public sealed class EvacuationService
         var held = await _robotLock.TryEnterAsync(robotId, RobotLockWait, ct).ConfigureAwait(false);
         if (held is null)
         {
-            _logger.LogDebug(
-                "Эвакуация: робот {RobotId} занят обычной задачей, попытка не расходуется",
+            _logger.LogInformation(
+                "Эвакуация: робот {RobotId} занят блокировкой операции, попытка не расходуется",
                 robotId);
             return EvacuationTickResult.Empty;
         }
@@ -848,21 +889,29 @@ public sealed class EvacuationService
             }
 
             var fresh = await _states.GetLatestAsync(robotId, ct).ConfigureAwait(false);
+            var hasActiveOrderNow = activeOrders.Any(order =>
+                string.Equals(order.AgvSerialNumber, robotId, StringComparison.Ordinal));
             var admission = EvacuationAdmission.Evaluate(
                 fresh,
-                activeOrders.Any(order => string.Equals(order.AgvSerialNumber, robotId, StringComparison.Ordinal)),
+                hasActiveOrderNow,
                 loadKnown && freshLoaded.Contains(robotId),
                 _quarantine.IsHardQuarantined(robotId, now),
                 now,
                 TimeSpan.FromSeconds(_limits.StateFreshSeconds),
                 loadKnown: loadKnown,
-                ignoreSnapshotOrderId: incident.IsFailureOrigin);
+                // Активного заказа в базе нет: номер в старом state после cancelOrder не владелец.
+                ignoreSnapshotOrderId: !hasActiveOrderNow,
+                allowStaleStopped: !string.IsNullOrWhiteSpace(fresh?.OrderId));
             if (!admission.Admitted)
             {
-                _logger.LogDebug(
-                    "Эвакуация: робот {RobotId} перед выдачей заказа не допущен: {Reason}",
+                _logger.LogInformation(
+                    "Эвакуация: робот {RobotId} перед выдачей заказа не допущен: {Reason}; driving {Driving}, "
+                    + "нагрузка {HasLoad}, действия {Actions}",
                     robotId,
-                    admission.Reason);
+                    admission.Reason,
+                    fresh?.Driving,
+                    freshLoaded.Contains(robotId),
+                    string.Join(",", fresh?.ActionStates?.Select(action => $"{action.ActionType}:{action.ActionStatus}") ?? []));
                 if (incident.IsFailureOrigin)
                 {
                     // Неопределенность перед публикацией: робота не двигаем, оставляем

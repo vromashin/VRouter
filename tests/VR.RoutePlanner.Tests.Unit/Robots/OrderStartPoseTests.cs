@@ -73,5 +73,9 @@ public sealed class OrderStartPoseTests
         var order = JsonNode.Parse(Assert.Single(publisher.Orders).Payload)!;
         var firstNode = order["nodes"]!.AsArray()[0]!;
         Assert.Equal(robotX, firstNode["nodePosition"]!["x"]!.GetValue<double>(), 9);
+        Assert.DoesNotContain(
+            "VIRTUAL_START",
+            firstNode["nodeId"]!.GetValue<string>(),
+            StringComparison.Ordinal);
     }
 }

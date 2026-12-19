@@ -1,0 +1,10 @@
+Команды проверки (ветка ai/stage6-traffic, правки не закоммичены по указанию родителя):
+1) dotnet build VR.RoutePlanner.sln -v q --nologo
+   -> Сборка успешно завершена. Предупреждений: 6, Ошибок: 0
+2) dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --nologo -v q --filter "FullyQualifiedName~Tasks"
+   -> Пройден! не пройдено 0, пройдено 132, пропущено 0, всего 132
+3) dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build --nologo -v q
+   -> Пройден! не пройдено 0, пройдено 1089, пропущено 0, всего 1089
+
+Новые тесты: tests\VR.RoutePlanner.Tests.Unit\Tasks\SimpleTaskWorkerActionNodeConflictTests.cs
+Стенд не запускался (dotnet run запрещен).

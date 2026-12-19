@@ -36,7 +36,7 @@ public sealed class VdaOrderNodeTests
         Assert.Equal(0.0, position["theta"]!.GetValue<double>(), 9);
         Assert.Equal(slot.X - WorkingNodeGeometry.WrkLength, stopX, 6);
         Assert.Equal(0.0, stopY, 9);
-        Assert.Equal(0.1, position["allowedDeviationXY"]!.GetValue<double>(), 9);
+        Assert.Equal(VdaOrderBuilder.WorkingNodeActionDeviationXy, position["allowedDeviationXY"]!.GetValue<double>(), 9);
 
         var action = node["actions"]![0]!;
         Assert.Equal("pick", action["actionType"]!.GetValue<string>());

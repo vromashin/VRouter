@@ -60,6 +60,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// </summary>
     public const string ReasonOrderNotOwned = "ORDER_NOT_OWNED";
 
+    /// <summary>Поза робота неизвестна: виртуальный старт восстановления невозможен.</summary>
+    public const string ReasonRobotPositionUnknown = "ROBOT_POSITION_UNKNOWN";
+
     private static readonly TimeSpan UpdateThrottle = TimeSpan.FromSeconds(2);
 
     private static readonly string[] ActiveStatuses =
@@ -77,6 +80,13 @@ public sealed class RobotOrderService : IRobotOrderFailure
         RobotOrderStatuses.Accepted,
         RobotOrderStatuses.Executing,
     ];
+
+    private static readonly TimeSpan StuckWindow = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan StuckCalmTimeout = TimeSpan.FromSeconds(15);
+    private const double StuckMoveMeters = 0.05;
+    private const double StuckNodeToleranceMeters = 0.75;
+    private const int StuckMaxAttempts = 3;
+    private const string StuckCancelActionType = "cancelOrder";
 
     private readonly IPathPlanner _planner;
     private readonly IVdaOrderComposer composer;
@@ -122,6 +132,14 @@ public sealed class RobotOrderService : IRobotOrderFailure
     private readonly ConcurrentDictionary<string, OrderProgress> _progress = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// Уже наблюдавшиеся активные действия плана по заказу: симулятор удаляет завершенное
+    /// действие из <c>actionStates</c>, поэтому отсутствие ранее виденного действия означает
+    /// завершение, а отсутствие еще не виденного — что оно еще не начиналось.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _seenPlanActions =
+        new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Начало непрерывного ожидания чужого ресурса трафика по заказу. Пока ожидание идет,
     /// <c>PROGRESS_TIMEOUT</c> не применяется: робот стоит не из-за отказа, а потому что
     /// уступает дорогу. Без этого честная уступка проваливала заказ (стенд: ORD_00325
@@ -143,6 +161,66 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <see cref="CheckTimeoutsAsync"/> ловит <c>UPDATE_NOT_ACCEPTED</c>. После рестарта теряется.
     /// </summary>
     private readonly ConcurrentDictionary<string, UpdatePublication> _updates = new(StringComparer.Ordinal);
+
+    /// <summary>Наблюдения за застывшим на ребре роботом по серийному номеру.</summary>
+    private readonly ConcurrentDictionary<string, StuckWatch> _stuckWatches = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Намерения восстановления после отмены заказа застрявшего робота: переживают отмену
+    /// старого заказа и ждут спокойного состояния перед публикацией нового маршрута.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, StuckRecovery> _stuckRecoveries = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Исходные заказы, по которым идет восстановление застрявшего робота (cancelOrder уже
+    /// отправлен, новый заказ еще не опубликован). Нужно наблюдателю WMS, чтобы не принять
+    /// отмену старого заказа за отмену задачи.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _recoveryPending = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Замена исходного заказа на заказ восстановления (<c>ORD_</c>): связь задачи WMS
+    /// с новым заказом после отмены старого. Только в памяти процесса.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, string> _orderReplacements = new(StringComparer.Ordinal);
+
+    private long _stuckDetected;
+    private long _stuckCancelsSent;
+    private long _stuckRecovered;
+    private long _stuckEscalated;
+
+    /// <summary>Сколько раз замечено застревание на ребре с момента старта процесса.</summary>
+    public long StuckDetectedCount => Interlocked.Read(ref _stuckDetected);
+
+    /// <summary>Сколько мгновенных действий <c>cancelOrder</c> отправлено для восстановления.</summary>
+    public long StuckCancelsSentCount => Interlocked.Read(ref _stuckCancelsSent);
+
+    /// <summary>Сколько восстановлений завершилось публикацией нового заказа.</summary>
+    public long StuckRecoveredCount => Interlocked.Read(ref _stuckRecovered);
+
+    /// <summary>Сколько восстановлений эскалировано без публикации.</summary>
+    public long StuckRecoveryEscalatedCount => Interlocked.Read(ref _stuckEscalated);
+
+    /// <summary>
+    /// Заказ восстановления, заменивший исходный заказ застрявшего робота, либо <c>null</c>.
+    /// Связь хранится в памяти процесса и теряется при рестарте.
+    /// </summary>
+    /// <param name="orderId">Исходный заказ (например, заказ WMS <c>TSK:</c>).</param>
+    /// <returns>Идентификатор заказа восстановления либо <c>null</c>.</returns>
+    public string? GetReplacementOrderId(string orderId) =>
+        !string.IsNullOrWhiteSpace(orderId)
+        && _orderReplacements.TryGetValue(orderId, out var replacement)
+            ? replacement
+            : null;
+
+    /// <summary>
+    /// Признак, что по исходному заказу идет восстановление застрявшего робота: старый заказ
+    /// уже отменен, новый еще не опубликован.
+    /// </summary>
+    /// <param name="orderId">Исходный заказ.</param>
+    /// <returns><c>true</c>, если восстановление в процессе.</returns>
+    public bool IsRecoveryPending(string orderId) =>
+        !string.IsNullOrWhiteSpace(orderId) && _recoveryPending.ContainsKey(orderId);
 
     /// <summary>
     /// Создает сервис заказов.
@@ -298,9 +376,31 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// Разрешить служебный заказ роботу на карантине после провала: автопереезд на стоянку
     /// обязан увести робота с общего узла маршрута, иначе он блокирует остальных.
     /// </param>
+    /// <param name="stateSnapshot">
+    /// Явное состояние робота для старта и первого узла (восстановление после отмены):
+    /// если задано, свежий <c>state</c> из хранилища не запрашивается.
+    /// </param>
+    /// <param name="startNodeIdOverride">
+    /// Явный узел старта маршрута вместо разрешения по <c>lastNodeId</c> и координатам.
+    /// Нужен восстановлению застрявшего робота, стоящего между узлами.
+    /// </param>
+    /// <param name="virtualStartRecovery">
+    /// Первое сообщение заказа начинается виртуальным узлом
+    /// <c>VIRTUAL_START_RECOVER_&lt;nodeId&gt;</c> в фактической позе робота из
+    /// <paramref name="stateSnapshot"/>: нужно восстановлению застрявшего на ребре робота,
+    /// когда физическая позиция вне допуска первого узла карты. Планировщик и резервы
+    /// трафика по-прежнему работают по реальному маршруту от <paramref name="startNodeIdOverride"/>.
+    /// </param>
     /// <returns>Созданный заказ.</returns>
     /// <exception cref="OrderInProgressException">У робота уже есть незавершенный заказ.</exception>
     /// <exception cref="OrderRejectedException">Заказ не создан: карта, узел или маршрут недоступны.</exception>
+    /// <summary>Сериализация создания заказов: проверка резервов/плана и сохранение атомарны по процессу.</summary>
+    private static readonly SemaphoreSlim OrderCreationGate = new(1, 1);
+
+    /// <summary>
+    /// Создает заказ роботу: маршрут, участки, резервы трафика, сохранение. Планирование,
+    /// резервирование и запись выполняются последовательно для всех путей вызова.
+    /// </summary>
     public async Task<RobotOrder> CreateTaskOrderAsync(
         string mapId,
         string serialNumber,
@@ -314,7 +414,55 @@ public sealed class RobotOrderService : IRobotOrderFailure
         IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
         string? orderIdOverride = null,
         TrafficTaskPriority? priority = null,
-        bool allowQuarantined = false)
+        bool allowQuarantined = false,
+        RobotSnapshot? stateSnapshot = null,
+        string? startNodeIdOverride = null,
+        bool virtualStartRecovery = false)
+    {
+        await OrderCreationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await CreateTaskOrderCoreAsync(
+                mapId,
+                serialNumber,
+                firstLegTargetNodeId,
+                hasLoad,
+                finalTargetNodeId,
+                targetActionType,
+                ct,
+                targetNodeActionType,
+                targetNodeActionBlockingType,
+                targetNodeActionParameters,
+                orderIdOverride,
+                priority,
+                allowQuarantined,
+                stateSnapshot,
+                startNodeIdOverride,
+                virtualStartRecovery).ConfigureAwait(false);
+        }
+        finally
+        {
+            OrderCreationGate.Release();
+        }
+    }
+
+    private async Task<RobotOrder> CreateTaskOrderCoreAsync(
+        string mapId,
+        string serialNumber,
+        string firstLegTargetNodeId,
+        bool hasLoad,
+        string finalTargetNodeId,
+        string? targetActionType,
+        CancellationToken ct,
+        string? targetNodeActionType = null,
+        string? targetNodeActionBlockingType = null,
+        IReadOnlyDictionary<string, object?>? targetNodeActionParameters = null,
+        string? orderIdOverride = null,
+        TrafficTaskPriority? priority = null,
+        bool allowQuarantined = false,
+        RobotSnapshot? stateSnapshot = null,
+        string? startNodeIdOverride = null,
+        bool virtualStartRecovery = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(mapId);
         ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
@@ -388,8 +536,20 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // Работаем с последним известным состоянием: если живого state еще нет (сервис только
         // поднялся, робот молчит), берем последнее из базы. Иначе создание заказа ложно падает
         // с NODE_NOT_FOUND на существующей карте.
-        var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false)
+        var snapshot = stateSnapshot
+            ?? await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false)
             ?? await _states.GetLastKnownAsync(serialNumber, ct).ConfigureAwait(false);
+
+        if (virtualStartRecovery
+            && (snapshot is null
+                || !double.IsFinite(snapshot.PositionX)
+                || !double.IsFinite(snapshot.PositionY)
+                || !double.IsFinite(snapshot.Theta)))
+        {
+            throw new OrderRejectedException(
+                ReasonRobotPositionUnknown,
+                "Виртуальный старт восстановления невозможен: поза робота неизвестна.");
+        }
 
         var graph = await _graphs.LoadAsync(mapId, ct).ConfigureAwait(false);
         if (graph is null)
@@ -401,7 +561,10 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // фактические X/Y/theta с широкими допусками, поэтому initPosition не нужен.
         // В потоке заказа AGVControl его не отправляет: для рабочего узла такая коррекция
         // уводила робота внутрь стеллажа к паллете.
-        var from = RobotStartNodeResolver.Resolve(graph, snapshot);
+        var from = string.IsNullOrWhiteSpace(startNodeIdOverride)
+            ? RobotStartNodeResolver.Resolve(graph, snapshot)
+            : graph.Nodes.Values.FirstOrDefault(node =>
+                node.IsActive && string.Equals(node.NodeId, startNodeIdOverride, StringComparison.Ordinal));
         var to = graph.Nodes.Values.FirstOrDefault(node => node.NodeId == targetNodeId);
         if (from is null || to is null)
         {
@@ -544,14 +707,103 @@ public sealed class RobotOrderService : IRobotOrderFailure
             AnchorActionType: stationary ? legAction : null,
             TargetActionType: stationary ? null : legAction,
             SequenceIdBase: 0,
-            FirstNodeIsPose: true,
+            FirstNodeIsPose: !virtualStartRecovery,
             // Действие целевого узла (startCharging у CHARGING): без вилочных параметров (Д-4).
             TargetNodeActionType: targetNodeActionType,
             TargetNodeActionBlockingType: targetNodeActionBlockingType,
-            TargetNodeActionParameters: targetNodeActionParameters);
+            TargetNodeActionParameters: targetNodeActionParameters,
+            // Восстановление застрявшего на ребре: виртуальный узел в фактической позе робота
+            // вместо первого узла карты, маршрут и действия сдвигаются на +2.
+            VirtualStartRecovery: virtualStartRecovery);
 
-        // В PlanJson лежит полный план: нарезка нужна только для отправки и обновлений.
+        // PlanJson лежит полный план: нарезка нужна только для отправки и обновлений.
         var planJson = composer.Compose(fullRequest);
+
+        // Два активных заказа не должны одновременно делить ребра маршрута: при движении
+        // навстречу в одном коридоре роботы встают в 1.3 м друг от друга, а резервы по
+        // времени не спасают от встречи, когда оба уже в коридоре. Второй заказ ждет
+        // завершения первого, как задача по одному узлу погрузки (NODE_BUSY).
+        if (orderId.StartsWith("TSK:", StringComparison.Ordinal))
+        {
+            var newEdges = PlanEdgeIds(planJson);
+            if (plan.Route is not null)
+            {
+                foreach (var segment in plan.Route.Segments)
+                {
+                    if (!string.IsNullOrWhiteSpace(segment.EdgeCode))
+                    {
+                        newEdges.Add(segment.EdgeCode);
+                    }
+                }
+            }
+            var newNodeIds = PlanNodeIds(planJson)
+                .Where(nodeId => !nodeId.StartsWith("VIRTUAL_START_", StringComparison.Ordinal))
+                .ToHashSet(StringComparer.Ordinal);
+            if (newEdges.Count > 0 || newNodeIds.Count > 0)
+            {
+                var active = await _orders.GetActiveAsync(ct).ConfigureAwait(false);
+                _logger.LogInformation(
+                    "Проверка пересечения маршрута {OrderId} робота {Serial}: ребер {Edges}, узлов {Nodes}, активных заказов {Active}: {ActiveText}",
+                    orderId,
+                    serialNumber,
+                    newEdges.Count,
+                    newNodeIds.Count,
+                    active.Count,
+                    string.Join("; ", active.Select(other =>
+                        $"{other.OrderId}/{other.AgvSerialNumber}/{other.Status}/{(string.IsNullOrWhiteSpace(other.PlanJson) ? 0 : PlanNodeIds(other.PlanJson).Count)} узлов")));
+                // Один WMS-заказ в работе за раз: встречный коридор узкий, а проверка по
+                // планам ненадежна из-за нарезки и коротких маршрутов. Следующая задача
+                // ждет, пока предыдущий TSK-заказ не завершится или не отменится.
+                var activeWms = active.FirstOrDefault(other =>
+                    !string.Equals(other.AgvSerialNumber, serialNumber, StringComparison.Ordinal)
+                    && other.OrderId.StartsWith("TSK:", StringComparison.Ordinal));
+                if (activeWms is not null)
+                {
+                    _logger.LogWarning(
+                        "Заказ {OrderId} робота {Serial}: активен WMS-заказ {OtherOrder} робота {OtherSerial}, "
+                        + "заказ не выдан до его завершения",
+                        orderId,
+                        serialNumber,
+                        activeWms.OrderId,
+                        activeWms.AgvSerialNumber);
+                    throw new OrderRejectedException(
+                        TrafficReservationResult.ReasonBlocked,
+                        $"Активен другой WMS-заказ {activeWms.OrderId} робота {activeWms.AgvSerialNumber}.",
+                        activeWms.AgvSerialNumber,
+                        null);
+                }
+
+                foreach (var other in active)
+                {
+                    if (string.Equals(other.AgvSerialNumber, serialNumber, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var otherEdges = PlanEdgeIds(other.PlanJson);
+                    var otherNodes = PlanNodeIds(other.PlanJson);
+                    var shared = newEdges.FirstOrDefault(otherEdges.Contains);
+                    var sharedNode = shared is null ? newNodeIds.FirstOrDefault(otherNodes.Contains) : null;
+                    if (shared is not null || sharedNode is not null)
+                    {
+                        _logger.LogWarning(
+                            "Заказ {OrderId} робота {Serial}: маршрут пересекает активный заказ {OtherOrder} робота {OtherSerial} "
+                            + "(ребро {Edge}, узел {Node}), заказ не выдан до завершения встречного маршрута",
+                            orderId,
+                            serialNumber,
+                            other.OrderId,
+                            other.AgvSerialNumber,
+                            shared ?? "-",
+                            sharedNode ?? "-");
+                        throw new OrderRejectedException(
+                            TrafficReservationResult.ReasonBlocked,
+                            $"Маршрут пересекает активный заказ {other.OrderId} робота {other.AgvSerialNumber}.",
+                            other.AgvSerialNumber,
+                            shared ?? sharedNode);
+                    }
+                }
+            }
+        }
 
         // Этап 4, шаг 4: при Routing:Segments:Enabled робот получает первый участок, а остальные
         // участки держатся в полном плане и уходят обновлениями заказа по мере прохождения.
@@ -990,7 +1242,7 @@ public sealed class RobotOrderService : IRobotOrderFailure
         ArgumentNullException.ThrowIfNull(order);
         ArgumentException.ThrowIfNullOrWhiteSpace(taskOrderId);
 
-        if (string.Equals(order.OrderId, taskOrderId, StringComparison.Ordinal))
+        if (IsTaskOrderOrReplacement(order.OrderId, taskOrderId))
         {
             return order;
         }
@@ -1002,6 +1254,37 @@ public sealed class RobotOrderService : IRobotOrderFailure
         throw new OrderRejectedException(
             ReasonOrderNotOwned,
             $"Заказ {order.OrderId} не принадлежит задаче (ожидался {taskOrderId}).");
+    }
+
+    /// <summary>
+    /// Заказ задачи или заказ восстановления, последовательно заменивший его: после
+    /// застревания плечи продолжаются в <c>ORD_</c>-заказе восстановления.
+    /// </summary>
+    private bool IsTaskOrderOrReplacement(string orderId, string taskOrderId)
+    {
+        if (string.Equals(orderId, taskOrderId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var current = taskOrderId;
+        for (var depth = 0; depth < 8; depth++)
+        {
+            var replacement = GetReplacementOrderId(current);
+            if (replacement is null)
+            {
+                return false;
+            }
+
+            if (string.Equals(orderId, replacement, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            current = replacement;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1340,14 +1623,42 @@ public sealed class RobotOrderService : IRobotOrderFailure
                 snapshot.SerialNumber);
         }
 
+        if (_stuckRecoveries.TryGetValue(snapshot.SerialNumber, out var pendingRecovery))
+        {
+            if (pendingRecovery.Stage == StuckRecoveryStage.AwaitingCalm)
+            {
+                var (handled, recoveredOrder) = await TryAdvanceStuckRecoveryAsync(
+                        pendingRecovery,
+                        snapshot,
+                        now,
+                        ct)
+                    .ConfigureAwait(false);
+                if (handled)
+                {
+                    return recoveredOrder;
+                }
+            }
+            else if (pendingRecovery.Stage == StuckRecoveryStage.Published
+                && !string.IsNullOrWhiteSpace(snapshot.OrderId)
+                && !string.Equals(snapshot.OrderId, pendingRecovery.PublishedOrderId, StringComparison.Ordinal)
+                && !string.Equals(snapshot.OrderId, pendingRecovery.OriginalOrderId, StringComparison.Ordinal))
+            {
+                // Робот перешел к другому заказу: намерение восстановления больше не актуально.
+                _stuckRecoveries.TryRemove(snapshot.SerialNumber, out _);
+                _recoveryPending.TryRemove(pendingRecovery.OriginalOrderId, out _);
+            }
+        }
+
         if (string.IsNullOrWhiteSpace(snapshot.OrderId))
         {
+            _stuckWatches.TryRemove(snapshot.SerialNumber, out _);
             return await CloseWithoutOrderIdAsync(snapshot, now, ct).ConfigureAwait(false);
         }
 
         var order = await _orders.GetAsync(snapshot.OrderId!, ct).ConfigureAwait(false);
         if (order is null)
         {
+            _stuckWatches.TryRemove(snapshot.SerialNumber, out _);
             return null;
         }
 
@@ -1412,6 +1723,17 @@ public sealed class RobotOrderService : IRobotOrderFailure
         var reachedTarget = !string.IsNullOrWhiteSpace(order.TargetNodeId)
             && string.Equals(snapshot.LastNodeId, order.TargetNodeId, StringComparison.Ordinal);
 
+        // Запоминаем все увиденные активные действия до проверки завершения: симулятор удаляет
+        // FINISHED действие из actionStates, и без этой отметки оно считалось бы не начатым.
+        if (snapshot.ActionStates is { Count: > 0 } observedActions)
+        {
+            var seenActions = _seenPlanActions.GetOrAdd(order.OrderId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
+            foreach (var action in observedActions)
+            {
+                seenActions.TryAdd(action.ActionId, 0);
+            }
+        }
+
         if (status == RobotOrderStatuses.Executing
             && !snapshot.Driving
             && !HasRunningAction(snapshot)
@@ -1427,6 +1749,38 @@ public sealed class RobotOrderService : IRobotOrderFailure
         {
             // Заказ закрыт: пройден весь план, отметку получают и узлы без отдельного lastNodeId.
             nodes = nodes.Select(node => node.Reached ? node : node with { Reached = true }).ToList();
+        }
+
+        var stuckCancelSent = false;
+        try
+        {
+            stuckCancelSent = await ObserveStuckAsync(order with { Status = status }, snapshot, now, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(
+                exception,
+                "Робот {Serial}: ошибка проверки застревания на ребре",
+                snapshot.SerialNumber);
+        }
+
+        if (stuckCancelSent)
+        {
+            // cancelOrder уже перевел заказ в Cancelled и снял резервы (SendInstantActionAsync):
+            // локальный снимок state не должен вернуть старый заказ в активный статус.
+            var cancelled = await _orders.GetAsync(order.OrderId, ct).ConfigureAwait(false)
+                ?? (order with { Status = RobotOrderStatuses.Cancelled });
+            ForgetOrder(order.OrderId);
+            _logger.LogInformation(
+                "Заказ {OrderId}: отменен для восстановления застрявшего робота {Serial}",
+                cancelled.OrderId,
+                snapshot.SerialNumber);
+            return cancelled;
         }
 
         var changed = status != order.Status
@@ -1485,8 +1839,16 @@ public sealed class RobotOrderService : IRobotOrderFailure
             await ReleaseSegmentsAsync(updated.OrderId, updated.Status, ct).ConfigureAwait(false);
         }
 
-        await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
-        await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
+        if (string.Equals(updated.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+        {
+            await _traffic.ReleaseAsync(updated.AgvSerialNumber, ct).ConfigureAwait(false);
+            await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            // Отмена/провал по state: снимаем резервы только при подтвержденной остановке.
+            await ReleaseTrafficAfterFailureAsync(updated, snapshot, now, updated.Status, ct).ConfigureAwait(false);
+        }
 
         // Телеметрия этапа 4.5: фактические показатели, остановки, пробег, статус и фактические
         // метки участков дописываются в строки, заведенные при создании заказа.
@@ -1822,7 +2184,11 @@ public sealed class RobotOrderService : IRobotOrderFailure
         }
 
         // Одна попытка на достигнутый узел: без реального прогресса обновление не повторяется.
-        if (_lastUpdateSequence.TryGetValue(order.AgvSerialNumber, out var lastSequence)
+        // Исключение: следующий участок еще PLANNED (не выдан). Его повторная попытка на том же
+        // достигнутом узле допустима: иначе после завершения текущего участка продолжение
+        // не публикуется и заказ упирается в конец участка до PROGRESS_TIMEOUT.
+        if (next.Status != RouteSegmentStatus.Planned
+            && _lastUpdateSequence.TryGetValue(order.AgvSerialNumber, out var lastSequence)
             && reachedSequence <= lastSequence)
         {
             return order;
@@ -2222,16 +2588,9 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         await _orders.SaveAsync(failed, ct).ConfigureAwait(false);
         await ReleaseSegmentsAsync(failed.OrderId, reason, ct).ConfigureAwait(false);
-        await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
         ForgetOrder(failed.OrderId);
+        await ReleaseTrafficAfterFailureAsync(failed, held, now, reason, ct).ConfigureAwait(false);
         await QuarantineAfterFailureAsync(serialNumber, reason, held, now, ct).ConfigureAwait(false);
-
-        // Робот остался стоять там, где застрял: место закрепляем за ним, чтобы сосед
-        // не планировал проезд через занятый узел.
-        if (held is not null)
-        {
-            await HoldPositionAsync(held, ct).ConfigureAwait(false);
-        }
 
         _logger.LogError(
             "Заказ {OrderId} робота {Serial} провален по причине {Reason}",
@@ -2261,10 +2620,38 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
         foreach (var active in await _orders.GetActiveAsync(ct).ConfigureAwait(false))
         {
-            var order = await _orders.GetAsync(active.OrderId, ct).ConfigureAwait(false);
-            if (order is null)
+            // Тот же per-robot семафор, что у ApplyStateAsync/AppendLegAsync: таймер и state
+            // не должны одновременно продолжить заказ с одним orderUpdateId. Ожидание ограничено,
+            // чтобы занятый state не подвесил воркер таймеров; при занятом семафоре тик пропускается.
+            var gate = _serialGates.GetOrAdd(active.AgvSerialNumber, _ => new SemaphoreSlim(1, 1));
+            if (!await gate.WaitAsync(TimeSpan.FromMilliseconds(50), ct).ConfigureAwait(false))
             {
                 continue;
+            }
+
+            try
+            {
+                await CheckTimeoutForOrderAsync(active, options, now, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        return failed;
+
+        async Task CheckTimeoutForOrderAsync(
+            RobotOrder active,
+            OrderOptions options,
+            DateTimeOffset now,
+            CancellationToken ct)
+        {
+            // Повторное чтение под семафором: state мог сменить статус/orderUpdateId, пока ждали.
+            var order = await _orders.GetAsync(active.OrderId, ct).ConfigureAwait(false);
+            if (order is null || !ActiveStatuses.Contains(order.Status))
+            {
+                return;
             }
 
             var snapshot = await _states.GetLatestAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
@@ -2285,6 +2672,32 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
             if (order.Status == RobotOrderStatuses.Executing && snapshot is not null)
             {
+                if (HasStaleActiveAction(snapshot, now))
+                {
+                    // Активное действие давно не обновляется: симулятор реального робота
+                    // не публикует FINISHED при выключенном поиске паллеты. Снимаем
+                    // зависший статус, чтобы продолжить заказ; при реальном занятом
+                    // действии робот сам отклонит продолжение.
+                    var staleActions = snapshot.ActionStates!
+                        .Where(action => IsActiveActionStatus(action.ActionStatus))
+                        .Select(action => action.ActionId)
+                        .ToHashSet(StringComparer.Ordinal);
+                    var normalized = snapshot with
+                    {
+                        ActionStates = snapshot.ActionStates!
+                            .Where(action => !staleActions.Contains(action.ActionId))
+                            .ToList(),
+                    };
+                    await ApplyStateAsync(normalized, ct).ConfigureAwait(false);
+                    order = await _orders.GetAsync(active.OrderId, ct).ConfigureAwait(false);
+                    if (order is null || !ActiveStatuses.Contains(order.Status))
+                    {
+                        return;
+                    }
+
+                    snapshot = normalized;
+                }
+
                 // Стоящий робот новых state не присылает, поэтому ожидание не закончится само:
                 // пробуем резерв заново каждый тик. Держатель мог уехать, и путь уже свободен.
                 await RetryTrafficAsync(order, snapshot, ct).ConfigureAwait(false);
@@ -2340,28 +2753,22 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
             if (reason is null)
             {
-                continue;
+                return;
             }
 
             await _orders
                 .SaveAsync(order with { Status = RobotOrderStatuses.Failed, FailureReason = reason }, ct)
                 .ConfigureAwait(false);
             await ReleaseSegmentsAsync(order.OrderId, reason, ct).ConfigureAwait(false);
-            await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
             ForgetOrder(order.OrderId);
+            // Освобождаем резервы только при подтвержденной остановке; иначе сохраняем их
+            // и закрепляем HOLD на фактическом узле.
+            await ReleaseTrafficAfterFailureAsync(order, snapshot, now, reason, ct).ConfigureAwait(false);
             await QuarantineAfterFailureAsync(order.AgvSerialNumber, reason, snapshot, now, ct).ConfigureAwait(false);
-
-            // Стоящий робот остается закрепленным за узлом: таймер не освобождает HOLD.
-            if (snapshot is not null)
-            {
-                await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
-            }
 
             _logger.LogWarning("Заказ {OrderId} провален: {Reason}", order.OrderId, reason);
             failed++;
         }
-
-        return failed;
     }
 
     /// <summary>
@@ -2536,6 +2943,71 @@ public sealed class RobotOrderService : IRobotOrderFailure
     }
 
     /// <summary>
+    /// Остановка робота подтверждена свежим <c>state</c>: робот не движется, активных
+    /// действий нет, снимок не старше <c>StateSilenceSeconds</c>.
+    /// </summary>
+    /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <returns><c>true</c>, если остановка подтверждена.</returns>
+    private bool IsRobotStopped(RobotSnapshot? snapshot, DateTimeOffset now)
+    {
+        if (snapshot is null)
+        {
+            return false;
+        }
+
+        if (snapshot.Driving || HasRunningAction(snapshot))
+        {
+            return false;
+        }
+
+        return (now - snapshot.ReceivedAt).TotalSeconds <= _options.Value.Order.StateSilenceSeconds;
+    }
+
+    /// <summary>
+    /// Освобождает резервы робота после провала/отмены заказа только при подтвержденной
+    /// остановке. Пока остановка не подтверждена, резервы остаются в силе (fail-closed):
+    /// иначе физически занятый узел или ребро открываются соседям. В этом случае делается
+    /// попытка закрепить HOLD на фактическом узле, чтобы защита шла по положению робота.
+    /// </summary>
+    /// <param name="order">Проваленный или отмененный заказ.</param>
+    /// <param name="snapshot">Последнее состояние робота либо <c>null</c>.</param>
+    /// <param name="now">Текущий момент.</param>
+    /// <param name="reason">Причина для журнала.</param>
+    /// <param name="ct">Токен отмены.</param>
+    private async Task ReleaseTrafficAfterFailureAsync(
+        RobotOrder order,
+        RobotSnapshot? snapshot,
+        DateTimeOffset now,
+        string reason,
+        CancellationToken ct)
+    {
+        if (IsRobotStopped(snapshot, now))
+        {
+            await _traffic.ReleaseAsync(order.AgvSerialNumber, ct).ConfigureAwait(false);
+            if (snapshot is not null)
+            {
+                await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (snapshot is not null)
+        {
+            await HoldPositionAsync(snapshot, ct).ConfigureAwait(false);
+        }
+
+        _logger.LogWarning(
+            "Заказ {OrderId} ({Reason}): остановка робота {Serial} не подтверждена (state={State}, driving={Driving}); резервы сохранены до подтвержденной остановки",
+            order.OrderId,
+            reason,
+            order.AgvSerialNumber,
+            snapshot is null ? "нет" : "есть",
+            snapshot?.Driving);
+    }
+
+    /// <summary>
     /// Закрепляет за роботом узел, на котором он остался без заказа. Без этого другой робот
     /// видит узел свободным, планирует через него и физически упирается в стоящего соседа.
     /// </summary>
@@ -2548,8 +3020,37 @@ public sealed class RobotOrderService : IRobotOrderFailure
             return;
         }
 
+        // Симулятор после target-only эвакуационного заказа может оставить в state старый
+        // LastNodeId, хотя физически робот уже на цели. Для стоянки берем ближайший узел
+        // карты к фактической позиции, если он однозначно рядом; иначе LastNodeId.
+        var nodeId = snapshot.LastNodeId!;
+        if (!string.IsNullOrWhiteSpace(snapshot.MapId))
+        {
+            try
+            {
+                var graph = await _graphs.LoadAsync(snapshot.MapId!, ct).ConfigureAwait(false);
+                var nearest = graph.Nodes.Values
+                    .Where(node => node.IsActive)
+                    .Select(node => (Node: node, Distance: Math.Sqrt(
+                        Math.Pow(node.X - snapshot.PositionX, 2) + Math.Pow(node.Y - snapshot.PositionY, 2))))
+                    .Where(item => item.Distance <= 0.5)
+                    .OrderBy(item => item.Distance)
+                    .ThenBy(item => item.Node.NodeId, StringComparer.Ordinal)
+                    .Select(item => item.Node.NodeId)
+                    .FirstOrDefault();
+                if (!string.IsNullOrWhiteSpace(nearest))
+                {
+                    nodeId = nearest;
+                }
+            }
+            catch (Exception exception) when (exception is InvalidOperationException or KeyNotFoundException)
+            {
+                // Карта недоступна: остается LastNodeId из снимка.
+            }
+        }
+
         await _traffic
-            .HoldAsync(snapshot.SerialNumber, snapshot.MapId!, snapshot.LastNodeId!, ct)
+            .HoldAsync(snapshot.SerialNumber, snapshot.MapId!, nodeId, ct)
             .ConfigureAwait(false);
     }
 
@@ -2740,17 +3241,34 @@ public sealed class RobotOrderService : IRobotOrderFailure
     /// <param name="actionId">Идентификатор действия.</param>
     /// <param name="ct">Токен отмены.</param>
     /// <returns>Идентификатор действия.</returns>
+    public Task<string> SendInstantActionAsync(
+        string serialNumber,
+        string actionType,
+        string actionId,
+        CancellationToken ct) =>
+        SendInstantActionAsync(serialNumber, actionType, actionId, parameters: null, ct);
+
+    /// <summary>
+    /// Публикует мгновенное действие роботу с явными параметрами (<c>actionParameters</c>).
+    /// </summary>
+    /// <param name="serialNumber">Серийный номер робота.</param>
+    /// <param name="actionType">Тип действия.</param>
+    /// <param name="actionId">Идентификатор действия.</param>
+    /// <param name="parameters">Параметры действия; <c>null</c> — без <c>actionParameters</c>.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Идентификатор действия.</returns>
     public async Task<string> SendInstantActionAsync(
         string serialNumber,
         string actionType,
         string actionId,
+        IReadOnlyDictionary<string, object?>? parameters,
         CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(serialNumber);
         ArgumentException.ThrowIfNullOrWhiteSpace(actionType);
         ArgumentException.ThrowIfNullOrWhiteSpace(actionId);
 
-        var payload = VdaInstantActionPayload.Build(actionType, actionId, _time.GetUtcNow());
+        var payload = VdaInstantActionPayload.Build(actionType, actionId, _time.GetUtcNow(), parameters);
         await _publisher
             .PublishInstantActionAsync(_options.Value.Order.Manufacturer, serialNumber, payload, ct)
             .ConfigureAwait(false);
@@ -2760,15 +3278,895 @@ public sealed class RobotOrderService : IRobotOrderFailure
             var order = await _orders.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
             if (order is not null && ActiveStatuses.Contains(order.Status))
             {
+                var now = _time.GetUtcNow();
                 await _orders
                     .SaveAsync(order with { Status = RobotOrderStatuses.Cancelled }, ct)
                     .ConfigureAwait(false);
                 await ReleaseSegmentsAsync(order.OrderId, "cancelOrder", ct).ConfigureAwait(false);
-                await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
+
+                // cancelOrder отправлен, но робот может еще двигаться: пока остановка не
+                // подтверждена свежим state, резервы не снимаем (fail-closed).
+                var snapshot = await _states.GetLatestAsync(serialNumber, ct).ConfigureAwait(false);
+                if (IsRobotStopped(snapshot, now))
+                {
+                    await _traffic.ReleaseAsync(serialNumber, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Робот {Serial}: cancelOrder отправлен, остановка не подтверждена (state={State}, driving={Driving}); резервы по заказу {OrderId} сохранены",
+                        serialNumber,
+                        snapshot is null ? "нет" : "есть",
+                        snapshot?.Driving,
+                        order.OrderId);
+                }
             }
         }
 
         return actionId;
+    }
+
+    private async Task<bool> ObserveStuckAsync(
+        RobotOrder order,
+        RobotSnapshot snapshot,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (!ActiveStatuses.Contains(order.Status)
+            || string.IsNullOrWhiteSpace(order.PlanJson)
+            || !snapshot.Driving
+            || snapshot.Errors.Count > 0
+            || HasRunningAction(snapshot))
+        {
+            _stuckWatches.TryRemove(snapshot.SerialNumber, out _);
+            return false;
+        }
+
+        if (!_stuckWatches.TryGetValue(snapshot.SerialNumber, out var watch)
+            || !string.Equals(watch.OrderId, order.OrderId, StringComparison.Ordinal)
+            || watch.LastNodeSequenceId != snapshot.LastNodeSequenceId
+            || !string.Equals(watch.LastNodeId, snapshot.LastNodeId, StringComparison.Ordinal))
+        {
+            _stuckWatches[snapshot.SerialNumber] = new StuckWatch
+            {
+                OrderId = order.OrderId,
+                LastNodeId = snapshot.LastNodeId,
+                LastNodeSequenceId = snapshot.LastNodeSequenceId,
+                X = snapshot.PositionX,
+                Y = snapshot.PositionY,
+                Since = now,
+                Samples = 1,
+            };
+            return false;
+        }
+
+        var moveX = snapshot.PositionX - watch.X;
+        var moveY = snapshot.PositionY - watch.Y;
+        if ((moveX * moveX) + (moveY * moveY) >= StuckMoveMeters * StuckMoveMeters)
+        {
+            // Сдвиг: новый замер. Восстановление по новому заказу состоялось, намерение снимается.
+            watch.X = snapshot.PositionX;
+            watch.Y = snapshot.PositionY;
+            watch.Since = now;
+            watch.Samples = 1;
+            watch.StuckReported = false;
+            ResetStuckRecoveryOnMovement(snapshot.SerialNumber);
+            return false;
+        }
+
+        watch.Samples++;
+        var stillSeconds = (now - watch.Since).TotalSeconds;
+        if (watch.Samples < 2 || now - watch.Since < StuckWindow || watch.StuckReported)
+        {
+            return false;
+        }
+
+        watch.StuckReported = true;
+        Interlocked.Increment(ref _stuckDetected);
+        _logger.LogWarning(
+            "Робот {Serial} застрял на ребре: заказ {OrderId}, узел {NodeId} (seq {SequenceId}), позиция ({X:F2}, {Y:F2}) не меняется {Seconds:F1} с",
+            snapshot.SerialNumber,
+            order.OrderId,
+            snapshot.LastNodeId,
+            snapshot.LastNodeSequenceId,
+            snapshot.PositionX,
+            snapshot.PositionY,
+            stillSeconds);
+
+        return await BeginStuckRecoveryAsync(order, snapshot, now, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Снимает намерение восстановления, когда робот сдвинулся с места: прогресс по новому
+    /// заказу показывает, что повторять восстановление по старому маршруту не нужно.
+    /// </summary>
+    private void ResetStuckRecoveryOnMovement(string serialNumber)
+    {
+        if (_stuckRecoveries.TryGetValue(serialNumber, out var recovery)
+            && recovery.Stage != StuckRecoveryStage.AwaitingCalm)
+        {
+            _stuckRecoveries.TryRemove(serialNumber, out _);
+        }
+    }
+
+    /// <summary>
+    /// Начинает восстановление застрявшего робота: находит фактический узел, проверяет лимит
+    /// попыток и отправляет <c>cancelOrder</c>. Возвращает <c>true</c>, если заказ отменен
+    /// и текущий <c>state</c> нельзя сохранять поверх отмены.
+    /// </summary>
+    private async Task<bool> BeginStuckRecoveryAsync(
+        RobotOrder order,
+        RobotSnapshot snapshot,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var legTarget = ResolveLegTarget(order.PlanJson, snapshot, _options.Value.Order);
+        // Если робот застрял между узлами и движется вперед, фактическим стартом
+        // восстановления берем следующий узел его плана, а не геометрически ближайший
+        // покинутый узел позади: виртуальное ребро к покинутому узлу направлено назад
+        // и робот не может начать с него движение.
+        var mapId = PlanMapId(order.PlanJson) ?? snapshot.MapId;
+        if (string.IsNullOrWhiteSpace(mapId) || string.IsNullOrWhiteSpace(legTarget.NodeId))
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                order.OrderId,
+                $"не известна карта ({mapId ?? "нет"}) или цель текущего плеча ({legTarget.NodeId ?? "нет"}); cancelOrder не отправлен");
+            return false;
+        }
+
+        var targetNodeId = legTarget.NodeId!;
+        _stuckRecoveries.TryGetValue(snapshot.SerialNumber, out var previous);
+        var samePlan = previous is not null
+            && string.Equals(previous.MapId, mapId, StringComparison.Ordinal)
+            && string.Equals(previous.TargetNodeId, targetNodeId, StringComparison.Ordinal);
+        var attempts = samePlan ? previous!.Attempts : 0;
+        if (attempts >= StuckMaxAttempts)
+        {
+            if (samePlan)
+            {
+                previous!.Stage = StuckRecoveryStage.Escalated;
+            }
+
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                order.OrderId,
+                $"исчерпан лимит попыток восстановления ({attempts}/{StuckMaxAttempts}) к узлу {targetNodeId}");
+            return false;
+        }
+
+        WarehouseGraph graph;
+        try
+        {
+            graph = await _graphs.LoadAsync(mapId, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                order.OrderId,
+                $"граф карты {mapId} недоступен: {exception.Message}",
+                exception);
+            return false;
+        }
+
+        var nextPlanNode = ResolveNextPlanNode(order.PlanJson, snapshot, graph);
+        var (fromNodeId, nodeReason) = nextPlanNode is not null
+            ? (nextPlanNode, string.Empty)
+            : ResolveNearestActiveNode(graph, snapshot);
+        if (fromNodeId is null)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                order.OrderId,
+                $"фактический узел не определен: {nodeReason}; cancelOrder не отправлен");
+            return false;
+        }
+
+        var targetAction = legTarget.Action;
+        var hasLoad = await ResolveStuckLoadAsync(
+                snapshot.SerialNumber,
+                targetAction.TargetActionType,
+                now,
+                ct)
+            .ConfigureAwait(false);
+
+        var actionId = Guid.NewGuid().ToString("N");
+        _recoveryPending[order.OrderId] = 0;
+        try
+        {
+            await SendInstantActionAsync(snapshot.SerialNumber, StuckCancelActionType, actionId, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _recoveryPending.TryRemove(order.OrderId, out _);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _recoveryPending.TryRemove(order.OrderId, out _);
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                order.OrderId,
+                $"cancelOrder не отправлен: {exception.Message}",
+                exception);
+            return false;
+        }
+
+        _stuckRecoveries[snapshot.SerialNumber] = new StuckRecovery
+        {
+            OriginalOrderId = order.OrderId,
+            MapId = mapId,
+            TargetNodeId = targetNodeId,
+            FinalTargetNodeId = order.TargetNodeId ?? string.Empty,
+            FromNodeId = fromNodeId,
+            TargetActionType = targetAction.TargetActionType,
+            TargetNodeActionType = targetAction.TargetNodeActionType,
+            TargetNodeActionBlockingType = targetAction.TargetNodeActionBlockingType,
+            TargetNodeActionParameters = targetAction.TargetNodeActionParameters,
+            HasLoad = hasLoad,
+            Attempts = attempts + 1,
+            CancelSentAt = now,
+            Stage = StuckRecoveryStage.AwaitingCalm,
+        };
+        _stuckWatches.TryRemove(snapshot.SerialNumber, out _);
+        Interlocked.Increment(ref _stuckCancelsSent);
+        _logger.LogWarning(
+            "Робот {Serial} застрял: отправлен cancelOrder {ActionId} для заказа {OrderId}; фактический узел {From}, цель {Target}, попытка {Attempt}/{MaxAttempts}",
+            snapshot.SerialNumber,
+            actionId,
+            order.OrderId,
+            fromNodeId,
+            targetNodeId,
+            attempts + 1,
+            StuckMaxAttempts);
+        return true;
+    }
+
+    /// <summary>
+    /// Ждет спокойное состояние после <c>cancelOrder</c> (свежий state без движения и без
+    /// заказа) и только затем публикует новый заказ от фактического узла к цели.
+    /// </summary>
+    private async Task<(bool Handled, RobotOrder? Order)> TryAdvanceStuckRecoveryAsync(
+        StuckRecovery recovery,
+        RobotSnapshot snapshot,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(snapshot.OrderId)
+            && !string.Equals(snapshot.OrderId, recovery.OriginalOrderId, StringComparison.Ordinal))
+        {
+            _stuckRecoveries.TryRemove(snapshot.SerialNumber, out _);
+            _recoveryPending.TryRemove(recovery.OriginalOrderId, out _);
+            _logger.LogWarning(
+                "Робот {Serial}: восстановление после cancelOrder отменено, появился заказ {OrderId}",
+                snapshot.SerialNumber,
+                snapshot.OrderId);
+            return (false, null);
+        }
+
+        var elapsed = (now - recovery.CancelSentAt).TotalSeconds;
+        if (now - recovery.CancelSentAt >= StuckCalmTimeout)
+        {
+            _stuckRecoveries.TryRemove(snapshot.SerialNumber, out _);
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"после cancelOrder не пришло спокойное состояние за {elapsed:F0} с (driving={snapshot.Driving}, orderId={snapshot.OrderId ?? "нет"}); новый заказ не публикуется");
+            return (false, null);
+        }
+
+        // Симулятор реального робота после cancelOrder может ещё показывать orderId
+        // отменённого заказа, пока не придёт новое обновление: главное, что он остановлен.
+        if (snapshot.Driving || HasRunningAction(snapshot))
+        {
+            return (false, null);
+        }
+
+        // Остановка подтверждена: старые резервы отмененного заказа можно снять перед
+        // публикацией нового заказа от фактического узла.
+        await _traffic.ReleaseAsync(snapshot.SerialNumber, ct).ConfigureAwait(false);
+
+        var order = await PublishStuckRecoveryOrderAsync(
+                recovery,
+                snapshot with { OrderId = null },
+                now,
+                ct)
+            .ConfigureAwait(false);
+        if (order is null)
+        {
+            _stuckRecoveries.TryRemove(snapshot.SerialNumber, out _);
+            _recoveryPending.TryRemove(recovery.OriginalOrderId, out _);
+        }
+
+        return (true, order);
+    }
+
+    /// <summary>
+    /// Публикует новый заказ восстановления штатным путем <see cref="CreateTaskOrderAsync"/>:
+    /// от фактического узла к цели исходного заказа с сохраненным действием цели и нагрузкой.
+    /// </summary>
+    private async Task<RobotOrder?> PublishStuckRecoveryOrderAsync(
+        StuckRecovery recovery,
+        RobotSnapshot snapshot,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (!double.IsFinite(snapshot.PositionX)
+            || !double.IsFinite(snapshot.PositionY)
+            || !double.IsFinite(snapshot.Theta))
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                "поза робота в спокойном state неизвестна; новый заказ не публикуется");
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(snapshot.MapId)
+            && !string.IsNullOrWhiteSpace(recovery.MapId)
+            && !string.Equals(snapshot.MapId, recovery.MapId, StringComparison.Ordinal))
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"карта робота {snapshot.MapId} не совпадает с картой заказа {recovery.MapId}; новый заказ не публикуется");
+            return null;
+        }
+
+        string orderId;
+        try
+        {
+            orderId = $"ORD_{await _numbers.NextAsync(ct).ConfigureAwait(false):D5}";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"номер нового заказа не получен: {exception.Message}",
+                exception);
+            await HoldAfterRecoveryFailureAsync(recovery, snapshot, ct).ConfigureAwait(false);
+            return null;
+        }
+
+        // Если робот фактически уже в точке реального узла, виртуальный старт дал бы ребро
+        // нулевой длины: симулятор встает на нем с driving=true. В этом случае стартуем
+        // обычным заказом от реального узла.
+        var needsVirtualStart = true;
+        try
+        {
+            var graph = await _graphs.LoadAsync(recovery.MapId, ct).ConfigureAwait(false);
+            var fromNode = graph.Nodes.Values.FirstOrDefault(node =>
+                string.Equals(node.NodeId, recovery.FromNodeId, StringComparison.Ordinal));
+            if (fromNode is not null)
+            {
+                var distance = Math.Sqrt(
+                    Math.Pow(fromNode.X - snapshot.PositionX, 2)
+                    + Math.Pow(fromNode.Y - snapshot.PositionY, 2));
+                needsVirtualStart = distance > 0.4;
+            }
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or KeyNotFoundException)
+        {
+            // Без графа остается виртуальный старт по сохраненным координатам.
+        }
+
+        try
+        {
+            var order = await CreateTaskOrderAsync(
+                    recovery.MapId,
+                    snapshot.SerialNumber,
+                    recovery.TargetNodeId,
+                    recovery.HasLoad,
+                    string.IsNullOrWhiteSpace(recovery.FinalTargetNodeId)
+                        ? recovery.TargetNodeId
+                        : recovery.FinalTargetNodeId,
+                    recovery.TargetActionType,
+                    ct,
+                    targetNodeActionType: recovery.TargetNodeActionType,
+                    targetNodeActionBlockingType: recovery.TargetNodeActionBlockingType,
+                    targetNodeActionParameters: recovery.TargetNodeActionParameters,
+                    orderIdOverride: orderId,
+                    priority: null,
+                    allowQuarantined: false,
+                    stateSnapshot: snapshot,
+                    startNodeIdOverride: recovery.FromNodeId,
+                    virtualStartRecovery: needsVirtualStart)
+                .ConfigureAwait(false);
+            recovery.Stage = StuckRecoveryStage.Published;
+            recovery.PublishedOrderId = order.OrderId;
+            _recoveryPending.TryRemove(recovery.OriginalOrderId, out _);
+            _orderReplacements[recovery.OriginalOrderId] = order.OrderId;
+            Interlocked.Increment(ref _stuckRecovered);
+            _logger.LogInformation(
+                "Робот {Serial}: восстановление после застревания, опубликован заказ {OrderId} от узла {From} к {Target}, действие {Action}, попытка {Attempt}/{MaxAttempts}, отменен заказ {OldOrder}",
+                snapshot.SerialNumber,
+                order.OrderId,
+                recovery.FromNodeId,
+                recovery.TargetNodeId,
+                recovery.TargetActionType ?? recovery.TargetNodeActionType ?? "-",
+                recovery.Attempts,
+                StuckMaxAttempts,
+                recovery.OriginalOrderId);
+            return order;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OrderInProgressException exception)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"активен заказ {exception.OrderId} в статусе {exception.Status}; новый заказ не публикуется");
+            return null;
+        }
+        catch (OrderRejectedException exception)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"новый заказ отклонен: {exception.Reason} {exception.Message}");
+            await HoldAfterRecoveryFailureAsync(recovery, snapshot, ct).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception exception)
+        {
+            EscalateStuckRecovery(
+                snapshot.SerialNumber,
+                recovery.OriginalOrderId,
+                $"новый заказ не создан: {exception.Message}",
+                exception);
+            await HoldAfterRecoveryFailureAsync(recovery, snapshot, ct).ConfigureAwait(false);
+            return null;
+        }
+    }
+
+    private async Task HoldAfterRecoveryFailureAsync(
+        StuckRecovery recovery,
+        RobotSnapshot snapshot,
+        CancellationToken ct)
+    {
+        try
+        {
+            await _traffic
+                .HoldAsync(snapshot.SerialNumber, recovery.MapId, recovery.FromNodeId, ct)
+                .ConfigureAwait(false);
+            _logger.LogWarning(
+                "Робот {Serial}: новый заказ не опубликован, робот закреплен (HOLD) на фактическом узле {Node}",
+                snapshot.SerialNumber,
+                recovery.FromNodeId);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(
+                exception,
+                "Робот {Serial}: HOLD на фактическом узле {Node} не поставлен",
+                snapshot.SerialNumber,
+                recovery.FromNodeId);
+        }
+    }
+
+    private void EscalateStuckRecovery(
+        string serialNumber,
+        string orderId,
+        string reason,
+        Exception? exception = null)
+    {
+        _recoveryPending.TryRemove(orderId, out _);
+        Interlocked.Increment(ref _stuckEscalated);
+        if (exception is null)
+        {
+            _logger.LogError(
+                "Робот {Serial}: восстановление после застревания заказа {OrderId} эскалировано: {Reason}",
+                serialNumber,
+                orderId,
+                reason);
+        }
+        else
+        {
+            _logger.LogError(
+                exception,
+                "Робот {Serial}: восстановление после застревания заказа {OrderId} эскалировано: {Reason}",
+                serialNumber,
+                orderId,
+                reason);
+        }
+    }
+
+    /// <summary>
+    /// Фактический узел робота по координатам: ближайший активный узел графа в пределах допуска.
+    /// При равенстве расстояний (робот посередине ребра) порядок детерминирован по <c>NodeId</c>.
+    /// </summary>
+    private static string? ResolveNextPlanNode(
+        string? planJson,
+        RobotSnapshot snapshot,
+        WarehouseGraph graph)
+    {
+        var root = ParsePlan(planJson);
+        if (root is not { } plan
+            || !plan.TryGetProperty("nodes", out var nodes)
+            || nodes.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var currentNodeId = snapshot.LastNodeId;
+        var currentSequence = snapshot.LastNodeSequenceId;
+        var next = nodes.EnumerateArray()
+            .Select(node =>
+            {
+                var nodeId = node.TryGetProperty("nodeId", out var id) ? id.GetString() : null;
+                var sequence = node.TryGetProperty("sequenceId", out var seq) && seq.TryGetInt32(out var value)
+                    ? value
+                    : int.MinValue;
+                return (NodeId: nodeId, Sequence: sequence);
+            })
+            .Where(item => !string.IsNullOrWhiteSpace(item.NodeId))
+            .Where(item =>
+            {
+                if (currentSequence.HasValue)
+                {
+                    return item.Sequence > currentSequence.Value;
+                }
+
+                return !string.Equals(item.NodeId, currentNodeId, StringComparison.Ordinal);
+            })
+            .OrderBy(item => item.Sequence)
+            .FirstOrDefault();
+
+        if (string.IsNullOrWhiteSpace(next.NodeId))
+        {
+            return null;
+        }
+
+        var exists = graph.Nodes.Values.Any(node =>
+            node.IsActive
+            && string.Equals(node.NodeId, next.NodeId, StringComparison.Ordinal));
+        if (!exists)
+        {
+            return null;
+        }
+
+        var candidate = graph.Nodes.Values.First(node =>
+            node.IsActive
+            && string.Equals(node.NodeId, next.NodeId, StringComparison.Ordinal));
+        var dx = candidate.X - snapshot.PositionX;
+        var dy = candidate.Y - snapshot.PositionY;
+        var distance = Math.Sqrt((dx * dx) + (dy * dy));
+        if (distance > 3.0)
+        {
+            return null;
+        }
+
+        // Берем только узел впереди по курсу, чтобы виртуальное ребро не было разворотом назад.
+        var forward = (dx * Math.Cos(snapshot.Theta)) + (dy * Math.Sin(snapshot.Theta));
+        return forward > 0 ? next.NodeId : null;
+    }
+
+    private static (string? NodeId, string Reason) ResolveNearestActiveNode(
+        WarehouseGraph graph,
+        RobotSnapshot snapshot)
+    {
+        var nearest = graph.Nodes.Values
+            .Where(node => node.IsActive)
+            .Select(node => (Node: node, Distance: Math.Sqrt(
+                Math.Pow(node.X - snapshot.PositionX, 2) + Math.Pow(node.Y - snapshot.PositionY, 2))))
+            .OrderBy(item => item.Distance)
+            .ThenBy(item => item.Node.NodeId, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (nearest.Node is null)
+        {
+            return (null, "на карте нет активных узлов");
+        }
+
+        if (nearest.Distance > StuckNodeToleranceMeters)
+        {
+            return (null, $"ближайший активный узел {nearest.Node.NodeId} в {nearest.Distance:F2} м, допуск {StuckNodeToleranceMeters:F2} м");
+        }
+
+        return (nearest.Node.NodeId, string.Empty);
+    }
+
+    private async Task<bool> ResolveStuckLoadAsync(
+        string serialNumber,
+        string? targetActionType,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (string.Equals(targetActionType, "pick", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (string.Equals(targetActionType, "drop", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (_loads is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var loaded = await _loads.GetLoadedRobotsAsync(now, ct).ConfigureAwait(false);
+            return loaded.Contains(serialNumber);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(
+                exception,
+                "Робот {Serial}: признак груза недоступен, восстановление считает робота порожним",
+                serialNumber);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Цель текущего плеча из плана заказа: ближайшее к роботу незавершенное действие
+    /// (<c>pick</c>/<c>drop</c>/<c>startCharging</c>) по <c>PlanJson</c> и <c>actionStates</c>.
+    /// Для многоплечевой задачи <see cref="RobotOrder.TargetNodeId"/> — конечная цель всей
+    /// задачи, поэтому до промежуточного действия recovery обязан ехать в его узел, а не
+    /// в конечный узел.
+    /// </summary>
+    /// <param name="planJson">Полный план текущего плеча или задачи.</param>
+    /// <param name="snapshot">Свежий снимок состояния робота.</param>
+    /// <param name="options">Параметры заказа.</param>
+    /// <returns>Узел и действие текущего плеча либо <c>null</c>, если план не разобрать.</returns>
+    private static (string? NodeId, RecoveredTargetAction Action) ResolveLegTarget(
+        string? planJson,
+        RobotSnapshot snapshot,
+        OrderOptions options)
+    {
+        var empty = new RecoveredTargetAction(null, null, null, null);
+        var root = ParsePlan(planJson);
+        if (root is not { } plan
+            || !plan.TryGetProperty("nodes", out var nodes)
+            || nodes.ValueKind != JsonValueKind.Array
+            || nodes.GetArrayLength() == 0)
+        {
+            return (null, empty);
+        }
+
+        var statuses = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var state in snapshot.ActionStates ?? [])
+        {
+            if (!string.IsNullOrWhiteSpace(state.ActionId) && !string.IsNullOrWhiteSpace(state.ActionStatus))
+            {
+                statuses[state.ActionId] = state.ActionStatus!;
+            }
+        }
+
+        int? reachedSequence = snapshot.LastNodeSequenceId;
+        if (!string.IsNullOrWhiteSpace(snapshot.LastNodeId))
+        {
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (node.TryGetProperty("nodeId", out var nodeIdElement)
+                    && string.Equals(nodeIdElement.GetString(), snapshot.LastNodeId, StringComparison.Ordinal)
+                    && node.TryGetProperty("sequenceId", out var sequenceElement)
+                    && sequenceElement.TryGetInt32(out var nodeSequence))
+                {
+                    reachedSequence = nodeSequence;
+                    break;
+                }
+            }
+        }
+
+        JsonElement? lastNode = null;
+        string? lastNodeId = null;
+        JsonElement? selectedNode = null;
+        string? selectedNodeId = null;
+        var hasSignificantAction = false;
+        foreach (var node in nodes.EnumerateArray())
+        {
+            var nodeId = node.TryGetProperty("nodeId", out var nodeIdElement)
+                && nodeIdElement.ValueKind == JsonValueKind.String
+                    ? nodeIdElement.GetString()
+                    : null;
+            if (string.IsNullOrWhiteSpace(nodeId))
+            {
+                continue;
+            }
+
+            lastNode = node;
+            lastNodeId = nodeId;
+            var sequence = node.TryGetProperty("sequenceId", out var sequenceElement)
+                && sequenceElement.TryGetInt32(out var sequenceValue)
+                    ? sequenceValue
+                    : 0;
+            if (!node.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var action in actions.EnumerateArray())
+            {
+                var actionType = action.TryGetProperty("actionType", out var typeElement)
+                    && typeElement.ValueKind == JsonValueKind.String
+                        ? typeElement.GetString()
+                        : null;
+                if (string.IsNullOrWhiteSpace(actionType))
+                {
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(options.TerminalActionType)
+                    && string.Equals(actionType, options.TerminalActionType, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                hasSignificantAction = true;
+                var actionId = action.TryGetProperty("actionId", out var idElement)
+                    && idElement.ValueKind == JsonValueKind.String
+                        ? idElement.GetString()
+                        : null;
+                bool done;
+                if (!string.IsNullOrWhiteSpace(actionId) && statuses.TryGetValue(actionId!, out var status))
+                {
+                    done = string.Equals(status, "FINISHED", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(status, "FAILED", StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    // Свежего статуса действия нет: пройденным считаем только узел,
+                    // который робот уже миновал по плану.
+                    done = reachedSequence is { } reached && sequence < reached;
+                }
+
+                if (!done)
+                {
+                    selectedNode = node;
+                    selectedNodeId = nodeId;
+                    break;
+                }
+            }
+
+            if (selectedNode is not null)
+            {
+                break;
+            }
+        }
+
+        if (selectedNode is { } chosen && selectedNodeId is not null)
+        {
+            return (selectedNodeId, ReadNodeTargetAction(chosen, options));
+        }
+
+        if (lastNode is { } target && lastNodeId is not null)
+        {
+            // Действий в плане нет — едем в последний узел; если все действия уже
+            // завершены, повторно ставить их в целевом узле нельзя.
+            return (lastNodeId, hasSignificantAction ? empty : ReadNodeTargetAction(target, options));
+        }
+
+        return (null, empty);
+    }
+
+    /// <summary>
+    /// Действия выбранного узла плана: вилочное действие (<c>pick</c>/<c>drop</c>) и действие
+    /// узла (<c>startCharging</c>) с параметрами и блокировкой. Завершающее действие
+    /// <see cref="OrderOptions.TerminalActionType"/> не восстанавливается: заказ собирает его заново.
+    /// </summary>
+    private static RecoveredTargetAction ReadNodeTargetAction(JsonElement target, OrderOptions options)
+    {
+        if (!target.TryGetProperty("actions", out var actions)
+            || actions.ValueKind != JsonValueKind.Array)
+        {
+            return new RecoveredTargetAction(null, null, null, null);
+        }
+
+        string? targetActionType = null;
+        string? nodeActionType = null;
+        string? blockingType = null;
+        Dictionary<string, object?>? parameters = null;
+        foreach (var action in actions.EnumerateArray())
+        {
+            var actionType = action.TryGetProperty("actionType", out var typeElement)
+                && typeElement.ValueKind == JsonValueKind.String
+                    ? typeElement.GetString()
+                    : null;
+            if (string.IsNullOrWhiteSpace(actionType))
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(options.TerminalActionType)
+                && string.Equals(actionType, options.TerminalActionType, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (string.Equals(actionType, ChargingNodeAction.ActionType, StringComparison.Ordinal))
+            {
+                nodeActionType = actionType;
+                blockingType = action.TryGetProperty("blockingType", out var blocking)
+                    && blocking.ValueKind == JsonValueKind.String
+                        ? blocking.GetString()
+                        : null;
+                parameters = ReadActionParameters(action);
+                continue;
+            }
+
+            targetActionType ??= actionType;
+        }
+
+        return new RecoveredTargetAction(targetActionType, nodeActionType, blockingType, parameters);
+    }
+
+    private static Dictionary<string, object?>? ReadActionParameters(JsonElement action)
+    {
+        if (!action.TryGetProperty("actionParameters", out var parameters)
+            || parameters.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        Dictionary<string, object?>? result = null;
+        foreach (var parameter in parameters.EnumerateArray())
+        {
+            var key = parameter.TryGetProperty("key", out var keyElement)
+                && keyElement.ValueKind == JsonValueKind.String
+                    ? keyElement.GetString()
+                    : null;
+            if (string.IsNullOrWhiteSpace(key)
+                || !parameter.TryGetProperty("value", out var valueElement))
+            {
+                continue;
+            }
+
+            result ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+            result[key] = ReadActionParameterValue(valueElement);
+        }
+
+        return result;
+    }
+
+    private static object? ReadActionParameterValue(JsonElement value)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.String:
+                return value.GetString();
+            case JsonValueKind.Number:
+                if (value.TryGetInt64(out var integer))
+                {
+                    return integer;
+                }
+
+                return value.GetDouble();
+            case JsonValueKind.True:
+                return true;
+            case JsonValueKind.False:
+                return false;
+            case JsonValueKind.Null:
+            case JsonValueKind.Undefined:
+                return null;
+            default:
+                return value.GetRawText();
+        }
     }
 
     private static IReadOnlyList<RobotOrderNode> BuildNodes(
@@ -2941,6 +4339,94 @@ public sealed class RobotOrderService : IRobotOrderFailure
         }
 
         return PlanActionIds(order.PlanJson).Any(failed.Contains);
+    }
+
+    private static List<(string ActionId, string? ActionType, int Sequence)> PlanActions(
+        string? planJson,
+        int reachedSequence)
+    {
+        var result = new List<(string, string?, int)>();
+        var root = ParsePlan(planJson);
+        if (root is not { } plan || !plan.TryGetProperty("nodes", out var nodes) || nodes.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+
+        foreach (var node in nodes.EnumerateArray())
+        {
+            var sequence = node.TryGetProperty("sequenceId", out var sequenceValue)
+                && sequenceValue.TryGetInt32(out var number)
+                    ? number
+                    : 0;
+            if (sequence > reachedSequence)
+            {
+                continue;
+            }
+
+            if (!node.TryGetProperty("actions", out var actions) || actions.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var action in actions.EnumerateArray())
+            {
+                if (!action.TryGetProperty("actionId", out var id) || id.GetString() is not { Length: > 0 } actionId)
+                {
+                    continue;
+                }
+
+                var actionType = action.TryGetProperty("actionType", out var type) ? type.GetString() : null;
+                result.Add((actionId, actionType, sequence));
+            }
+        }
+
+        return result;
+    }
+
+    private const int StaleActionSeconds = 20;
+
+    /// <summary>Снимок с активными действиями, по которым давно нет новых state: симулятор с выключенным поиском паллеты не публикует FINISHED.</summary>
+    private static bool HasStaleActiveAction(RobotSnapshot snapshot, DateTimeOffset now)
+    {
+        var age = (now - snapshot.ReceivedAt).TotalSeconds;
+        return age > StaleActionSeconds
+            && snapshot.ActionStates is { Count: > 0 } actions
+            && actions.Any(action => IsActiveActionStatus(action.ActionStatus));
+    }
+
+    private static bool IsActiveActionStatus(string? status) =>
+        string.Equals(status, "RUNNING", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "INITIALIZING", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(status, "WAITING", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Реальные ребра плана без виртуальных стартов и пустых идентификаторов.</summary>
+    private static HashSet<string> PlanEdgeIds(string? planJson)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var root = ParsePlan(planJson);
+        if (root is not { } plan
+            || !plan.TryGetProperty("edges", out var edges)
+            || edges.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+
+        foreach (var edge in edges.EnumerateArray())
+        {
+            if (!edge.TryGetProperty("edgeId", out var id))
+            {
+                continue;
+            }
+
+            var edgeId = id.GetString();
+            if (!string.IsNullOrWhiteSpace(edgeId)
+                && !edgeId.StartsWith("VIRTUAL_START_", StringComparison.Ordinal))
+            {
+                result.Add(edgeId);
+            }
+        }
+
+        return result;
     }
 
     private static IEnumerable<string> PlanActionIds(string? planJson, int reachedSequence = int.MaxValue)
@@ -3179,23 +4665,44 @@ public sealed class RobotOrderService : IRobotOrderFailure
         // узле не должно блокировать движение к нему: иначе заказ стоит на середине маршрута
         // в ожидании drop/pick, до которого еще не доехал (стенд: wa68 при действии на wo-1-6).
         var reachedSequence = ReachedSequence(order.PlanJson, snapshot);
-        var planActionIds = PlanActionIds(order.PlanJson, reachedSequence).ToList();
-        if (planActionIds.Count == 0)
+        var planActions = PlanActions(order.PlanJson, reachedSequence);
+        if (planActions.Count == 0)
         {
             return true;
         }
 
         var statuses = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var seen = _seenPlanActions.GetOrAdd(order.OrderId, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
         foreach (var action in snapshot.ActionStates ?? [])
         {
             statuses[action.ActionId] = action.ActionStatus;
+            seen.TryAdd(action.ActionId, 0);
         }
 
         List<string>? unfinished = null;
-        foreach (var actionId in planActionIds)
+        foreach (var planAction in planActions)
         {
-            if (statuses.TryGetValue(actionId, out var actionStatus)
-                && string.Equals(actionStatus, "FINISHED", StringComparison.OrdinalIgnoreCase))
+            var actionId = planAction.ActionId;
+            if (statuses.TryGetValue(actionId, out var activeStatus)
+                && (string.Equals(activeStatus, "RUNNING", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(activeStatus, "INITIALIZING", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(activeStatus, "WAITING", StringComparison.OrdinalIgnoreCase))
+                && (_time.GetUtcNow() - snapshot.ReceivedAt).TotalSeconds > StaleActionSeconds)
+            {
+                // Симулятор при выключенном поиске паллеты не публикует FINISHED после RUNNING.
+                continue;
+            }
+
+            if (!statuses.TryGetValue(actionId, out var actionStatus))
+            {
+                // Симулятор удаляет FINISHED/FAILED действие из actionStates. Отсутствие
+                // ранее виденного или пройденного действия означает завершение.
+                if (planAction.Sequence < reachedSequence || seen.ContainsKey(actionId))
+                {
+                    continue;
+                }
+            }
+            else if (string.Equals(actionStatus, "FINISHED", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -3304,6 +4811,76 @@ public sealed class RobotOrderService : IRobotOrderFailure
 
     /// <summary>Последний замеченный прогресс заказа.</summary>
     private sealed record OrderProgress(string? LastNodeId, int? LastNodeSequenceId, DateTimeOffset At);
+
+    /// <summary>Действие цели, сохраненное из плана исходного заказа для нового маршрута.</summary>
+    private sealed record RecoveredTargetAction(
+        string? TargetActionType,
+        string? TargetNodeActionType,
+        string? TargetNodeActionBlockingType,
+        IReadOnlyDictionary<string, object?>? TargetNodeActionParameters);
+
+    private enum StuckRecoveryStage
+    {
+        AwaitingCalm,
+        Published,
+        Escalated,
+    }
+
+    /// <summary>
+    /// Намерение восстановления застрявшего робота после <c>cancelOrder</c>: хранится в памяти
+    /// по серийному номеру, пока не придет спокойный state и новый заказ не будет опубликован.
+    /// </summary>
+    private sealed class StuckRecovery
+    {
+        public string OriginalOrderId { get; init; } = string.Empty;
+
+        public string MapId { get; init; } = string.Empty;
+
+        public string TargetNodeId { get; init; } = string.Empty;
+
+        /// <summary>Цель всей задачи из исходного заказа: промежуточный recovery-заказ ее не закрывает.</summary>
+        public string FinalTargetNodeId { get; init; } = string.Empty;
+
+        public string FromNodeId { get; init; } = string.Empty;
+
+        public string? TargetActionType { get; init; }
+
+        public string? TargetNodeActionType { get; init; }
+
+        public string? TargetNodeActionBlockingType { get; init; }
+
+        public IReadOnlyDictionary<string, object?>? TargetNodeActionParameters { get; init; }
+
+        public bool HasLoad { get; init; }
+
+        public int Attempts { get; init; }
+
+        public DateTimeOffset CancelSentAt { get; init; }
+
+        public StuckRecoveryStage Stage { get; set; }
+
+        public string? PublishedOrderId { get; set; }
+    }
+
+    /// <summary>Наблюдение за неподвижностью робота с <c>driving=true</c>.</summary>
+    private sealed class StuckWatch
+    {
+        public string OrderId { get; init; } = string.Empty;
+
+        public string? LastNodeId { get; init; }
+
+        public int? LastNodeSequenceId { get; init; }
+
+        public double X { get; set; }
+
+        public double Y { get; set; }
+
+        public DateTimeOffset Since { get; set; }
+
+        public int Samples { get; set; }
+
+        public bool StuckReported { get; set; }
+    }
 
     /// <summary>Опубликованное обновление заказа: робот, заказ, версия и момент публикации.</summary>
     private sealed record UpdatePublication(string Serial, string OrderId, int UpdateId, DateTimeOffset At);

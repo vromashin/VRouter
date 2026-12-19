@@ -21,6 +21,12 @@ public sealed class ReservationEngine : IReservationEngine
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<ReservationEngine> _logger;
 
+    /// <summary>Время последнего предупреждения о ребре без позиции в плане: ключ «заказ:ресурс».</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _unknownEdgeWarnings = new(StringComparer.Ordinal);
+
+    /// <summary>Интервал ограничения частоты предупреждений о ребре без позиции в плане.</summary>
+    private static readonly TimeSpan UnknownEdgeWarningInterval = TimeSpan.FromSeconds(60);
+
     /// <summary>
     /// Создает движок резервов.
     /// </summary>
@@ -989,7 +995,22 @@ public sealed class ReservationEngine : IReservationEngine
                 }
 
                 if (!sequence.HasValue)
-                    _logger.LogWarning("Не найдена позиция реберного ресурса {ResourceId} в плане заказа {OrderId}; резерв останется активным до отмены или завершения заказа.", record.ResourceId, record.OrderId);
+                {
+                    // Fail-closed: ReservationProgress не освобождает ребро с неизвестной позицией.
+                    // Предупреждение с ограничением частоты, чтобы не залить журнал на каждом state.
+                    var warnKey = $"{record.OrderId}:{record.ResourceId:N}";
+                    var nowUtc = _timeProvider.GetUtcNow();
+                    if (!_unknownEdgeWarnings.TryGetValue(warnKey, out var lastWarned)
+                        || nowUtc - lastWarned >= UnknownEdgeWarningInterval)
+                    {
+                        _unknownEdgeWarnings[warnKey] = nowUtc;
+                        _logger.LogWarning(
+                            "Не найдена позиция реберного ресурса {ResourceId} в плане заказа {OrderId}; резерв удерживается (fail-closed) до отмены или завершения заказа.",
+                            record.ResourceId,
+                            record.OrderId);
+                    }
+                }
+
                 positions[record.Id] = (sequence, true);
             }
         }

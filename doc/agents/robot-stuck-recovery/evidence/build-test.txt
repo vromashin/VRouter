@@ -1,0 +1,15 @@
+# Stuck recovery evidence
+
+Commands run in C:\Users\User\source\repos\VR.RoutePlanner on branch ai/stage6-traffic:
+
+- `dotnet build VR.RoutePlanner.sln -v:minimal` -> exit 0, Сборка успешно завершена, Предупреждений: 0, Ошибок: 0.
+- `dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --no-build` -> exit 0, пройдено 1078, не пройдено 0, всего 1078.
+- `dotnet test tests\VR.RoutePlanner.Tests.Unit\VR.RoutePlanner.Tests.Unit.csproj --filter "FullyQualifiedName~RobotStuckRecoveryTests"` -> exit 0, пройдено 16, всего 16.
+
+## Stand checks by owner
+
+1. Stuck robot with active order (Driving=true, no Errors/actions, position static 5 s): RMS sends instantAction cancelOrder, not rotate; old order becomes Cancelled.
+2. Simulator MotionController::cancelOrder clears driving and edge/node states; next state has Driving=false and empty orderId.
+3. RMS publishes a new ORD_ order from nearest active graph node to original TargetNodeId with restored target action/load; old reserves are released, new order is reserved.
+4. If simulation never sends calm state within 15 s or node/position ambiguous (>0.75 m from active nodes), RMS escalates in logs and does not publish.
+5. If planning/reserve fails, no order is published and HOLD is placed on actual node.

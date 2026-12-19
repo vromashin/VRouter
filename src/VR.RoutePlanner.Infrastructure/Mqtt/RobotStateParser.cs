@@ -88,7 +88,8 @@ public static class RobotStateParser
             ReadBool(root, "newBaseRequest"),
             ReadActionStates(root),
             ReadEdgeStates(root),
-            ReadBool(battery, "charging"));
+            ReadBool(battery, "charging"),
+            ReadHasLoad(root));
 
             return true;
         }
@@ -147,6 +148,11 @@ public static class RobotStateParser
 
     private static bool ReadBool(JsonElement? element, string name) =>
         element is not null && element.Value.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+
+    private static bool ReadHasLoad(JsonElement root) =>
+        root.TryGetProperty("loads", out var loads)
+        && loads.ValueKind == JsonValueKind.Array
+        && loads.GetArrayLength() > 0;
 
     private static IReadOnlyList<RobotActionState> ReadActionStates(JsonElement root)
     {

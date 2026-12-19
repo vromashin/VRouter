@@ -524,6 +524,49 @@ public sealed class SegmentOrderDeliveryTests
     }
 
     [Fact]
+    public async Task Concurrent_ApplyState_And_CheckTimeouts_ExtendOnceWithSingleUpdateId()
+    {
+        var fixture = Create(enabled: true);
+        var order = await fixture.Service.CreateTaskOrderAsync(
+            "801",
+            Serial,
+            "wa6",
+            hasLoad: false,
+            "wa6",
+            "pick",
+            CancellationToken.None);
+        fixture.States.Snapshots[Serial] = Reached(order, sequenceId: 2, nodeId: "wa2");
+
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        fixture.Publisher.AfterPublish = _ =>
+        {
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(5));
+        };
+
+        var applyTask = Task.Run(() =>
+            fixture.Service.ApplyStateAsync(Reached(order, sequenceId: 2, nodeId: "wa2"), CancellationToken.None));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)), "ApplyState не дошел до публикации продления");
+
+        // Таймер стартует, пока state держит семафор робота: тик пропускается, второго
+        // продления с тем же orderUpdateId не возникает.
+        var failed = await fixture.Service.CheckTimeoutsAsync(CancellationToken.None);
+        release.Set();
+        await applyTask;
+
+        Assert.Equal(0, failed);
+        Assert.Equal(2, fixture.Publisher.Orders.Count);
+        var updates = fixture.Publisher.Orders
+            .Skip(1)
+            .Select(item => JsonNode.Parse(item.Payload)!["orderUpdateId"]!.GetValue<int>())
+            .ToList();
+        Assert.Equal([1], updates);
+        Assert.Equal(1, fixture.Orders.Orders[order.OrderId].OrderUpdateId);
+        Assert.Equal(RobotOrderStatuses.Executing, fixture.Orders.Orders[order.OrderId].Status);
+    }
+
+    [Fact]
     public async Task Disabled_PublishesWholeRouteInOneMessage()
     {
         var fixture = Create(enabled: false);

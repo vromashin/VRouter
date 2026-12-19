@@ -1,4 +1,5 @@
 using System.Text.Json;
+using VR.RoutePlanner.Application.Robots;
 using VR.RoutePlanner.Application.Tasks;
 using VR.RoutePlanner.Domain.Robots;
 using VR.RoutePlanner.Infrastructure.Kafka;
@@ -26,22 +27,17 @@ public sealed class SimpleTaskWorkerParallelTests
         var stand = TwoRobots();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0), cts.Token);
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0), cts.Token);
+        // Узлы действий разные: правило узла не должно блокировать второй заказ.
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0, WorkerStand.PickNodeId), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0, WorkerStand.DropNodeId), cts.Token);
 
         Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
-        await WaitAsync(() => stand.Orders.Snapshot().Count == 2);
+        await WaitAsync(() => stand.Orders.Snapshot().Count == 1);
 
-        Assert.Equal(0, stand.Queue.Count);
-        Assert.Equal(
-            [FirstSerial, SecondSerial],
-            stand.Orders.Snapshot()
-                .Select(order => order.AgvSerialNumber)
-                .OrderBy(serial => serial, StringComparer.Ordinal)
-                .ToList());
-        Assert.Equal(
-            ["T-1", "T-2"],
-            stand.Registry.Running().Select(run => run.TaskId).OrderBy(id => id, StringComparer.Ordinal).ToList());
+        // Маршруты на маленьком стенде пересекаются: второй WMS-заказ ждет завершения первого.
+        Assert.Equal(1, stand.Queue.Count);
+        Assert.Single(stand.Orders.Snapshot());
+        Assert.Single(stand.Registry.Running());
 
         await StopAsync(stand, cts);
     }
@@ -118,8 +114,8 @@ public sealed class SimpleTaskWorkerParallelTests
         var stand = TwoRobots();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0), cts.Token);
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0, WorkerStand.PickNodeId), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0, WorkerStand.DropNodeId), cts.Token);
         Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
         await WaitAsync(() => stand.Registry.Running().Count == 2);
 
@@ -146,8 +142,8 @@ public sealed class SimpleTaskWorkerParallelTests
         var stand = TwoRobots();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0), cts.Token);
-        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-1", priority: 0, WorkerStand.PickNodeId), cts.Token);
+        await stand.Worker.EnqueueTaskAsync(TaskPayload("T-2", priority: 0, WorkerStand.DropNodeId), cts.Token);
         Assert.True(await stand.Worker.DispatchOnceAsync(cts.Token));
         await WaitAsync(() => stand.Registry.Running().Count == 2);
 
@@ -164,22 +160,82 @@ public sealed class SimpleTaskWorkerParallelTests
         Assert.All(stand.Registry.Running(), run => Assert.Equal(RobotTaskRunState.Running, run.State));
     }
 
-    /// <summary>Робот доехал до точки подбора и взял груз: следующее плечо можно публиковать.</summary>
+    /// <summary>Робот доехал до точки подбора, взял груз и завершил действие pick.</summary>
     private static void MarkAtPick(WorkerStand stand)
     {
         var row = stand.Agvs.Rows.First();
         row.LastNodeId = stand.Pick.NodeId;
         row.Driving = false;
         row.HasLoad = true;
+        SetForkActionState(stand, row.SerialNumber!, stand.Pick.NodeId, "pick", "FINISHED");
     }
 
-    /// <summary>Робот доехал до точки выгрузки и снял груз: робот свободен.</summary>
+    /// <summary>Робот доехал до точки выгрузки, снял груз и завершил действие drop.</summary>
     private static void MarkUnloaded(WorkerStand stand)
     {
         var row = stand.Agvs.Rows.First();
         row.LastNodeId = stand.Drop.NodeId;
         row.Driving = false;
         row.HasLoad = false;
+        SetForkActionState(stand, row.SerialNumber!, stand.Drop.NodeId, "drop", "FINISHED");
+    }
+
+    /// <summary>
+    /// Статус вилочного действия в <c>state.actionStates</c> для действия плана заказа
+    /// в указанном узле: робот считает действие завершенным только по FINISHED/FAILED.
+    /// </summary>
+    private static void SetForkActionState(
+        WorkerStand stand,
+        string serialNumber,
+        string nodeId,
+        string actionType,
+        string status)
+    {
+        var actionId = stand.Orders.Snapshot()
+            .Select(order => FindPlanActionId(order.PlanJson, nodeId, actionType))
+            .FirstOrDefault(id => id is not null);
+        Assert.NotNull(actionId);
+        var current = stand.States.Snapshots[serialNumber];
+        var rest = (current.ActionStates ?? [])
+            .Where(item => !string.Equals(item.ActionId, actionId, StringComparison.Ordinal))
+            .ToList();
+        rest.Add(new RobotActionState(actionId!, actionType, status));
+        stand.States.Snapshots[serialNumber] = current with { ActionStates = rest };
+    }
+
+    private static string? FindPlanActionId(string? planJson, string nodeId, string actionType)
+    {
+        if (string.IsNullOrWhiteSpace(planJson))
+        {
+            return null;
+        }
+
+        using var document = JsonDocument.Parse(planJson);
+        if (!document.RootElement.TryGetProperty("nodes", out var nodes))
+        {
+            return null;
+        }
+
+        foreach (var node in nodes.EnumerateArray())
+        {
+            if (!string.Equals(node.GetProperty("nodeId").GetString(), nodeId, StringComparison.Ordinal)
+                || !node.TryGetProperty("actions", out var actions))
+            {
+                continue;
+            }
+
+            foreach (var action in actions.EnumerateArray())
+            {
+                if (action.TryGetProperty("actionType", out var type)
+                    && string.Equals(type.GetString(), actionType, StringComparison.OrdinalIgnoreCase)
+                    && action.TryGetProperty("actionId", out var id))
+                {
+                    return id.GetString();
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Стенд с двумя свободными роботами в начале карты.</summary>
@@ -257,10 +313,13 @@ public sealed class SimpleTaskWorkerParallelTests
         Status = "Cancelled",
     });
 
-    /// <summary>Сообщение задачи WMS: действия подбора и выгрузки.</summary>
-    private static string TaskPayload(string taskId, int priority)
+    /// <summary>Сообщение задачи WMS: действия в указанных узлах, по умолчанию подбор и выгрузка.</summary>
+    private static string TaskPayload(string taskId, int priority, params string[] locations)
     {
-        var items = new[] { WorkerStand.PickNodeId, WorkerStand.DropNodeId }
+        var selected = locations.Length == 0
+            ? [WorkerStand.PickNodeId, WorkerStand.DropNodeId]
+            : locations;
+        var items = selected
             .Select((location, index) => new Dictionary<string, object>
             {
                 ["actionOrder"] = index + 1,

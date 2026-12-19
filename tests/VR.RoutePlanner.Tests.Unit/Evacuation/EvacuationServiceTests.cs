@@ -231,13 +231,18 @@ public sealed class EvacuationServiceTests
         var result = await fixture.Service.TickAsync(CancellationToken.None);
 
         Assert.Equal(0, result.OrdersCreated);
-        var incident = Assert.Single(fixture.Store.Incidents.Values);
-        Assert.Equal(EvacuationReasonCodes.NoRoute, incident.Reason);
-        Assert.Equal(1, incident.Attempts);
-        Assert.Equal(Start.AddSeconds(30), incident.PauseUntil);
+        var incidents = fixture.Store.Incidents.Values.ToList();
+        Assert.NotEmpty(incidents);
+        foreach (var incident in incidents)
+        {
+            Assert.Equal(EvacuationReasonCodes.NoRoute, incident.Reason);
+            Assert.Equal(1, incident.Attempts);
+            Assert.Equal(Start.AddSeconds(30), incident.PauseUntil);
+            Assert.Contains("P1", incident.ForbiddenTargetSet());
+            Assert.Contains("P2", incident.ForbiddenTargetSet());
+        }
+
         Assert.Empty(fixture.Gateway.Requests);
-        Assert.Contains("P1", incident.ForbiddenTargetSet());
-        Assert.Contains("P2", incident.ForbiddenTargetSet());
     }
 
     [Fact]

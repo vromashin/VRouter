@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -29,6 +30,8 @@ public sealed class SimpleTaskWorker : BackgroundService
 
     /// <summary>Префикс идентификатора заказа задачи WMS: <c>TSK:&lt;taskId&gt;</c> (О-7).</summary>
     private const string TaskOrderIdPrefix = "TSK:";
+
+    private string? _lastWmsRobotSerial;
 
     /// <summary>
     /// Предел длины <c>orderId</c>: колонка <c>vrt_RobotOrder.OrderId</c> — <c>varchar(32)</c>,
@@ -98,6 +101,20 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// задачу следующим проходом.
     /// </summary>
     private readonly ConcurrentDictionary<string, DateTimeOffset> _acceptanceBlocked = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Узлы действий задач, выданных диспетчером и еще не завершенных: задача → узлы действий.
+    /// Заказ задачи создается в фоне, поэтому без этой записи два свободных робота получили бы
+    /// в одном проходе диспетчера задачи с одним и тем же узлом действия. Словарь защищен
+    /// тем же замком <see cref="_runningGate"/>, что и <see cref="_running"/>.
+    /// </summary>
+    private readonly Dictionary<string, string[]> _runningActionLocations = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Задачи, отложенные из-за занятого узла действия: задача → момент, до которого ее не берут.
+    /// Не дает диспетчеру крутить одну задачу и писать журнал на каждый проход.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _locationBlocked = new(StringComparer.Ordinal);
 
     /// <summary>Попытки задачи WMS по <c>TaskId</c>: от них растет пауза перед повтором (О-15).</summary>
     private readonly ConcurrentDictionary<string, int> _taskAttempts = new(StringComparer.Ordinal);
@@ -546,6 +563,30 @@ public sealed class SimpleTaskWorker : BackgroundService
                 continue;
             }
 
+            var actionLocations = ActionLocations(task);
+            if (actionLocations.Length > 0)
+            {
+                // Правило узла действия: задачи с одним узлом (pick/drop/Location) не должны
+                // одновременно исполняться разными роботами. Пока активный заказ или выданная
+                // задача держит узел, задача остается в очереди без заказа и без робота.
+                if (_locationBlocked.TryGetValue(task.TaskId, out var blockedUntil))
+                {
+                    if (now < blockedUntil)
+                    {
+                        continue;
+                    }
+
+                    _locationBlocked.TryRemove(task.TaskId, out _);
+                }
+
+                var blocker = await FindActionLocationBlockerAsync(task, ct).ConfigureAwait(false);
+                if (blocker is not null)
+                {
+                    DelayForBlockedLocation(task, actionLocations, blocker, now);
+                    continue;
+                }
+            }
+
             var robot = await SelectRobotAsync(task, candidates, ct).ConfigureAwait(false);
             if (robot is null)
             {
@@ -580,6 +621,19 @@ public sealed class SimpleTaskWorker : BackgroundService
                 continue;
             }
 
+            if (actionLocations.Length > 0
+                && !TryReserveActionLocations(task.TaskId, actionLocations))
+            {
+                // Узел занял параллельный вызов, пока выбирался робот: заказ не создаем,
+                // задача возвращается в очередь.
+                _locationBlocked[task.TaskId] = _time.GetUtcNow().Add(AcceptanceRetryDelay(1));
+                await robotLock.DisposeAsync().ConfigureAwait(false);
+                Requeue(task, taken.EnqueuedAt, RobotTaskQueue.CodeNodeBusy);
+                continue;
+            }
+
+            _locationBlocked.TryRemove(task.TaskId, out _);
+
             logger.LogInformation(
                 "Задача {TaskId}: выдана роботу {Serial}, ожидание {Wait:F1} с, размер очереди {Size}",
                 task.TaskId,
@@ -591,6 +645,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             // и его заказ даже в те первые мгновения, когда заказ еще не создан.
             _registry.TryStart(task.TaskId, robot.SerialNumber);
 
+            _lastWmsRobotSerial = robot.SerialNumber;
             Launch(task.TaskId, robot.SerialNumber, token => ExecuteAsync(task, robot.SerialNumber, token, taken.EnqueuedAt, robotLock, candidates), ct);
             return true;
         }
@@ -665,6 +720,7 @@ public sealed class SimpleTaskWorker : BackgroundService
                 }
 
                 _running.Remove(taskId);
+                _runningActionLocations.Remove(taskId);
                 released.Add((taskId, execution.SerialNumber));
             }
         }
@@ -918,8 +974,11 @@ public sealed class SimpleTaskWorker : BackgroundService
                 WarnStaleStateOnce(row, state);
             }
 
-            var lastNodeId = fresh ? state!.LastNodeId : row.LastNodeId;
+            // Устаревший снимок все равно новее строки Agvs: не откатываем узел и позицию назад.
+            var lastNodeId = state?.LastNodeId ?? row.LastNodeId;
             var batteryCharge = fresh ? state!.BatteryCharge : row.BatteryCharge;
+            var positionX = state?.PositionX ?? row.PositionX;
+            var positionY = state?.PositionY ?? row.PositionY;
             var nodeType = RobotChargePolicy.NodeTypeOf(graph, lastNodeId);
             if (!RobotChargePolicy.CanReceiveTask(nodeType, batteryCharge, options.LowerLimit, options.TargetLimit))
             {
@@ -953,7 +1012,7 @@ public sealed class SimpleTaskWorker : BackgroundService
                 _acceptanceBlocked.TryRemove(row.SerialNumber, out _);
             }
 
-            candidates.Add(new RobotCandidate(row.SerialNumber, row.PositionX, row.PositionY, row.HasLoad));
+            candidates.Add(new RobotCandidate(row.SerialNumber, positionX, positionY, row.HasLoad));
         }
 
         // Порядок кандидатов не зависит от порядка строк таблицы: выбор воспроизводим.
@@ -1027,7 +1086,21 @@ public sealed class SimpleTaskWorker : BackgroundService
         CancellationToken ct)
     {
         var target = await TargetPointAsync(task, ct).ConfigureAwait(false);
-        return RobotCandidateSelector.Select(candidates, target?.X, target?.Y, task.Actions.Count > 1);
+        // Справедливость: если робот только что выполнил WMS-задачу, следующую отдаем другому
+        // свободному роботу. Иначе один ближайший робот забирает все задачи подряд, пока
+        // остальные простаивают.
+        var pool = candidates;
+        var last = _lastWmsRobotSerial;
+        if (!string.IsNullOrWhiteSpace(last)
+            && candidates.Count > 1
+            && candidates.Any(candidate => !string.Equals(candidate.SerialNumber, last, StringComparison.Ordinal)))
+        {
+            pool = candidates
+                .Where(candidate => !string.Equals(candidate.SerialNumber, last, StringComparison.Ordinal))
+                .ToList();
+        }
+
+        return RobotCandidateSelector.Select(pool, target?.X, target?.Y, task.Actions.Count > 1);
     }
 
     /// <summary>Координаты узла первого действия задачи; <c>null</c>, если узел или карта неизвестны.</summary>
@@ -1266,9 +1339,10 @@ public sealed class SimpleTaskWorker : BackgroundService
     private async Task WatchRecoveredOrderAsync(string orderId, string taskId, string serialNumber, CancellationToken ct)
     {
         string? outcome;
+        var currentOrderId = orderId;
         do
         {
-            outcome = await WaitTerminalAsync(orderId, ct).ConfigureAwait(false);
+            (outcome, currentOrderId) = await WaitTerminalAsync(currentOrderId, taskId, ct).ConfigureAwait(false);
         }
         while (outcome is null && !ct.IsCancellationRequested);
 
@@ -1286,7 +1360,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             logger.LogInformation(
                 "Задача {TaskId}: восстановленный заказ {OrderId} выполнен, опубликован Finished",
                 taskId,
-                orderId);
+                currentOrderId);
             return;
         }
 
@@ -1297,7 +1371,7 @@ public sealed class SimpleTaskWorker : BackgroundService
             logger.LogInformation(
                 "Задача {TaskId}: восстановленный заказ {OrderId} отменен",
                 taskId,
-                orderId);
+                currentOrderId);
             return;
         }
 
@@ -1307,7 +1381,7 @@ public sealed class SimpleTaskWorker : BackgroundService
         logger.LogWarning(
             "Задача {TaskId}: восстановленный заказ {OrderId} завершился со статусом {Status}, опубликован Failed",
             taskId,
-            orderId,
+            currentOrderId,
             outcome);
     }
 
@@ -1321,9 +1395,10 @@ public sealed class SimpleTaskWorker : BackgroundService
     private async Task WatchUnknownOrderAsync(string orderId, CancellationToken ct)
     {
         string? outcome;
+        var currentOrderId = orderId;
         do
         {
-            outcome = await WaitTerminalAsync(orderId, ct).ConfigureAwait(false);
+            (outcome, currentOrderId) = await WaitTerminalAsync(currentOrderId, taskId: null, ct).ConfigureAwait(false);
         }
         while (outcome is null && !ct.IsCancellationRequested);
 
@@ -1344,34 +1419,99 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// возвращается <c>null</c> и наблюдение продолжается.
     /// </summary>
     /// <param name="orderId">Заказ задачи.</param>
+    /// <param name="taskId">Идентификатор задачи WMS для обновления реестра при переключении на заказ восстановления; <c>null</c>, если задача неизвестна.</param>
     /// <param name="ct">Токен остановки.</param>
-    /// <returns>Терминальный статус либо <c>null</c>, если заказ еще исполняется.</returns>
-    private async Task<string?> WaitTerminalAsync(string orderId, CancellationToken ct)
+    /// <returns>Терминальный статус и эффективный заказ (с учетом замены восстановлением) либо <c>null</c>, если заказ еще исполняется.</returns>
+    private async Task<(string? Status, string OrderId)> WaitTerminalAsync(
+        string orderId,
+        string? taskId,
+        CancellationToken ct)
     {
+        var currentOrderId = orderId;
         var deadline = DateTimeOffset.UtcNow.Add(RecoveryWatchTimeout);
         while (!ct.IsCancellationRequested)
         {
-            var order = await orders.GetOrderAsync(orderId, ct).ConfigureAwait(false);
+            var order = await orders.GetOrderAsync(currentOrderId, ct).ConfigureAwait(false);
             if (order is null)
             {
-                return RobotOrderStatuses.Failed;
+                return (RobotOrderStatuses.Failed, currentOrderId);
             }
 
             if (order.Status is RobotOrderStatuses.Completed or RobotOrderStatuses.Failed
                 or RobotOrderStatuses.Cancelled or RobotOrderStatuses.Rejected)
             {
-                return order.Status;
+                var followed = await TryFollowRecoveryAsync(taskId, currentOrderId, order.Status, ct)
+                    .ConfigureAwait(false);
+                currentOrderId = followed.OrderId;
+                if (followed.Continue)
+                {
+                    if (DateTimeOffset.UtcNow >= deadline)
+                    {
+                        return (null, currentOrderId);
+                    }
+
+                    continue;
+                }
+
+                return (order.Status, currentOrderId);
             }
 
             if (DateTimeOffset.UtcNow >= deadline)
             {
-                return null;
+                return (null, currentOrderId);
             }
 
             await Task.Delay(PollInterval, ct).ConfigureAwait(false);
         }
 
-        return null;
+        return (null, currentOrderId);
+    }
+
+    /// <summary>
+    /// Старый заказ отменен восстановлением застрявшего робота: пока recovery идет или
+    /// опубликован новый заказ <c>ORD_</c>, наблюдение переключается на него. Возвращает
+    /// <c>true</c>, если ожидание нужно продолжить (переключение или recovery в процессе).
+    /// </summary>
+    private async Task<(bool Continue, string OrderId)> TryFollowRecoveryAsync(
+        string? taskId,
+        string currentOrderId,
+        string status,
+        CancellationToken ct)
+    {
+        if (!string.Equals(status, RobotOrderStatuses.Cancelled, StringComparison.Ordinal))
+        {
+            return (false, currentOrderId);
+        }
+
+        var replacement = orders.GetReplacementOrderId(currentOrderId);
+        if (replacement is not null)
+        {
+            logger.LogInformation(
+                "Задача {TaskId}: заказ {OldOrderId} заменен заказом восстановления {NewOrderId}, наблюдение переключено",
+                taskId ?? "-",
+                currentOrderId,
+                replacement);
+            if (taskId is not null)
+            {
+                _registry.SetOrderId(taskId, replacement);
+            }
+
+            return (true, replacement);
+        }
+
+        if (orders.IsRecoveryPending(currentOrderId))
+        {
+            // Recovery уже отменил старый заказ, но новый еще не опубликован: не считаем
+            // отмену финалом задачи, ждем публикации заказа восстановления.
+            logger.LogInformation(
+                "Задача {TaskId}: заказ {OrderId} отменен, идет восстановление застрявшего робота; ожидание нового заказа",
+                taskId ?? "-",
+                currentOrderId);
+            await Task.Delay(PollInterval, ct).ConfigureAwait(false);
+            return (true, currentOrderId);
+        }
+
+        return (false, currentOrderId);
     }
 
     /// <summary>Задача еще исполняется по реестру: финал публикуется только для нее.</summary>
@@ -1473,7 +1613,14 @@ public sealed class SimpleTaskWorker : BackgroundService
                     serialNumber);
             }
 
-            var outcome = await WaitCompletionAsync(order.OrderId, ct).ConfigureAwait(false);
+            var completion = await WaitCompletionAsync(order.OrderId, task.TaskId, ct).ConfigureAwait(false);
+            var outcome = completion.Status;
+            if (!string.Equals(completion.OrderId, order.OrderId, StringComparison.Ordinal))
+            {
+                // Заказ заменен заказом восстановления застрявшего робота: финал смотрим по нему.
+                order = await orders.GetOrderAsync(completion.OrderId, ct).ConfigureAwait(false) ?? order;
+            }
+
             if (string.Equals(outcome, RobotOrderStatuses.Cancelled, StringComparison.Ordinal)
                 || _registry.IsCancelRequested(task.TaskId))
             {
@@ -1923,6 +2070,144 @@ public sealed class SimpleTaskWorker : BackgroundService
     }
 
     /// <summary>
+    /// Узлы действий задачи (pick/drop/Location) без пустых значений: по ним проверяется
+    /// занятость узла другими активными заказами и выданными задачами.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <returns>Уникальные непустые узлы действий в порядке задачи.</returns>
+    private static string[] ActionLocations(WmsTask task) =>
+        task.Actions
+            .Select(action => action.Location)
+            .Where(location => !string.IsNullOrWhiteSpace(location))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+    /// <summary>
+    /// Ищет, чем занят узел действия задачи: выданной задачей, которая еще исполняется,
+    /// либо активным чужим заказом (<c>Sent</c>/<c>Accepted</c>/<c>Executing</c>) с тем же
+    /// <see cref="RobotOrder.TargetNodeId"/>. Свой заказ и задачи без узлов не блокируют.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="ct">Токен отмены.</param>
+    /// <returns>Описание занятости либо <c>null</c>, если узлы свободны.</returns>
+    internal async Task<string?> FindActionLocationBlockerAsync(WmsTask task, CancellationToken ct)
+    {
+        var locations = ActionLocations(task);
+        if (locations.Length == 0)
+        {
+            return null;
+        }
+
+        lock (_runningGate)
+        {
+            foreach (var (otherTaskId, otherLocations) in _runningActionLocations)
+            {
+                if (string.Equals(otherTaskId, task.TaskId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var conflict = otherLocations.FirstOrDefault(
+                    location => locations.Contains(location, StringComparer.Ordinal));
+                if (conflict is not null)
+                {
+                    return $"задача {otherTaskId} уже исполняется на узле {conflict}";
+                }
+            }
+        }
+
+        var active = await _orderRepository.GetActiveAsync(ct).ConfigureAwait(false);
+        var ownOrderId = TaskOrderId(task.TaskId);
+        var ownLegacyOrderId = TaskOrderIdLegacy(task.TaskId);
+        foreach (var order in active)
+        {
+            if (!RobotOrderStatuses.IsActive(order.Status))
+            {
+                continue;
+            }
+
+            if (string.Equals(order.OrderId, ownOrderId, StringComparison.Ordinal)
+                || string.Equals(order.OrderId, ownLegacyOrderId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(order.TargetNodeId))
+            {
+                continue;
+            }
+
+            if (locations.Contains(order.TargetNodeId, StringComparer.Ordinal))
+            {
+                return $"активный заказ {order.OrderId} (робот {order.AgvSerialNumber}, статус {order.Status}) "
+                    + $"на узле {order.TargetNodeId}";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Откладывает задачу из-за занятого узла действия: заказ не создается, задача остается
+    /// в очереди. Пауза растет удвоением от <c>Routing:Charging:RetryDelaySeconds</c>, поэтому
+    /// журнал не пишется на каждый проход диспетчера.
+    /// </summary>
+    /// <param name="task">Задача WMS.</param>
+    /// <param name="locations">Узлы действий задачи.</param>
+    /// <param name="blocker">Описание занятости узла.</param>
+    /// <param name="now">Текущий момент.</param>
+    private void DelayForBlockedLocation(
+        WmsTask task,
+        string[] locations,
+        string blocker,
+        DateTimeOffset now)
+    {
+        var attempts = _taskAttempts.AddOrUpdate(task.TaskId, 1, (_, value) => value + 1);
+        var delay = AcceptanceRetryDelay(attempts);
+        _locationBlocked[task.TaskId] = now.Add(delay);
+
+        logger.LogWarning(
+            "Задача {TaskId}: узел действия {Locations} занят ({Blocker}), заказ не создан, робот не занят, "
+            + "попытка {Attempt}, пауза {Delay:F0} с, задача остается в очереди, причина {Reason}",
+            task.TaskId,
+            string.Join(", ", locations),
+            blocker,
+            attempts,
+            delay.TotalSeconds,
+            RobotTaskQueue.CodeNodeBusy);
+    }
+
+    /// <summary>
+    /// Резервирует узлы действий за выданной задачей до конца ее исполнения: пока заказ задачи
+    /// создается в фоне, только эта запись не дает второму роботу взять задачу с тем же узлом.
+    /// Проверка и запись атомарны под <see cref="_runningGate"/>.
+    /// </summary>
+    /// <param name="taskId">Задача WMS.</param>
+    /// <param name="locations">Узлы действий задачи.</param>
+    /// <returns><c>true</c>, если узлы свободны и зарезервированы.</returns>
+    private bool TryReserveActionLocations(string taskId, string[] locations)
+    {
+        lock (_runningGate)
+        {
+            foreach (var (otherTaskId, otherLocations) in _runningActionLocations)
+            {
+                if (string.Equals(otherTaskId, taskId, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (otherLocations.Any(location => locations.Contains(location, StringComparer.Ordinal)))
+                {
+                    return false;
+                }
+            }
+
+            _runningActionLocations[taskId] = locations;
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Возврат задачи в очередь, когда свободных кандидатов нет, а все коридоры заняты чужими
     /// резервами: причина <see cref="RobotTaskQueue.CodeCapacityBlocked"/>. Пауза того же типа,
     /// что у отказа принятия заказа: удвоение от <c>Routing:Charging:RetryDelaySeconds</c> на робота.
@@ -2046,13 +2331,23 @@ public sealed class SimpleTaskWorker : BackgroundService
                 && order is not null
                 && order.Status != RobotOrderStatuses.Completed)
             {
-                await WaitPreviousActionDoneAsync(
+                var effectiveOrderId = await WaitPreviousActionDoneAsync(
                         serialNumber,
                         order.OrderId,
                         previousTarget!,
                         previousAction,
                         ct)
                     .ConfigureAwait(false);
+                if (!string.Equals(effectiveOrderId, order.OrderId, StringComparison.Ordinal))
+                {
+                    // Заказ заменен восстановлением застрявшего робота: дальше ведем новый заказ.
+                    order = await orders.GetOrderAsync(effectiveOrderId, ct).ConfigureAwait(false) ?? order;
+                    _registry.SetOrderId(task.TaskId, order.OrderId);
+                    if (string.Equals(order.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+                    {
+                        return order;
+                    }
+                }
             }
 
             // Действие вил на узле-якоре — действие предыдущего плеча задачи: оно уходит
@@ -2063,7 +2358,7 @@ public sealed class SimpleTaskWorker : BackgroundService
 
             // Действие самого плеча ставится только в последнем плече задачи: за ним нет
             // сообщения, которое началось бы на его узле.
-            var targetAction = last && sendFork ? ForkActionType(action.ActionType) : null;
+            var targetAction = sendFork ? ForkActionType(action.ActionType) : null;
 
             if (order is null || order.Status == RobotOrderStatuses.Completed)
             {
@@ -2096,7 +2391,19 @@ public sealed class SimpleTaskWorker : BackgroundService
             {
                 // Следующее плечо — сразу после последнего чанка предыдущего: продолжение заказа
                 // должно начинаться на последнем отправленном узле, иначе робот его отвергает.
-                await WaitLegReleasedAsync(order.OrderId, previousTarget!, ct).ConfigureAwait(false);
+                var effectiveOrderId = await WaitLegReleasedAsync(order.OrderId, previousTarget!, ct)
+                    .ConfigureAwait(false);
+                if (!string.Equals(effectiveOrderId, order.OrderId, StringComparison.Ordinal))
+                {
+                    // Заказ заменен восстановлением: продолжение публикуем уже в новом заказе.
+                    order = await orders.GetOrderAsync(effectiveOrderId, ct).ConfigureAwait(false) ?? order;
+                    _registry.SetOrderId(task.TaskId, order.OrderId);
+                    if (string.Equals(order.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+                    {
+                        return order;
+                    }
+                }
+
                 order = await orders
                     .AppendLegAsync(order.OrderId, action.Location, hasLoad, anchorAction, targetAction, ct)
                     .ConfigureAwait(false);
@@ -2137,31 +2444,87 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// <param name="targetNodeId">Узел действия предыдущего плеча.</param>
     /// <param name="action">Выполненное действие.</param>
     /// <param name="ct">Токен отмены.</param>
-    private async Task WaitPreviousActionDoneAsync(
+    private async Task<string> WaitPreviousActionDoneAsync(
         string serialNumber,
         string orderId,
         string targetNodeId,
         WmsTaskAction action,
         CancellationToken ct)
     {
+        var currentOrderId = orderId;
+        var switched = false;
         var deadline = _time.GetUtcNow().AddMinutes(15);
         while (!ct.IsCancellationRequested)
         {
-            var current = await _orderRepository.GetAsync(orderId, ct).ConfigureAwait(false);
+            var current = await _orderRepository.GetAsync(currentOrderId, ct).ConfigureAwait(false);
             if (current is not null && !ActiveOrderStatuses.Contains(current.Status))
             {
+                if (string.Equals(current.Status, RobotOrderStatuses.Cancelled, StringComparison.Ordinal))
+                {
+                    var followed = await TryFollowRecoveryAsync(taskId: null, currentOrderId, current.Status, ct)
+                        .ConfigureAwait(false);
+                    if (followed.Continue)
+                    {
+                        switched |= !string.Equals(followed.OrderId, currentOrderId, StringComparison.Ordinal);
+                        currentOrderId = followed.OrderId;
+                        continue;
+                    }
+                }
+
+                if (switched && string.Equals(current.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+                {
+                    return currentOrderId;
+                }
+
                 throw new InvalidOperationException(
-                    $"Заказ {orderId} завершился со статусом {current.Status} до плеча к {targetNodeId}.");
+                    $"Заказ {currentOrderId} завершился со статусом {current.Status} до плеча к {targetNodeId}.");
             }
 
             var rows = await agvs.ListAsync(ct).ConfigureAwait(false);
             var robot = rows.FirstOrDefault(row =>
                 string.Equals(row.SerialNumber, serialNumber, StringComparison.Ordinal));
+            var loadDone = action.ActionType == WmsTaskParser.PickUp
+                ? robot?.HasLoad == true
+                : robot?.HasLoad == false;
             if (robot is not null
                 && string.Equals(robot.LastNodeId, targetNodeId, StringComparison.Ordinal)
                 && !robot.Driving)
             {
-                return;
+                // Продолжение плеча робот принимает только после терминального статуса
+                // действия этого узла в свежем state: одного HasLoad/LastNode недостаточно,
+                // пока действие еще RUNNING/INITIALIZING. Если actionId в плане нет
+                // (старый формат или действие на следующем якоре), работает прежний признак.
+                var forkActionType = ForkActionType(action.ActionType);
+                var planActionId = FindPlanActionId(current?.PlanJson, targetNodeId, forkActionType);
+                if (planActionId is null)
+                {
+                    if (loadDone)
+                    {
+                        return currentOrderId;
+                    }
+                }
+                else
+                {
+                    var state = await orders.GetRobotStateAsync(serialNumber, ct).ConfigureAwait(false);
+                    if (IsTerminalAction(state, planActionId, forkActionType))
+                    {
+                        return currentOrderId;
+                    }
+
+                    // Симулятор при выключенном поиске паллеты не публикует FINISHED
+                    // после RUNNING: активное действие без новых state дольше порога
+                    // считаем завершенным; реально занятый робот отклонит продолжение.
+                    var actionStatus = state?.ActionStates?
+                        .FirstOrDefault(item => string.Equals(item.ActionId, planActionId, StringComparison.Ordinal))?
+                        .ActionStatus;
+                    var isActive = string.Equals(actionStatus, "RUNNING", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(actionStatus, "INITIALIZING", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(actionStatus, "WAITING", StringComparison.OrdinalIgnoreCase);
+                    if (isActive && state is not null && (_time.GetUtcNow() - state.ReceivedAt).TotalSeconds > 20)
+                    {
+                        return currentOrderId;
+                    }
+                }
             }
 
             if (_time.GetUtcNow() >= deadline)
@@ -2174,6 +2537,86 @@ public sealed class SimpleTaskWorker : BackgroundService
         }
 
         ct.ThrowIfCancellationRequested();
+        return currentOrderId;
+    }
+
+    /// <summary>
+    /// <c>actionId</c> вилочного действия в узле плана заказа: по нему проверяется
+    /// терминальный статус действия в свежем <c>state.actionStates</c>.
+    /// </summary>
+    /// <param name="planJson">План заказа.</param>
+    /// <param name="nodeId">Узел, где стоит действие.</param>
+    /// <param name="actionType">Тип действия (<c>pick</c>/<c>drop</c>).</param>
+    /// <returns>Идентификатор действия либо <c>null</c>, если в плане его нет.</returns>
+    private static string? FindPlanActionId(string? planJson, string nodeId, string actionType)
+    {
+        if (string.IsNullOrWhiteSpace(planJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(planJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("nodes", out var nodes)
+                || nodes.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            foreach (var node in nodes.EnumerateArray())
+            {
+                if (!node.TryGetProperty("nodeId", out var nodeIdElement)
+                    || !string.Equals(nodeIdElement.GetString(), nodeId, StringComparison.Ordinal)
+                    || !node.TryGetProperty("actions", out var actions)
+                    || actions.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var action in actions.EnumerateArray())
+                {
+                    if (action.TryGetProperty("actionType", out var typeElement)
+                        && string.Equals(typeElement.GetString(), actionType, StringComparison.OrdinalIgnoreCase)
+                        && action.TryGetProperty("actionId", out var idElement))
+                    {
+                        var actionId = idElement.GetString();
+                        if (!string.IsNullOrWhiteSpace(actionId))
+                        {
+                            return actionId;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Действие вил с этим <c>actionId</c> завершилось (<c>FINISHED</c>/<c>FAILED</c>)
+    /// в свежем состоянии робота; статус из симулятора <c>FAILED</c> не путается с типом.
+    /// </summary>
+    private static bool IsTerminalAction(RobotSnapshot? snapshot, string actionId, string actionType)
+    {
+        // Симулятор удаляет FINISHED/FAILED действие из actionStates. Поэтому отсутствие
+        // actionId после подтвержденных LastNode/!Driving/HasLoad означает, что действие
+        // завершилось; не терминальным считается только явно активный статус.
+        var action = snapshot?.ActionStates?.FirstOrDefault(item =>
+            string.Equals(item.ActionId, actionId, StringComparison.Ordinal)
+            && string.Equals(item.ActionType, actionType, StringComparison.OrdinalIgnoreCase));
+        if (action is null)
+        {
+            return true;
+        }
+
+        return string.Equals(action.ActionStatus, "FINISHED", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(action.ActionStatus, "FAILED", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -2181,32 +2624,51 @@ public sealed class SimpleTaskWorker : BackgroundService
     /// с последнего отправленного узла. Ожидание по публикациям, а не по <c>state</c>:
     /// подтверждение плеча роботом следующему сообщению не нужно.
     /// </summary>
-    private async Task WaitLegReleasedAsync(string orderId, string target, CancellationToken ct)
+    private async Task<string> WaitLegReleasedAsync(string orderId, string target, CancellationToken ct)
     {
+        var currentOrderId = orderId;
+        var switched = false;
         var deadline = DateTimeOffset.UtcNow.AddMinutes(15);
         while (!ct.IsCancellationRequested)
         {
-            var current = await orders.GetOrderAsync(orderId, ct).ConfigureAwait(false);
+            var current = await orders.GetOrderAsync(currentOrderId, ct).ConfigureAwait(false);
             if (current is null)
             {
-                throw new InvalidOperationException($"Заказ {orderId} не найден при ожидании плеча к {target}.");
+                throw new InvalidOperationException($"Заказ {currentOrderId} не найден при ожидании плеча к {target}.");
+            }
+
+            if (string.Equals(current.Status, RobotOrderStatuses.Cancelled, StringComparison.Ordinal))
+            {
+                var followed = await TryFollowRecoveryAsync(taskId: null, currentOrderId, current.Status, ct)
+                    .ConfigureAwait(false);
+                if (followed.Continue)
+                {
+                    switched |= !string.Equals(followed.OrderId, currentOrderId, StringComparison.Ordinal);
+                    currentOrderId = followed.OrderId;
+                    continue;
+                }
             }
 
             if (current.Status is RobotOrderStatuses.Failed or RobotOrderStatuses.Cancelled
                 or RobotOrderStatuses.Rejected)
             {
                 throw new InvalidOperationException(
-                    $"Заказ {orderId} завершился со статусом {current.Status} до плеча к {target}.");
+                    $"Заказ {currentOrderId} завершился со статусом {current.Status} до плеча к {target}.");
+            }
+
+            if (switched && string.Equals(current.Status, RobotOrderStatuses.Completed, StringComparison.Ordinal))
+            {
+                return currentOrderId;
             }
 
             if (string.Equals(LastReleasedNodeId(current), target, StringComparison.Ordinal))
             {
-                return;
+                return currentOrderId;
             }
 
             if (DateTimeOffset.UtcNow >= deadline)
             {
-                throw new InvalidOperationException($"Заказ {orderId}: последний чанк плеча к {target} не отправлен.");
+                throw new InvalidOperationException($"Заказ {currentOrderId}: последний чанк плеча к {target} не отправлен.");
             }
 
             await Task.Delay(PollInterval, ct).ConfigureAwait(false);
@@ -2409,28 +2871,40 @@ public sealed class SimpleTaskWorker : BackgroundService
         logger.LogWarning("Действие {Action} {ActionId} не завершилось за 120 секунд", actionType, actionId);
     }
 
-    private async Task<string> WaitCompletionAsync(string orderId, CancellationToken ct)
+    private async Task<(string Status, string OrderId)> WaitCompletionAsync(
+        string orderId,
+        string? taskId,
+        CancellationToken ct)
     {
+        var currentOrderId = orderId;
         var deadline = DateTimeOffset.UtcNow.AddMinutes(15);
         while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
         {
-            var order = await orders.GetOrderAsync(orderId, ct).ConfigureAwait(false);
+            var order = await orders.GetOrderAsync(currentOrderId, ct).ConfigureAwait(false);
             if (order is null)
             {
-                return RobotOrderStatuses.Failed;
+                return (RobotOrderStatuses.Failed, currentOrderId);
             }
 
             // Completed -> Finished, любой иной терминальный статус -> Failed (Д-6).
             if (order.Status is RobotOrderStatuses.Completed or RobotOrderStatuses.Failed
                 or RobotOrderStatuses.Cancelled or RobotOrderStatuses.Rejected)
             {
-                return order.Status;
+                var followed = await TryFollowRecoveryAsync(taskId, currentOrderId, order.Status, ct)
+                    .ConfigureAwait(false);
+                currentOrderId = followed.OrderId;
+                if (followed.Continue)
+                {
+                    continue;
+                }
+
+                return (order.Status, currentOrderId);
             }
 
             await Task.Delay(PollInterval, ct).ConfigureAwait(false);
         }
 
-        return RobotOrderStatuses.Failed;
+        return (RobotOrderStatuses.Failed, currentOrderId);
     }
 
     /// <summary>Публикует событие задачи в <c>tasks-events</c>.</summary>

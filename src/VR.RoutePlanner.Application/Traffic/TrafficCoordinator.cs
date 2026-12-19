@@ -260,7 +260,10 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
             _evacuation?.RecordHolder(
                 snapshot.SerialNumber,
                 window.ResourceId,
-                built.ResourceCodes.TryGetValue(window.ResourceId, out var confirmedCode) ? confirmedCode : null,
+                built.ResourceCodes is not null
+                    && built.ResourceCodes.TryGetValue(window.ResourceId, out var confirmedCode)
+                        ? confirmedCode
+                        : null,
                 EvacuationEdgeKind.DirectionalQueue,
                 now);
         }
@@ -354,6 +357,28 @@ public sealed class TrafficCoordinator : ITrafficCoordinator
         }
 
         var now = _time.GetUtcNow();
+
+        // Стоянка уже закреплена на другом узле: устаревший снимок с покинутого узла не должен
+        // переносить HOLD назад. Смена стоянки идет только через отмену/переезд.
+        var active = await _engine.GetAllActiveAsync(ct).ConfigureAwait(false);
+        var existingHold = active.FirstOrDefault(row => row.IsHold
+            && row.IsActive
+            && string.Equals(row.RobotId, serialNumber, StringComparison.Ordinal));
+        if (existingHold is not null)
+        {
+            if (existingHold.ResourceId == node.ResourceId)
+            {
+                return true;
+            }
+
+            // Робот физически уже на новом узле: переносим стоянку атомарно через TryReserveAsync
+            // ниже, он сам снимет собственный старый HOLD перед вставкой нового.
+            _logger.LogInformation(
+                "Стоянка робота {Serial}: перенос с ресурса {Old} на узел {Node}",
+                serialNumber,
+                existingHold.ResourceCode ?? existingHold.ResourceId.ToString("D"),
+                nodeId);
+        }
 
         // Стоянка держится час и обновляется свипом стоянок: за это время робот либо получит
         // заказ, либо оператор разберет ситуацию.
